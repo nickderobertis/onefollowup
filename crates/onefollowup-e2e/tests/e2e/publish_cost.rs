@@ -409,9 +409,25 @@ fn holds(stderr: &str) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn a_publish_of_the_recorded_batch_on_a_full_allowance_files_without_a_hold_in_its_own_requests_time()
- {
+/// One built `publish` of the recorded batch on the full allowance, as it ran: what the loopback
+/// charged before it, the token's windows around it, its measured elapsed, its standard error
+/// and its result, beside the host state it governed from.
+struct Published {
+    github: LoopbackGitHub,
+    _state: tempfile::TempDir,
+    state_dir: std::path::PathBuf,
+    before: usize,
+    windows_before: Vec<crate::loopback_github::Window>,
+    windows_after: Vec<crate::loopback_github::Window>,
+    elapsed: f64,
+    stderr: String,
+    published: Value,
+}
+
+/// Stage the recorded batch over the filing loopback, its host state built from the recorded
+/// run's readings, then run the built `publish` from the instant the token is as the recorded
+/// publish found it, timed from spawn to exit.
+fn publish_on_full_allowance() -> Published {
     let (board, targets, filed) = filing_board();
     // The followups board's 2,138 issues, 465 open, and the batch's project issue.
     assert_eq!(
@@ -437,7 +453,6 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_files_without_a_hold_in_i
     recorded_history(&state_dir, "github-projects", Utc::now());
     stage(&mut world, &targets);
 
-    // The token as the recorded publish found it, from the instant it starts.
     let start = Utc::now().timestamp();
     github.share(&Shared {
         windows: vec![(5000, start + 3600), (4800, start + 1800)],
@@ -455,8 +470,24 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_files_without_a_hold_in_i
     assert!(output.status.success(), "publish: {stderr}");
     let published: Value = serde_json::from_slice(&output.stdout).expect("JSON");
     let windows_after = github.windows();
+    Published {
+        github,
+        _state: state,
+        state_dir,
+        before,
+        windows_before,
+        windows_after,
+        elapsed,
+        stderr,
+        published,
+    }
+}
 
-    // All five operations written, and no governor wait.
+#[test]
+fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operations_without_a_hold() {
+    let Published {
+        stderr, published, ..
+    } = publish_on_full_allowance();
     let outcomes: Vec<(String, String)> = published["outcomes"]
         .as_array()
         .expect("outcomes")
@@ -483,6 +514,21 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_files_without_a_hold_in_i
         "no governor hold on a full allowance: {stderr}"
     );
     assert!(holds(&stderr).is_empty(), "{stderr}");
+}
+
+#[test]
+fn a_publish_of_the_recorded_batch_counts_its_own_requests_and_points_as_the_loopback_charged_them()
+{
+    let Published {
+        github,
+        state_dir,
+        before,
+        windows_before,
+        windows_after,
+        elapsed,
+        stderr,
+        ..
+    } = publish_on_full_allowance();
 
     // Publish's own requests and points, as its progress lines count them, are what the
     // loopback charged its requests: each GraphQL request at the cost its response reported,

@@ -591,7 +591,22 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                     })
                     .collect(),
             };
-            match store.copy(&request) {
+            let phase = store.phase(
+                "publish",
+                "copy",
+                &format!(
+                    "{} {} to {destination}",
+                    plans.len(),
+                    match group {
+                        0 => "new tickets",
+                        1 => "bound tickets",
+                        _ => "withdrawals",
+                    }
+                ),
+            );
+            let copied = store.copy(&request);
+            phase.finish();
+            match copied {
                 Ok(copied) => {
                     for plan in plans {
                         let answer = copied.iter().find(|one| one.source == plan.item);
@@ -1194,7 +1209,13 @@ fn updates(
                 Entry::ReEstimate(_, update, _) | Entry::Assign(_, update, _) => update.clone(),
             })
             .collect();
+        let phase = store.phase(
+            "publish",
+            "update-many",
+            &format!("{} updates on {source}", updates.len()),
+        );
         let answered = store.update_many(&source, &updates);
+        phase.finish();
         for (at, entry) in entries.into_iter().enumerate() {
             let answer = answered.as_ref().ok().and_then(|answers| answers.get(at));
             let (word, error) = match (&answered, answer) {
@@ -1420,8 +1441,18 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
         .filter(|one| one.store == RelationStore::Link)
         .filter_map(|one| one.write.clone())
         .collect();
+    let phase = (!parents.is_empty() || !links.is_empty()).then(|| {
+        store.phase(
+            "publish",
+            "edges",
+            &format!("{} parents, {} links", parents.len(), links.len()),
+        )
+    });
     let parents_answered = (!parents.is_empty()).then(|| store.set_parents(&parents));
     let links_answered = (!links.is_empty()).then(|| store.add_links(&links));
+    if let Some(phase) = phase {
+        phase.finish();
+    }
     let (mut parent_at, mut link_at) = (0, 0);
     for one in sending {
         let (card, to_card, action, error) = match &one.write {
@@ -1605,7 +1636,13 @@ fn comments(
     }
     for (source, entries) in by_source {
         let posts: Vec<CommentPost> = entries.iter().map(|(_, post, _)| post.clone()).collect();
+        let phase = store.phase(
+            "publish",
+            "comment add-many",
+            &format!("{} comments on {source}", posts.len()),
+        );
         let answered = store.add_comments(&source, &posts);
+        phase.finish();
         for (at, (index, post, root_cause)) in entries.into_iter().enumerate() {
             let answer = answered.as_ref().ok().and_then(|answers| answers.get(at));
             let written = answer.and_then(|answer| answer.comment.as_ref());

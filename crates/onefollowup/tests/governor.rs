@@ -15,6 +15,10 @@ use onefollowup::governor::{Clock as _, Governor, Kind, Reading, Reason, Request
 mod support;
 use support::{DESTINATION, Scripted, T0, Virtual, instant, reading, shipped};
 
+#[path = "../../onefollowup-e2e/tests/recorded_burn/mod.rs"]
+mod recorded_burn;
+use recorded_burn::RecordedBurn;
+
 struct Harness {
     clock: Arc<Virtual>,
     readings: Arc<Scripted>,
@@ -1017,4 +1021,172 @@ fn a_call_after_one_that_cost_more_than_a_window_leaves_above_its_floor_is_admit
     assert_eq!(admitted_at, second_at, "the second call went at once");
     assert!(admitted_at < instant(T0 + 4200), "within that window");
     assert_eq!(waits, first_waits, "the second call waited for nothing");
+}
+
+/// The figure the governor's hold line names after `after` and before `before`.
+fn figure(line: &str, after: &str, before: &str) -> f64 {
+    line.split(after)
+        .nth(1)
+        .and_then(|rest| rest.split(before).next())
+        .and_then(|figure| figure.parse().ok())
+        .unwrap_or_else(|| panic!("a figure after {after:?} in {line}"))
+}
+
+/// A governor at the host's settings — the shipped ones, `peak_window_seconds` 3600 — that
+/// has read `burn`'s eight hours every 30 s, as a process refreshing between its calls does,
+/// and is now at their end; from then on GitHub answers with `after`.
+fn replayed(
+    burn: RecordedBurn,
+    after: impl Fn(DateTime<Utc>) -> Reading + Send + Sync + 'static,
+) -> Harness {
+    let mut settings = shipped();
+    settings.peak_window_seconds = 3600;
+    let turn = Mutex::new(0_u64);
+    let harness = Harness::new(settings, instant(burn.start), move |at| {
+        let graphql = if at.timestamp() < burn.end() {
+            let mut turn = turn.lock().unwrap();
+            *turn += 1;
+            burn.reading(at, *turn)
+        } else {
+            after(at)
+        };
+        // Core untouched: a full window, its reset an hour on.
+        vec![graphql, reading("core", 5000, at.timestamp() + 3600)]
+    });
+    while harness.clock.now().timestamp() < burn.end() {
+        harness.runtime.block_on(
+            harness
+                .governor
+                .admit_call(&[DESTINATION.to_owned()], Kind::Read),
+        );
+        harness.end();
+        harness.clock.advance(30.0);
+    }
+    harness
+}
+
+#[test]
+fn the_recorded_runs_readings_count_each_windows_own_burn_and_a_full_window_admits_at_once() {
+    // The two interleaved windows the slow run of 2026-11-28 read, other work at 14.3 a minute
+    // on the whole and 104.9 in its busy hour across both. Its hold lines, under 0.14.1's burn
+    // adding both windows' falls, read that hour as one window's 104.9-a-minute peak: a reserve
+    // of 6,294 for a full window an hour from its reset, more than the 4,000 above its floor.
+    // Counted window by window, the busy hour's window fell at half that.
+    let burn = RecordedBurn { start: T0 };
+    let full = burn.end() + 3600;
+    let low = burn.end() + 60;
+    let harness = replayed(burn, move |at| {
+        if at.timestamp() < low {
+            reading("graphql", 5000, full)
+        } else {
+            reading("graphql", 1100, low + 600)
+        }
+    });
+    assert_eq!(
+        harness.request(Kind::Read, "graphql", Some(1)),
+        0.0,
+        "a full window an hour from its reset is admitted at once: {:?}",
+        harness.notices()
+    );
+    harness.respond(&[reading("graphql", 4999, full)]);
+    harness.end();
+    assert!(
+        harness.waits().is_empty(),
+        "neither the readings nor the request held: {:?} {:?}",
+        harness.waits(),
+        harness.notices()
+    );
+
+    // A window 100 over its floor 600 s from its reset holds, and its line names others' burn.
+    harness.clock.advance(60.0);
+    assert!(harness.request(Kind::Read, "graphql", Some(1)) > 0.0);
+    let line = &harness.notices()[0];
+    let mean = figure(line, "others burn ", "/min mean");
+    let peak = figure(line, "/min mean, ", "/min peak");
+    let busiest = RecordedBurn::busiest_window_per_minute();
+    assert!(
+        (peak - busiest).abs() < 1.0,
+        "the peak is the most other work spent of one window in an hour, {busiest:.2}, not both windows' {}: {line}",
+        recorded_burn::BUSY_PER_MINUTE
+    );
+    assert!(
+        (mean - busiest).abs() < 1.5,
+        "the mean is the busiest window's own, {busiest:.2}: {line}"
+    );
+}
+
+#[test]
+fn others_spending_heavily_in_one_window_is_their_peak_and_a_full_window_holds_for_the_reserve() {
+    // Other work takes 75 points a minute of one window through its whole hour, 4,425 by its
+    // last reading: a reserve of about 4,425 for the next window, full and an hour from its
+    // reset, more than the 4,000 above its floor. The heavy window itself holds requests as it
+    // nears its floor; what is asked of the next one is held for the reserve.
+    let reset = T0 + 3600;
+    let mut settings = shipped();
+    settings.peak_window_seconds = 3600;
+    let harness = Harness::new(settings, instant(T0), move |at| {
+        let at = at.timestamp();
+        let graphql = if at < reset {
+            reading("graphql", 5000 - ((at - T0) * 75 / 60) as u64, reset)
+        } else {
+            reading("graphql", 5000, reset + 3600)
+        };
+        vec![graphql, reading("core", 5000, at + 3600)]
+    });
+    // Read every 30 s, as a process refreshing between its calls does, until the first call
+    // after the heavy window's reset.
+    while harness
+        .waits()
+        .last()
+        .is_none_or(|wait| wait.reason != Reason::Reserve)
+        || harness.clock.now().timestamp() < reset
+    {
+        harness.runtime.block_on(
+            harness
+                .governor
+                .admit_call(&[DESTINATION.to_owned()], Kind::Read),
+        );
+        harness.end();
+        harness.clock.advance(30.0);
+    }
+    assert_eq!(
+        harness.waits().last().map(|wait| wait.reason),
+        Some(Reason::Reserve)
+    );
+    let line = harness.notices().last().cloned().unwrap();
+    assert!(
+        line.contains("remaining 5000 of 5000, floor 1000")
+            && line.contains("of the window resetting 2026-11-22T02:00:00Z"),
+        "the next window, full and an hour from its reset, held for the reserve: {line}"
+    );
+    let peak = figure(&line, "/min mean, ", "/min peak");
+    assert!(
+        (peak - 75.0).abs() < 2.0,
+        "the heavy window's own 75 a minute: {line}"
+    );
+    assert!(figure(&line, "reserve ", ";") > 3999.0, "{line}");
+}
+
+#[test]
+fn after_the_recorded_runs_readings_a_request_that_would_cross_the_floor_holds_for_it() {
+    // 1,000 left, the floor, 600 s from its reset: held for the floor until the window resets.
+    let burn = RecordedBurn { start: T0 };
+    let low = burn.end() + 600;
+    let harness = replayed(burn, move |at| {
+        if at.timestamp() < low {
+            reading("graphql", 1000, low)
+        } else {
+            reading("graphql", 5000, low + 3600)
+        }
+    });
+    assert!(harness.waits().is_empty(), "{:?}", harness.notices());
+    assert_eq!(harness.request(Kind::Read, "graphql", Some(1)), 600.0);
+    let waits = harness.waits();
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0].reason, Reason::Floor);
+    assert!(
+        harness.notices()[0].contains("remaining 1000 of 5000, floor 1000"),
+        "{:?}",
+        harness.notices()
+    );
 }

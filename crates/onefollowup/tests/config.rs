@@ -161,6 +161,36 @@ fn a_file_overrides_what_it_states_and_leaves_the_rest_defaulted() {
 }
 
 #[test]
+fn the_hosts_governor_settings_resolve_and_leave_every_other_governor_key_at_its_default() {
+    // This host's settings: a 20% floor and others' peak measured over an hour.
+    let (directory, inputs) =
+        with_file("governor:\n  floor_percent: 20\n  peak_window_seconds: 3600\n");
+    let settings = config::resolve(&inputs).expect("the host's settings resolve");
+    let governor = &settings.config().governor;
+    let shipped = config::defaults("test-host").governor;
+    assert_eq!(governor.floor_percent, 20.0);
+    assert_eq!(governor.peak_window_seconds, 3600);
+    assert_eq!(
+        config::GovernorSettings {
+            floor_percent: shipped.floor_percent,
+            peak_window_seconds: shipped.peak_window_seconds,
+            state_dir: shipped.state_dir.clone(),
+            ..governor.clone()
+        },
+        shipped,
+        "every other key at its shipped default"
+    );
+    assert!(
+        settings
+            .sources()
+            .iter()
+            .any(|(name, origin)| name == "governor" && *origin == file_origin(&directory)),
+        "{:?}",
+        settings.sources()
+    );
+}
+
+#[test]
 fn a_refusal_names_its_layer_in_words() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let mut inputs = inputs(directory.path());

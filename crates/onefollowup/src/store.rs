@@ -1961,8 +1961,10 @@ impl RequestGate for Gate {
                 content_creating: request.content_creating,
             })
             .await;
-        // Once admitted: any reading its admission took passed the gate, and ended, first.
-        self.progress.hinted(request.cost_hint);
+        // Once admitted: any reading its admission took passed the gate, and ended, first. A
+        // source's write to its own files is no request to a destination's backend.
+        self.progress
+            .hinted(request.cost_hint, request.resource != governor::OWN_FILES);
         Ok(())
     }
 
@@ -1996,6 +1998,9 @@ struct Counted {
     points: u64,
     /// The hint of the request last sent, until it ends.
     hint: Option<u64>,
+    /// Whether the request last sent went to a destination's backend, which is what a phase
+    /// counts: a source's write to its own files did not.
+    backend: bool,
     /// What its response said it cost, when it said.
     reported: Option<u64>,
 }
@@ -2046,9 +2051,10 @@ impl Progress {
         }
     }
 
-    fn hinted(&self, hint: Option<u64>) {
+    fn hinted(&self, hint: Option<u64>, backend: bool) {
         let mut counted = self.counted();
         counted.hint = hint;
+        counted.backend = backend;
         counted.reported = None;
     }
 
@@ -2061,8 +2067,9 @@ impl Progress {
         let line = {
             let mut counted = self.counted();
             let cost = counted.reported.take().or(counted.hint.take()).unwrap_or(0);
+            let backend = std::mem::take(&mut counted.backend);
             match counted.phase.clone() {
-                Some(phase) => {
+                Some(phase) if backend => {
                     counted.requests += 1;
                     counted.points += cost;
                     counted.requests.is_multiple_of(PROGRESS_EVERY).then(|| {
@@ -2072,7 +2079,7 @@ impl Progress {
                         )
                     })
                 }
-                None => None,
+                _ => None,
             }
         };
         if let Some(line) = line {

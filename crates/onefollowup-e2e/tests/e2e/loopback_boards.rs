@@ -10,6 +10,14 @@
 //! the rows the recording dropped as not public kept as holes a cursor still counts, and each
 //! issue read as the recording holds it.
 //!
+//! Filing ([`Filed`]), the boards also take what one `onefollowup publish` writes: a
+//! create-only copy (`CREATION_CONTEXT`, `CREATE_ISSUE`, `CREATED_BOARD_ITEMS`,
+//! `WRITE_FIELD_VALUES`), a comment add-many (`ADD_COMMENTS`) and an update-many's field round
+//! (`WRITE_TASKS`), every later read of an issue showing what was written to it. A filing
+//! board carries the `Priority` single-select field a source with `priority_mapping` writes,
+//! every issue at `Medium` until written, and the `onetaskgraph.origin` text field a copy
+//! writes.
+//!
 //! Search follows GitHub's own rules as far as the walk needs them: the `project:<owner>/<n>`
 //! and `is:` qualifiers scope it, `in:title`, `in:body` or `in:title,body` pick the fields, each
 //! quoted phrase must appear in one of them (word-start match, case-insensitive, so a term
@@ -651,6 +659,15 @@ pub fn name_of(document: &str) -> String {
         ("ISSUE_DETAIL", documents::ISSUE_DETAIL),
         ("ISSUE_RELATIONS", documents::ISSUE_RELATIONS),
         ("ISSUE", documents::ISSUE),
+        ("ORIGIN_LOOKUP", documents::ORIGIN_LOOKUP),
+        ("CREATION_CONTEXT", documents::CREATION_CONTEXT),
+        ("BOARD_FIELDS", documents::BOARD_FIELDS),
+        ("REPOSITORY", documents::REPOSITORY),
+        ("CREATE_ISSUE", documents::CREATE_ISSUE),
+        ("CREATED_BOARD_ITEMS", documents::CREATED_BOARD_ITEMS),
+        ("WRITE_FIELD_VALUES", documents::WRITE_FIELD_VALUES),
+        ("ADD_COMMENTS", documents::ADD_COMMENTS),
+        ("WRITE_TASKS", documents::WRITE_TASKS),
     ] {
         if document == known {
             return name.to_owned();
@@ -773,4 +790,444 @@ pub fn answer(boards: &[Board], received: &Received) -> Answered {
         rows,
         searches,
     }
+}
+
+/// The board's `Priority` field: the options a source's `priority_mapping` lands on by default.
+fn priority_field() -> Value {
+    json!({"__typename": "ProjectV2SingleSelectField", "id": "F_priority", "name": "Priority", "options": [
+        {"id": "O_urgent", "name": "Urgent"},
+        {"id": "O_high", "name": "High"},
+        {"id": "O_medium", "name": "Medium"},
+        {"id": "O_low", "name": "Low"},
+    ]})
+}
+
+/// The board's text field onetaskgraph writes a copied item's origin to.
+fn origin_field() -> Value {
+    json!({"__typename": "ProjectV2Field", "id": "F_origin", "name": "onetaskgraph.origin", "dataType": "TEXT"})
+}
+
+/// The name of the option `id` of a filing board's single-select `field`.
+fn option_name(field: &Value, id: &str) -> Option<String> {
+    field["options"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == id)
+        .and_then(|option| option["name"].as_str())
+        .map(str::to_owned)
+}
+
+/// An issue a filing loopback created, and the board it was filed on, by its project id.
+#[derive(Debug, Clone)]
+struct Created {
+    id: String,
+    project: String,
+}
+
+/// What publish wrote to a filing loopback's boards: the issues it created, each issue's board
+/// field values written since, by issue id and field name, its title and body, the comments
+/// added to each, and when each was last changed.
+#[derive(Debug, Default)]
+pub struct Filed {
+    created: Vec<Created>,
+    fields: HashMap<String, std::collections::BTreeMap<String, String>>,
+    /// Each issue's title and body as an update wrote them, by issue id and key.
+    issues: HashMap<String, std::collections::BTreeMap<String, String>>,
+    comments: HashMap<String, u64>,
+    changed: HashMap<String, String>,
+    comments_added: u64,
+}
+
+impl Filed {
+    /// What a board holds before publish writes anything: each `(issue id, origin)` given, an
+    /// issue of the board whose origin field already holds that origin — a project an earlier
+    /// copy filed, which a task copy files its tasks under.
+    #[must_use]
+    pub fn holding(origins: &[(String, String)]) -> Self {
+        let mut filed = Self::default();
+        for (issue, origin) in origins {
+            filed
+                .fields
+                .entry(issue.clone())
+                .or_default()
+                .insert("onetaskgraph.origin".to_owned(), origin.clone());
+        }
+        filed
+    }
+
+    /// The issue whose board item is `item`: every item id is `PVTI_` and its issue's id.
+    fn issue_of(item: &str) -> String {
+        item.strip_prefix("PVTI_").unwrap_or(item).to_owned()
+    }
+
+    /// Write one `updateProjectV2ItemFieldValue` input, as GitHub would: its option or text on
+    /// the field it names, the item changed now. Answers the item it wrote.
+    fn write_field(&mut self, input: &Value, now: &str) -> Value {
+        let item = input["itemId"].as_str().unwrap_or_default();
+        let issue = Self::issue_of(item);
+        let field = input["fieldId"].as_str().unwrap_or_default();
+        let option = input["value"]["singleSelectOptionId"].as_str();
+        let (name, value) = match field {
+            "F_status" => (
+                "Status",
+                option.and_then(|id| option_name(&status_field(), id)),
+            ),
+            "F_priority" => (
+                "Priority",
+                option.and_then(|id| option_name(&priority_field(), id)),
+            ),
+            "F_origin" => (
+                "onetaskgraph.origin",
+                input["value"]["text"].as_str().map(str::to_owned),
+            ),
+            other => panic!("a filing board has no field {other}"),
+        };
+        let value = value.unwrap_or_else(|| panic!("no option of {name} in {input}"));
+        self.fields
+            .entry(issue.clone())
+            .or_default()
+            .insert(name.to_owned(), value);
+        self.changed.insert(issue, now.to_owned());
+        json!({"projectV2Item": {"id": item}})
+    }
+
+    /// Clear one field value a `clearProjectV2ItemFieldValue` input names, the item changed now.
+    /// Answers the item it cleared.
+    fn clear_field(&mut self, input: &Value, now: &str) -> Value {
+        let item = input["itemId"].as_str().unwrap_or_default();
+        let issue = Self::issue_of(item);
+        let name = match input["fieldId"].as_str().unwrap_or_default() {
+            "F_priority" => "Priority",
+            "F_origin" => "onetaskgraph.origin",
+            other => panic!("a filing board clears no field {other}"),
+        };
+        self.fields
+            .entry(issue.clone())
+            .or_default()
+            .insert(name.to_owned(), String::new());
+        self.changed.insert(issue, now.to_owned());
+        json!({"projectV2Item": {"id": item}})
+    }
+
+    /// Every `Issue` object in `answer` as it reads after what was written: its board item's
+    /// field values, its item's `updatedAt` and its comment count — a `Priority` of `Medium`
+    /// where none was written.
+    pub fn overlay(&self, answer: &mut Value) {
+        match answer {
+            Value::Array(values) => values.iter_mut().for_each(|one| self.overlay(one)),
+            Value::Object(object) => {
+                if object.get("__typename").and_then(Value::as_str) == Some("Issue")
+                    && let Some(id) = object.get("id").and_then(Value::as_str).map(str::to_owned)
+                {
+                    self.overlay_issue(&id, object);
+                }
+                object.values_mut().for_each(|one| self.overlay(one));
+            }
+            _ => {}
+        }
+    }
+
+    fn overlay_issue(&self, id: &str, issue: &mut serde_json::Map<String, Value>) {
+        let written = self.fields.get(id);
+        if let Some(updated) = self.issues.get(id) {
+            for (key, text) in updated {
+                issue.insert(key.clone(), json!(text));
+            }
+        }
+        if let Some(at) = self.changed.get(id)
+            && issue.contains_key("updatedAt")
+            && self.issues.contains_key(id)
+        {
+            issue.insert("updatedAt".to_owned(), json!(at));
+        }
+        if let Some(count) = self.comments.get(id)
+            && let Some(total) = issue
+                .get_mut("commentCount")
+                .and_then(|count| count.get_mut("totalCount"))
+        {
+            *total = json!(total.as_u64().unwrap_or(0) + count);
+        }
+        if let Some(fields) = issue
+            .get_mut("boards")
+            .and_then(|boards| boards["nodes"].as_array_mut())
+        {
+            for board in fields {
+                if let Some(nodes) = board["project"]["fields"]["nodes"].as_array_mut()
+                    && !nodes.iter().any(|field| field["name"] == "Priority")
+                {
+                    nodes.push(priority_field());
+                    nodes.push(origin_field());
+                }
+            }
+        }
+        let Some(items) = issue
+            .get_mut("projectItems")
+            .and_then(|items| items["nodes"].as_array_mut())
+        else {
+            return;
+        };
+        for item in items {
+            if let Some(at) = self.changed.get(id) {
+                item["updatedAt"] = json!(at);
+            }
+            let Some(values) = item["fieldValues"]["nodes"].as_array_mut() else {
+                continue;
+            };
+            let priority = written
+                .and_then(|fields| fields.get("Priority"))
+                .map_or("Medium", String::as_str);
+            if let Some(status) = written.and_then(|fields| fields.get("Status")) {
+                for value in values.iter_mut() {
+                    if value["field"]["name"] == "Status" {
+                        value["name"] = json!(status);
+                    }
+                }
+            }
+            if !priority.is_empty()
+                && !values
+                    .iter()
+                    .any(|value| value["field"]["name"] == "Priority")
+            {
+                values.push(json!({"name": priority, "field": priority_field()}));
+            }
+            if let Some(origin) = written
+                .and_then(|fields| fields.get("onetaskgraph.origin"))
+                .filter(|origin| !origin.is_empty())
+            {
+                values.push(json!({"text": origin, "field": origin_field()}));
+            }
+        }
+    }
+}
+
+/// Answer one GraphQL request a publish sends a filing loopback that only a filing board takes —
+/// a write, or a read of what a create needs or made — or `None` for a read [`answer`] answers.
+/// `now` is the instant GitHub answers at, which every write stamps on what it changed.
+pub fn answer_filing(
+    boards: &[Board],
+    filed: &mut Filed,
+    received: &Received,
+    now: &str,
+) -> Option<Answered> {
+    let variables = &received.variables;
+    let document = name_of(&received.document);
+    let fields = || json!({"nodes": [status_field(), priority_field(), origin_field()], "pageInfo": {"hasNextPage": false}});
+    let board_of = |owner: &Value, number: &Value| {
+        boards
+            .iter()
+            .find(|board| {
+                board.owner == owner.as_str().unwrap_or_default()
+                    && Some(board.number) == number.as_u64()
+            })
+            .map(|board| json!({"projectV2": {"id": board.project_id(), "fields": fields()}}))
+    };
+    let repository = |owner: &Value, name: &Value| {
+        let name_with_owner = format!(
+            "{}/{}",
+            owner.as_str().unwrap_or_default(),
+            name.as_str().unwrap_or_default()
+        );
+        json!({"id": format!("R_{name_with_owner}"), "nameWithOwner": name_with_owner})
+    };
+    // Each sent slot `<prefix><n>` of a batched write, by its alias and input.
+    let sent = |prefix: &str, send: &str, slots: usize| -> Vec<(String, Value)> {
+        (0..slots)
+            .filter(|slot| variables[format!("{send}{slot}")] == true)
+            .map(|slot| {
+                (
+                    format!("{prefix}{slot}"),
+                    variables[format!("{prefix}{slot}")].clone(),
+                )
+            })
+            .collect()
+    };
+    let data = match document.as_str() {
+        // The board's items whose origin field holds the origin asked for, by the board's own
+        // field filter; the body search answers nothing more.
+        "ORIGIN_LOOKUP" => {
+            let filter = variables["filter"].as_str().unwrap_or_default();
+            let origin = filter
+                .strip_prefix("onetaskgraph.origin:\"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or_default();
+            let items: Vec<Value> = boards
+                .iter()
+                .flat_map(|board| board.issues.iter().map(move |issue| (board, issue)))
+                .filter(|(_, issue)| {
+                    filed
+                        .fields
+                        .get(&issue.id)
+                        .and_then(|fields| fields.get("onetaskgraph.origin"))
+                        == Some(&origin.to_owned())
+                })
+                .map(|(board, issue)| {
+                    let mut content = node(board, issue);
+                    filed.overlay(&mut content);
+                    let mut item = content["projectItems"]["nodes"][0].clone();
+                    if let Some(held) = content.as_object_mut() {
+                        held.remove("projectItems");
+                    }
+                    item["content"] = content;
+                    item
+                })
+                .collect();
+            assert!(
+                filed.created.iter().all(|created| filed
+                    .fields
+                    .get(&created.id)
+                    .and_then(|fields| fields.get("onetaskgraph.origin"))
+                    != Some(&origin.to_owned())),
+                "an origin lookup of an issue the loopback created: grow loopback_boards.rs"
+            );
+            json!({
+                "originItems": {"projectV2": {"items": {"nodes": items, "pageInfo": {"hasNextPage": false, "endCursor": null}}}},
+                "search": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
+            })
+        }
+        "CREATION_CONTEXT" => json!({
+            "boardFields": board_of(&variables["owner"], &variables["number"]),
+            "repository": repository(&variables["repositoryOwner"], &variables["repositoryName"]),
+        }),
+        "BOARD_FIELDS" => {
+            json!({"boardFields": board_of(&variables["owner"], &variables["number"])})
+        }
+        "REPOSITORY" => json!({"repository": repository(&variables["owner"], &variables["name"])}),
+        "CREATE_ISSUE" => {
+            let input = &variables["input"];
+            let repository = input["repositoryId"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("R_"))
+                .unwrap_or_default()
+                .to_owned();
+            let project = input["projectV2Ids"][0]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let number = 100_000 + filed.created.len() as u64 + 1;
+            let id = format!("I_created_{number}");
+            filed.created.push(Created {
+                id: id.clone(),
+                project,
+            });
+            filed.changed.insert(id.clone(), now.to_owned());
+            json!({"createIssue": {"issue": {
+                "id": id,
+                "number": number,
+                "url": format!("https://github.com/{repository}/issues/{number}"),
+            }}})
+        }
+        "CREATED_BOARD_ITEMS" => {
+            let mut result = serde_json::Map::new();
+            for slot in 0..21 {
+                if variables[format!("read{slot}")] != true {
+                    continue;
+                }
+                let id = variables[format!("id{slot}")].as_str().unwrap_or_default();
+                let node = filed
+                    .created
+                    .iter()
+                    .find(|one| one.id == id)
+                    .map(|created| {
+                        let status = filed
+                            .fields
+                            .get(id)
+                            .and_then(|fields| fields.get("Status"))
+                            .map(|name| json!({"name": name}));
+                        json!({"id": created.id, "projectItems": {"nodes": [{
+                            "id": format!("PVTI_{}", created.id),
+                            "project": {"id": created.project},
+                            "status": status,
+                        }]}})
+                    });
+                result.insert(format!("i{slot}"), node.unwrap_or(Value::Null));
+            }
+            Value::Object(result)
+        }
+        "WRITE_FIELD_VALUES" => {
+            let mut result = serde_json::Map::new();
+            for (alias, input) in sent("field", "send", 19) {
+                result.insert(alias, filed.write_field(&input, now));
+            }
+            Value::Object(result)
+        }
+        "WRITE_TASKS" => {
+            let mut result = serde_json::Map::new();
+            for (alias, input) in sent("field", "sendField", 19) {
+                result.insert(alias, filed.write_field(&input, now));
+            }
+            for (alias, input) in sent("clear", "sendClear", 11) {
+                result.insert(alias, filed.clear_field(&input, now));
+            }
+            for (alias, input) in sent("update", "sendUpdate", 11) {
+                let id = input["id"].as_str().unwrap_or_default().to_owned();
+                for key in ["title", "body"] {
+                    if let Some(text) = input[key].as_str() {
+                        filed
+                            .issues
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(key.to_owned(), text.to_owned());
+                    }
+                }
+                assert!(
+                    input["state"].is_null() && input["labelIds"].is_null(),
+                    "a filing board updates an issue's title and body alone: {input}"
+                );
+                filed.changed.insert(id.clone(), now.to_owned());
+                let mut node = commented(boards, &id, false)
+                    .unwrap_or_else(|| panic!("no issue {id} on the filing boards"));
+                filed.overlay(&mut node);
+                result.insert(alias, json!({"issue": node}));
+            }
+            Value::Object(result)
+        }
+        "ADD_COMMENTS" => {
+            let mut result = serde_json::Map::new();
+            for (alias, input) in sent("comment", "send", 11) {
+                let subject = input["subjectId"].as_str().unwrap_or_default().to_owned();
+                filed.comments_added += 1;
+                *filed.comments.entry(subject.clone()).or_default() += 1;
+                filed.changed.insert(subject.clone(), now.to_owned());
+                let number = filed.comments_added;
+                result.insert(
+                    alias,
+                    json!({
+                        "subject": {"id": subject},
+                        "commentEdge": {"node": {
+                            "id": format!("IC_filed_{number}"),
+                            "databaseId": number,
+                            "url": format!("https://github.com/{}#issuecomment-{number}", subject),
+                            "author": {"__typename": "User", "login": "follow-up-bot"},
+                            "body": input["body"],
+                            "createdAt": now,
+                            "updatedAt": now,
+                            "lastEditedAt": null,
+                        }},
+                    }),
+                );
+            }
+            Value::Object(result)
+        }
+        _ => return None,
+    };
+    let rows = match document.as_str() {
+        "CREATED_BOARD_ITEMS" => data.as_object().map_or(0, |held| {
+            held.values().filter(|one| !one.is_null()).count() as u64
+        }),
+        _ => 0,
+    };
+    Some(Answered {
+        answer: json!({"data": data}),
+        document,
+        rows,
+        searches: Vec::new(),
+    })
+}
+
+/// Whether `document`, by the name [`name_of`] gives it, writes rather than reads.
+pub fn writes(document: &str) -> bool {
+    matches!(
+        document,
+        "CREATE_ISSUE" | "WRITE_FIELD_VALUES" | "WRITE_TASKS" | "ADD_COMMENTS"
+    )
 }

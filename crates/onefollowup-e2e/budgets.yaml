@@ -228,3 +228,72 @@ budgets:
     unit: seconds
     direction: max
     threshold: 300
+  # One publish of the batch this host's slow follow-up run of 2026-11-28 filed, recorded by
+  # tests/e2e/publish_cost.rs: the built `publish` process's elapsed from spawn to exit, timed
+  # with a monotonic clock, every governor hold inside it as real time, plus each GitHub request
+  # it sent at its charged seconds — reads at the recorded real request of the same document and
+  # page sizes (tests/e2e/fixtures/real-board/requests.json), writes at the recorded run's 88 s
+  # of non-held time spread evenly over the journey's write requests (manager ruling a0) — which
+  # a loopback answering in milliseconds cannot reproduce; nothing sleeps for them. Basis, a
+  # design target from the goal that filing takes about as long as its own requests: twice the
+  # recorded run's non-held time. Evidence, the recorded run under 0.14.1 on the real board at
+  # this workload: publish ran 3,103 s (12:37:44.9 to 13:29:27.7 UTC), 3,015 s of it in five
+  # `reserve` holds of 1,246, 274, 31, 31 and 1,433 s with 102 quota reads, about 88 s for its
+  # five operations. The journey records the figure rounded up to whole seconds. About 60
+  # seconds to report, as above.
+  - id: publish-seconds-per-batch
+    description: >-
+      Seconds one realistic publish takes: one `onefollowup publish` of the recorded batch's
+      shape to its result — the built process's elapsed from spawn to exit, timed with a
+      monotonic clock, governor holds included as real time, plus each GitHub request it sends
+      at its charged seconds — while other work spends the same token. The workload: 5
+      operations (1 new ticket copied, 2 evidence comments, 2 re-estimates) to a GitHub
+      Projects board at the followups board's shape (2,138 issues, 465 open), the token answered
+      from two interleaved 5,000-point windows — the answering one at 5,000 remaining,
+      resetting 3,600 s after the start, the other at 4,800, resetting 1,800 s after it — that
+      other work spends at 14.3 points a minute, the shared governor state carrying others'
+      history at a 14.3-a-minute mean and a 104.9-a-minute peak over a 3,600-s span as 0.14.1's
+      burn counted it, the governor at a 20% floor, `peak_window_seconds: 3600` and the shipped
+      seeds of 40 a minute on graphql and 60 on core. The detail gives each hold with its
+      reason, window, remaining, floor and reserve, others' burn as the governor attributed it,
+      and requests, points and seconds by operation (copy, comment, re-estimate, read-back). It
+      protects filing a run's follow-up tickets while its context is fresh.
+    measure: reported
+    command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
+    unit: seconds
+    direction: max
+    threshold: 180
+  # The same journey's points: the GitHub GraphQL points that publish spends of its own, from its
+  # first destination request to its result, counted from its own progress lines — each
+  # request's reported cost, else its hint — and never from a window's fall. The loopback
+  # charges each write GitHub's published mutation cost and each read what the recorded real
+  # request of the same document and page sizes cost (manager ruling a0: publish's own
+  # real-board points cannot be measured without board writes beyond an ordinary run). Basis,
+  # GitHub's published GraphQL rate-limit calculation, under which each mutation request costs 1
+  # point and a read of the board's shape what its recorded request cost (1 point each), by
+  # arithmetic over publish's batched design: a create-only copy (its context read, issue
+  # creation, board item read and field writes), one comment add-many for both comments, one
+  # update-many for both re-estimates and their reads, about 10 requests, so about 10 points;
+  # the threshold leaves room for a split write and a re-read of lost answers. The recorded run
+  # printed no points of publish's own. About 60 seconds to report, as above.
+  # llmlint: ignore[budgets_track_product_owner_outcomes] Manager ruling a5's reason, restated for publish: `follow-up-batch-store-operations` counts store calls, and a batched write is one call whatever it costs, so the points publish spends are held by a budget of their own.
+  # plan_budget_basis_matches_evidence (the plan's rule, not one this repository configures): manager ruling a0: publish's own real-board points cannot be measured without board writes beyond an ordinary run, so this budget rests on GitHub's published mutation cost; the next ordinary follow-up run after adoption is the real-board check.
+  - id: publish-graphql-points-per-batch
+    description: >-
+      Publish's own GitHub points per batch: the GitHub GraphQL points one `onefollowup publish`
+      of the recorded batch's shape spends of its own, from its first destination request to
+      its result, counted from publish's own reported costs (each request's reported cost,
+      else its hint) and never from a window's fall, writes charged at GitHub's published
+      mutation cost and reads at the recorded real request of the same document and page
+      sizes. The workload: the publish, board, token and other work of
+      `publish-seconds-per-batch` — 5 operations (1 new ticket copied, 2 evidence comments, 2
+      re-estimates) on a board at the followups shape (2,138 issues), from two interleaved
+      5,000-point windows that other work spends at 14.3 points a minute. The detail gives
+      points and requests by operation (copy, comment, re-estimate, read-back), and each
+      window's fall beside publish's own spend. It protects the hourly GitHub allowance every
+      run on the host's token shares.
+    measure: reported
+    command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
+    unit: points
+    direction: max
+    threshold: 25

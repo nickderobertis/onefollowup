@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1](https://github.com/nickderobertis/onefollowup/compare/v0.15.0...v0.15.1) - 2026-11-28
+
+### Fixed
+
+- *(governor)* count as others' burn only what they spent in one window, so publish stops waiting on a full allowance ([#105](https://github.com/nickderobertis/onefollowup/pull/105))
+
 ## [0.15.0](https://github.com/nickderobertis/onefollowup/compare/v0.14.1...v0.15.0) - 2026-11-28
 
 ### Added

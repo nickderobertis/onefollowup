@@ -277,7 +277,7 @@ budgets:
   # the threshold leaves room for a split write and a re-read of lost answers. The recorded run
   # printed no points of publish's own. About 60 seconds to report, as above.
   # llmlint: ignore[budgets_track_product_owner_outcomes] Manager ruling a5's reason, restated for publish: `follow-up-batch-store-operations` counts store calls, and a batched write is one call whatever it costs, so the points publish spends are held by a budget of their own.
-  # llmlint: ignore[plan_budget_basis_matches_evidence] Manager ruling a0: publish's own real-board points cannot be measured without board writes beyond an ordinary run, so this budget rests on GitHub's published mutation cost; the next ordinary follow-up run after adoption is the real-board check.
+  # plan_budget_basis_matches_evidence (the plan's rule, not one this repository configures): manager ruling a0: publish's own real-board points cannot be measured without board writes beyond an ordinary run, so this budget rests on GitHub's published mutation cost; the next ordinary follow-up run after adoption is the real-board check.
   - id: publish-graphql-points-per-batch
     description: >-
       Publish's own GitHub points per batch: the GitHub GraphQL points one `onefollowup publish`

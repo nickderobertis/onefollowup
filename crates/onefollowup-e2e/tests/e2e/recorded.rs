@@ -149,3 +149,11 @@ pub fn rate_limit_seconds() -> f64 {
         .as_f64()
         .expect("the rate-limit read's seconds")
 }
+
+/// The seconds GitHub took to answer the recorded single-issue read (`ISSUE`): what a filing
+/// loopback charges a read of one node no real request of its binding was recorded for.
+pub fn single_issue_seconds() -> f64 {
+    price_of("ISSUE boardItems=3 duplicates=true first=100 nestedFirst=50")
+        .expect("the recorded single-issue read")
+        .seconds
+}

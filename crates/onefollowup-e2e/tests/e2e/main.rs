@@ -36,9 +36,12 @@ mod outstanding;
 mod pending_recovery;
 mod prepare_cost;
 mod private_drafts;
+mod publish_cost;
 mod real_board;
 mod real_workload;
 mod recorded;
+#[path = "../recorded_burn/mod.rs"]
+mod recorded_burn;
 mod refusals;
 mod refused_accounts;
 mod renamed_shape;

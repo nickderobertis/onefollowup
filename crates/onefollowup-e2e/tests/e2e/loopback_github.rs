@@ -15,6 +15,10 @@
 //! every response and every rate-limit read answered by the next window in turn — while other
 //! work spends both at a steady rate in real time.
 //!
+//! Filing ([`LoopbackGitHub::filing`]), it also takes what one `onefollowup publish` writes to
+//! the boards (`loopback_boards::Filed`), and dates every response as GitHub does, which is what
+//! lets a read spell an item's version.
+//!
 //! Grown from the loopback `crates/onefollowup/tests/governor_loopback.rs` serves in process;
 //! onetaskgraph's own loopback board is not published for other repositories to use.
 
@@ -69,6 +73,11 @@ pub enum Pricing {
     /// same document and page sizes (`recorded`); a rate-limit read at the seconds GitHub took
     /// for one.
     Recorded,
+    /// A read as [`Self::Recorded`] prices it where a real request of its binding was recorded,
+    /// else at its published price and the seconds of the recorded single-issue read; a write
+    /// at its published price — a mutation's point — and no seconds, which the recorded run's
+    /// writes took in all and a journey charges itself.
+    Filing,
 }
 
 #[derive(Default)]
@@ -84,6 +93,8 @@ struct Held {
     searched: bool,
     /// How long each window lasts once the first resets, in seconds; an hour when 0.
     period: i64,
+    /// What publish wrote, on a filing loopback.
+    filed: Option<crate::loopback_boards::Filed>,
 }
 
 /// One request the loopback answered, as it charged it.
@@ -238,6 +249,23 @@ impl LoopbackGitHub {
         )
     }
 
+    /// [`Self::sharing`] `boards` as boards publish files to, priced by [`Pricing::Filing`],
+    /// holding what `filed` says they already hold.
+    pub fn filing(
+        shared: &Shared,
+        boards: Vec<crate::loopback_boards::Board>,
+        filed: crate::loopback_boards::Filed,
+    ) -> Self {
+        Self::listening(
+            Token::shared(shared),
+            Held {
+                boards: Some((Arc::new(boards), Pricing::Filing)),
+                filed: Some(filed),
+                ..Held::default()
+            },
+        )
+    }
+
     /// The same loopback, each window after the first lasting `seconds` rather than an hour.
     pub fn with_period(self, seconds: i64) -> Self {
         self.held.lock().expect("the log").period = seconds;
@@ -267,6 +295,11 @@ impl LoopbackGitHub {
 
     pub fn received(&self) -> Vec<Received> {
         self.held.lock().expect("the log").received.clone()
+    }
+
+    /// Answer from `shared`'s windows from now on, other work spending them at its rate.
+    pub fn share(&self, shared: &Shared) {
+        *self.token.lock().expect("the token") = Token::shared(shared);
     }
 
     pub fn set_quota(&self, quota: Quota) {
@@ -361,8 +394,20 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             };
             match &boards {
                 Some((boards, pricing)) => {
-                    let answered = crate::loopback_boards::answer(boards, &received);
                     let mut held = held.lock().expect("the log");
+                    let answered = match held.filed.as_mut() {
+                        Some(filed) => {
+                            let now = chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                            let mut answered = crate::loopback_boards::answer_filing(
+                                boards, filed, &received, &now,
+                            )
+                            .unwrap_or_else(|| crate::loopback_boards::answer(boards, &received));
+                            filed.overlay(&mut answered.answer);
+                            answered
+                        }
+                        None => crate::loopback_boards::answer(boards, &received),
+                    };
                     let searching = !answered.searches.is_empty();
                     let (points, seconds) = match pricing {
                         Pricing::FirstSearchAt(points) if searching && !held.searched => {
@@ -372,6 +417,24 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                             let price =
                                 crate::recorded::price(&answered.document, &received.variables);
                             (price.points, price.seconds)
+                        }
+                        Pricing::Filing => {
+                            let published = crate::graphql_cost::points(
+                                &received.document,
+                                &received.variables,
+                            );
+                            if crate::loopback_boards::writes(&answered.document) {
+                                (published, 0.0)
+                            } else {
+                                let binding = crate::recorded::binding(
+                                    &answered.document,
+                                    &received.variables,
+                                );
+                                crate::recorded::price_of(&binding).map_or_else(
+                                    || (published, crate::recorded::single_issue_seconds()),
+                                    |price| (price.points, price.seconds),
+                                )
+                            }
                         }
                         _ => (
                             crate::graphql_cost::points(&received.document, &received.variables),
@@ -420,6 +483,16 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             }
         };
         let text = answer.to_string();
+        // Filing, every response is dated as GitHub dates one: a read spells an item's version
+        // only once its last change is a minute older than the response.
+        let dated = if held.lock().expect("the log").filed.is_some() {
+            format!(
+                "Date: {}\r\n",
+                chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT")
+            )
+        } else {
+            String::new()
+        };
         // Serving boards, every GraphQL answer carries the rate-limit headers GitHub sends on
         // each response, of the window that answered it: the governor reads its windows there.
         let limits = if boards.is_some() && !rate_limit {
@@ -434,7 +507,7 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
         };
         if write!(
             writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{limits}Content-Length: {}\r\n\r\n{text}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{dated}{limits}Content-Length: {}\r\n\r\n{text}",
             text.len()
         )
         .is_err()

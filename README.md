@@ -39,7 +39,7 @@ library is the `onefollowup` crate.
 | `ticket re-estimate --batch <ID> <ITEM>` | **Stage** an item's re-estimate. |
 | `ticket relate --batch <ID> --relation <NAME> --from <TICKET> --to <TICKET>` | **Stage** an edge of a relation the agent decides; a ticket is its root cause, its file, or an item the batch read. |
 | `check --batch <ID>` | Hold the batch's dispositions — each that files a ticket to its input's duplicate candidates too — tickets, edges and staged writes to the rules before anything is written; exit 0 when sound. |
-| `publish --batch <ID>` | Send the staged writes in batched store calls — under relations, the batch's edges in one `task parent set-many` and one `task link add-many` — and receipt every outcome. |
+| `publish --batch <ID>` | Send the staged writes in batched store calls — under relations, the batch's edges in one `task parent set-many` and one `task link add-many` — and receipt every outcome. It reports each destination call's progress on stderr (Progress, below). |
 | `settle --batch <ID>` | Read back only the writes no answer confirmed, run the `batch_settled` hook, retire the batch's working files. |
 | `comments gather [--batch <ID> \| --item <ID>] [--dry-run]` | List each destination's comments since its watermark in one comments-since listing — or every comment of the one item, or every item the batch filed — select each one to answer for the batch owning its item, and write the snapshot every later step reads (The comment pass, below). A dry run's result carries the `launch_command` that launches exactly that snapshot. |
 | `comments launches --snapshot <S>` | Claim the snapshot once and write one feedback file per batch it selected comments for, reading no destination; refused for a snapshot already launched, a dry run's older than `snapshot.launchable_for`, or one gathered before another sharing a comment was launched. |
@@ -805,12 +805,17 @@ candidate: only what the destination held when `prepare` searched is.
 snapshot read (`onefollowup prepare: snapshot read: started: batch <ID>`), the duplicate find
 on each source searched with its drafts and searches (`duplicate find on <source>: started: <N>
 drafts (<ids>), <M> searches`), the read of the kept hits with its items, and, under relations,
-the relation reads with their tickets — each ending `finished: <R> requests, <P> points`. While
+the relation reads with their tickets — each ending `finished: <R> requests, <P> points`.
+`publish` does the same for each destination call it makes: each copy (`onefollowup publish:
+copy: started: <N> new tickets to <destination>`, or bound tickets, or withdrawals), each
+`update-many` (`<N> updates on <source>`), each `comment add-many` (`<N> comments on
+<source>`) and, under relations, the edge writes. While
 a phase runs it writes one line every 20 store requests it sent, `<R> requests, <P> points so
-far`: the points each request's own response reported it cost (GitHub's `rateLimit { cost }`),
-or, where none reported one, the source's own estimate — never a window's fall, which other
-work on a shared token moves too, so a rate-limit read counts none. A phase that does not run
-prints nothing. The lines are for people, not
+far`: the requests it sent a destination's backend — a source's write to its own files is
+none — and the points each request's own response reported it cost (GitHub's `rateLimit {
+cost }`), or, where none reported one, the source's own estimate — never a window's fall,
+which other work on a shared token moves too, so a rate-limit read counts none. A phase that
+does not run prints nothing. The lines are for people, not
 a format: stdout and every record are the same with stderr discarded.
 
 **The shipped ticket shape.** The verifying agent writes every part plain
@@ -852,7 +857,13 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   its hint.
 - **Others' burn.** The fall in remaining between two readings of one window, less the cost
   reported by the response carrying the later one and less own spend no reading showed in
-  between, over the interval, kept window by window. The reserve uses the peak in any one
+  between, over the interval, kept window by window: each interval belongs to the window (by
+  its reset) both readings named, so a fall is never taken between readings of two windows,
+  and a window's spend ends at its reset. The mean and peak are each window's own, the most
+  of any window remembered; two windows answering one token in turn are never added together,
+  since each keeps its own reserve. (0.14.1 and earlier added them, so a token other work
+  spent at 14.3 points a minute read as a 104.9-a-minute peak and held a full window for most
+  of an hour.) The reserve uses the peak in any one
   window over any `peak_window_seconds` within the last `burn_history_seconds`, never less than
   `min_peak_per_minute` — 40 GraphQL and 60 core points a minute, just above the 5-minute peaks
   measured on the shared token (35.6 and 57.1) — so a fresh process is protected before it has

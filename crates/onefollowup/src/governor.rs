@@ -97,7 +97,7 @@ pub const HELD_REFRESH: Duration = Duration::from_secs(30);
 
 /// The resource a source names a write to its own files by (onetaskgraph's `GatedRequest`
 /// vocabulary): no response to it reports a reading.
-const OWN_FILES: &str = "local";
+pub const OWN_FILES: &str = "local";
 
 /// What one request is estimated to cost when nothing better is known: no hint was given and
 /// no response has shown what a request of its kind costs.

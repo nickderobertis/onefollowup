@@ -17,6 +17,7 @@ mod configuration;
 mod default_shape;
 mod duplicates;
 mod edges;
+mod governed_answering;
 mod hook_context;
 mod journey;
 mod outstanding;
@@ -36,3 +37,8 @@ mod template_data;
 mod template_edges;
 mod template_refusals;
 mod world;
+
+#[path = "../../../onefollowup-e2e/tests/recorded_burn/mod.rs"]
+mod recorded_burn;
+#[path = "../support/mod.rs"]
+mod support;

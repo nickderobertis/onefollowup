@@ -18,7 +18,7 @@ const A: &str = "nightly-2026-11-01";
 const B: &str = "nightly-2026-11-02";
 
 /// The configuration naming the scratch script, each placeholder its own argument.
-const CONFIG: &str = "host_label: build-host-1\ncomments:\n  launch_command: [answer-batch, '{batch}', '{feedback}', '{snapshot}']\n";
+pub const CONFIG: &str = "host_label: build-host-1\ncomments:\n  launch_command: [answer-batch, '{batch}', '{feedback}', '{snapshot}']\n";
 
 /// One call the script recorded: its batch, feedback file and snapshot, and whether the
 /// feedback file was there when it ran.
@@ -32,7 +32,7 @@ struct Call {
 
 /// A world configured by `config`, with `answer-batch` on its `PATH`, and one ticket each of
 /// `A` and `B` carrying one person's comment: `(world, [(item, comment id)])`.
-fn answering_world(config: &str) -> (World, Vec<(String, String)>) {
+pub fn answering_world(config: &str) -> (World, Vec<(String, String)>) {
     let mut world = World::new(&[DESTINATION], config);
     let root = world.shell_root();
     // The answering agent, as a shell script: it records the call, fails where `fail-<batch>`

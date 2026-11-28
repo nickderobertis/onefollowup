@@ -484,10 +484,21 @@ fn publish_on_full_allowance() -> Published {
 }
 
 #[test]
-fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operations_without_a_hold() {
+fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operations_without_a_hold_counting_its_own_requests_and_points()
+ {
     let Published {
-        stderr, published, ..
+        github,
+        state_dir,
+        before,
+        windows_before,
+        windows_after,
+        elapsed,
+        stderr,
+        published,
+        ..
     } = publish_on_full_allowance();
+
+    // All five operations written, and no governor wait.
     let outcomes: Vec<(String, String)> = published["outcomes"]
         .as_array()
         .expect("outcomes")
@@ -514,21 +525,6 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operation
         "no governor hold on a full allowance: {stderr}"
     );
     assert!(holds(&stderr).is_empty(), "{stderr}");
-}
-
-#[test]
-fn a_publish_of_the_recorded_batch_counts_its_own_requests_and_points_as_the_loopback_charged_them()
-{
-    let Published {
-        github,
-        state_dir,
-        before,
-        windows_before,
-        windows_after,
-        elapsed,
-        stderr,
-        ..
-    } = publish_on_full_allowance();
 
     // Publish's own requests and points, as its progress lines count them, are what the
     // loopback charged its requests: each GraphQL request at the cost its response reported,

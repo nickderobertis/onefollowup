@@ -15,6 +15,11 @@
 //! every response and every rate-limit read answered by the next window in turn — while other
 //! work spends both at a steady rate in real time.
 //!
+//! Serving no boards, it answers a publish of evidence comments to single issues and a read of
+//! those issues with every comment added to each, and can be told to go wrong at its HTTP
+//! boundary as GitHub does ([`Faults`]): refuse reads or writes with HTTP 403, or take a
+//! comment and never answer the request, as a connection lost mid-write leaves one.
+//!
 //! Filing ([`LoopbackGitHub::filing`]), it also takes what one `onefollowup publish` writes to
 //! the boards (`loopback_boards::Filed`), and dates every response as GitHub does, which is what
 //! lets a read spell an item's version.
@@ -84,6 +89,10 @@ pub enum Pricing {
 struct Held {
     received: Vec<Received>,
     comments: u64,
+    /// Each comment added to an issue, by the issue: on the single-issue loopback.
+    added: std::collections::HashMap<String, Vec<Value>>,
+    /// How the single-issue loopback goes wrong.
+    faults: Faults,
     /// Every request answered, as the boards' pricing charged it.
     charged: Vec<Charged>,
     /// Generated boards answering board-scoped searches and node reads, and how each request
@@ -204,6 +213,17 @@ impl Token {
     }
 }
 
+/// How the single-issue loopback goes wrong, at its HTTP boundary.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Faults {
+    /// Refuse every read of an issue with HTTP 403.
+    pub refuse_reads: bool,
+    /// Refuse every mutation with HTTP 403, writing nothing.
+    pub refuse_writes: bool,
+    /// Take each comment a mutation adds, then never answer it.
+    pub stall_writes: bool,
+}
+
 /// The loopback GitHub.
 pub struct LoopbackGitHub {
     pub port: u16,
@@ -286,6 +306,27 @@ impl LoopbackGitHub {
             }
         });
         Self { port, held, token }
+    }
+
+    /// Go wrong as `faults` says from now on: the single-issue loopback alone.
+    pub fn set_faults(&self, faults: Faults) {
+        self.held.lock().expect("the log").faults = faults;
+    }
+
+    /// The bodies of the comments added to the issue `id`, in order.
+    pub fn comments_added(&self, id: &str) -> Vec<String> {
+        self.held
+            .lock()
+            .expect("the log")
+            .added
+            .get(id)
+            .map(|comments| {
+                comments
+                    .iter()
+                    .map(|comment| comment["body"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The GraphQL endpoint a source of this loopback names.
@@ -478,7 +519,35 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                     };
                     let mut held = held.lock().expect("the log");
                     held.received.push(received.clone());
-                    (graphql(&received, &mut held), window)
+                    let writes = received.document.trim_start().starts_with("mutation");
+                    let refused = if writes {
+                        held.faults.refuse_writes
+                    } else {
+                        held.faults.refuse_reads
+                    };
+                    if refused {
+                        drop(held);
+                        let text = r#"{"message":"Resource not accessible by integration"}"#;
+                        if write!(
+                            writer,
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                            text.len()
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    let answer = graphql(&received, &mut held);
+                    if writes && held.faults.stall_writes {
+                        // The write is taken; its answer never comes, until the client goes.
+                        drop(held);
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                    }
+                    (answer, window)
                 }
             }
         };
@@ -517,31 +586,76 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
     }
 }
 
+/// Add the comment `input` asks for, and answer what `addComment` answers.
+fn add_comment(input: &Value, held: &mut Held) -> Value {
+    let subject = input["subjectId"].as_str().unwrap_or_default().to_owned();
+    held.comments += 1;
+    let node = json!({
+        "id": format!("IC_{}", held.comments),
+        "databaseId": held.comments,
+        "url": format!("https://github.com/example/widgets/issues/1#issuecomment-{}", held.comments),
+        "author": {"__typename": "User", "login": "follow-up-bot"},
+        "body": input["body"].clone(),
+        "createdAt": "2026-11-22T00:00:00Z",
+        "updatedAt": "2026-11-22T00:00:00Z",
+        "lastEditedAt": null,
+    });
+    held.added
+        .entry(subject.clone())
+        .or_default()
+        .push(node.clone());
+    json!({"subject": {"id": subject}, "commentEdge": {"node": node}})
+}
+
+/// The issue `id` as a read of it answers, with every comment added to it when `comments`.
+fn read_issue(id: &str, comments: bool, held: &Held) -> Value {
+    let mut node = issue(id);
+    if comments {
+        let added = held.added.get(id).cloned().unwrap_or_default();
+        node["commentCount"] = json!({"totalCount": added.len()});
+        node["comments"] = json!({
+            "nodes": added,
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+        });
+    }
+    node
+}
+
 /// The answer to one GraphQL request.
 fn graphql(received: &Received, held: &mut Held) -> Value {
+    let variables = &received.variables;
+    match crate::loopback_boards::name_of(&received.document).as_str() {
+        "ADD_COMMENTS" => {
+            let mut answered = serde_json::Map::new();
+            for slot in 0..onetaskgraph_github_projects::COMMENT_BATCH {
+                if variables[format!("send{slot}")] == true {
+                    let input = variables[format!("comment{slot}")].clone();
+                    answered.insert(format!("comment{slot}"), add_comment(&input, held));
+                }
+            }
+            return json!({"data": answered});
+        }
+        "ISSUE_DETAILS" => {
+            let comments = variables["comments"] != false;
+            let mut answered = serde_json::Map::new();
+            for slot in 0..onetaskgraph_github_projects::DETAIL_BATCH {
+                let id = variables[format!("id{slot}")].as_str().unwrap_or_default();
+                answered.insert(format!("i{slot}"), read_issue(id, comments, held));
+            }
+            return json!({"data": answered});
+        }
+        "ISSUE_DETAIL" => {
+            let id = variables["id"].as_str().unwrap_or_default();
+            return json!({"data": {"node": read_issue(id, true, held)}});
+        }
+        _ => {}
+    }
     if received.adds_comment() {
-        let subject = received.variables["input"]["subjectId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        held.comments += 1;
-        let body = received.variables["input"]["body"].clone();
-        return json!({"data": {"addComment": {
-            "subject": {"id": subject},
-            "commentEdge": {"node": {
-                "id": format!("IC_{}", held.comments),
-                "databaseId": held.comments,
-                "url": format!("https://github.com/example/widgets/issues/1#issuecomment-{}", held.comments),
-                "author": {"login": "follow-up-bot"},
-                "body": body,
-                "createdAt": "2026-11-22T00:00:00Z",
-                "updatedAt": "2026-11-22T00:00:00Z",
-                "lastEditedAt": null,
-            }},
-        }}});
+        let input = variables["input"].clone();
+        return json!({"data": {"addComment": add_comment(&input, held)}});
     }
     if received.document.contains("node(id:$id)") {
-        let id = received.variables["id"].as_str().unwrap_or_default();
+        let id = variables["id"].as_str().unwrap_or_default();
         return json!({"data": {"node": issue(id)}});
     }
     json!({"data": null, "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a node"}]})

@@ -29,7 +29,7 @@ library is the `onefollowup` crate.
 | Command | What it does |
 |---|---|
 | `draft --batch <ID> --title <T> --repository <ORIGIN> [--path <P>]... [--author <LABEL>] [--stamp <KEY=VALUE>]...` | Record one draft; its body is read from stdin. Filed under the batch's drafts project, `<drafts_source>:<batch>`; see Private drafts, below. |
-| `snapshot --batch <ID> [--alias <ID>]...` | Run `prepare`'s input-set step alone — the drafts search for the batch and its aliases, and the `batch_preparing` hook — and say whether the batch holds anything to verify: `empty` is `true` exactly when the input set holds no draft and no hook input. It reads no destination and renders no task. An empty batch leaves no working file; a non-empty first pass is saved as the batch's state, which the next `prepare` continues without running the hook again. After a settled pass it reports the new pass's input set but saves nothing — the batch state cannot mark a pass open once its last one settled — so the next `prepare` opens that pass itself, running the hook and the drafts search again. Prints `{"schema_version": 1, "batch", "drafts", "inputs", "empty", "store_operations"}`. |
+| `snapshot --batch <ID> [--alias <ID>]...` | Run `prepare`'s input-set step alone — the drafts search for the batch and its aliases, and the `batch_preparing` hook — and say whether the batch holds anything to verify: `empty` is `true` exactly when the input set holds no draft and no hook input. It reads no destination and renders no task. An empty batch leaves no working file; a non-empty first pass is saved as the batch's state, which the next `prepare` continues without running the hook again. A pass stays open — reported from the state's input set, which the next `prepare` continues, running no hook and no drafts search — until no publish of it is unresolved: none yet, or one with a write `settle` has not closed out (`settle`, below). An earlier release's publish marked settled whose writes `pending.json` still holds as `unknown` for the batch is unresolved too, so such a batch is continued and its writes resumed. After a settled pass it reports the new pass's input set but saves nothing, so the next `prepare` opens that pass itself, running the hook and the drafts search again. Prints `{"schema_version": 1, "batch", "drafts", "inputs", "empty", "store_operations"}`. |
 | `prepare --batch <ID> [--alias <ID>]... [--unanswered]` | Snapshot the batch's inputs (its drafts and the `batch_preparing` hook's inputs), make its destination reads in one batched search per source searched — each input's duplicate queries going only to the source a ticket about it would land in (Duplicate candidates, below) — and one comments read — under relations, also one `task relations` read of the tickets found and one read of the tickets at their edges' other ends — and write the verifying agent's task, each input's duplicate candidates rendered in it; it continues a pass `snapshot` opened, running no hook again. It reports each phase's progress on stderr (Progress, below). Prints `{"schema_version": 1, "batch", "drafts", "inputs", "answers", "task_template"}`, with `absent_targets` and `missing_links` when there are any (Relations, below) and `duplicate_searches` under a kind whose duplicates the agent judges. |
 | `ticket validate --batch <ID> <TICKET>` | Hold one ticket to the rules; `absent_targets` names each edge its fields derive whose target does not exist. |
 | `ticket board-status --batch <ID> <ITEM>` | Read one destination item's state and comments from the batch's prepared reads. |
@@ -39,8 +39,8 @@ library is the `onefollowup` crate.
 | `ticket re-estimate --batch <ID> <ITEM>` | **Stage** an item's re-estimate. |
 | `ticket relate --batch <ID> --relation <NAME> --from <TICKET> --to <TICKET>` | **Stage** an edge of a relation the agent decides; a ticket is its root cause, its file, or an item the batch read. |
 | `check --batch <ID>` | Hold the batch's dispositions — each that files a ticket to its input's duplicate candidates too — tickets, edges and staged writes to the rules before anything is written; exit 0 when sound. |
-| `publish --batch <ID>` | Send the staged writes in batched store calls — under relations, the batch's edges in one `task parent set-many` and one `task link add-many` — and receipt every outcome. It reports each destination call's progress on stderr (Progress, below). |
-| `settle --batch <ID>` | Read back only the writes no answer confirmed, run the `batch_settled` hook, retire the batch's working files. |
+| `publish --batch <ID>` | Send the staged writes in batched store calls — under relations, the batch's edges in one `task parent set-many` and one `task link add-many` — and receipt every outcome. It first resumes what an earlier publish of the pass left unresolved: each write no receipt confirms that one batched read-back of the destination does not find, and each the store refused as a whole call (`store-refused`, which also receipts a write the source refused for the request rather than its item: its credential rejected, its rate limit hit, or the source unreachable), sent with the checked outbox's, a write in both once; no `check` is needed when the outbox is empty, since a passing one held them — and so a resumed copy whose ticket file no longer reads as that check held it (as its digest when it was first sent renders, for an earlier release's record) is withheld, receipted `unchecked`, sending none of the change until the ticket is staged again and checked. An earlier copy whose ticket the read-back finds an item for at its destination is not resent, whatever that item's content now reads, and binds the ticket to it, so no copy creates a second; a comment already on its item and a re-estimate already holding its estimate are not resent either. Exits 1 having written nothing when the read-back cannot tell whether an earlier write landed. It reports each destination call's progress on stderr (Progress, below). |
+| `settle --batch <ID>` | Read back only the writes no answer confirmed, record each refused for its own item in `pending.json`, run the `batch_settled` hook, retire the batch's working files. While a recorded write is unsent, unconfirmed (no answer recorded, and the read-back failed or was incomplete) or `store-refused`, it closes out nothing: it exits 1, still printing its document with `needs_attention` and each such write in `unresolved`, names each and the next action (`onefollowup publish --batch <ID>`) on stderr, runs no hook, retires nothing and leaves the publish open. |
 | `comments gather [--batch <ID> \| --item <ID>] [--dry-run]` | List each destination's comments since its watermark in one comments-since listing — or every comment of the one item, or every item the batch filed — select each one to answer for the batch owning its item, and write the snapshot every later step reads (The comment pass, below). A dry run's result carries the `launch_command` that launches exactly that snapshot. |
 | `comments launches --snapshot <S>` | Claim the snapshot once and write one feedback file per batch it selected comments for, reading no destination; refused for a snapshot already launched, a dry run's older than `snapshot.launchable_for`, or one gathered before another sharing a comment was launched. |
 | `comments check --feedback <F>` | Hold a feedback dispatch's response account to its snapshot, and its batch's tickets to changing only quoted issues' tickets; `sound` says whether it breaks no rule. |
@@ -458,7 +458,20 @@ and `settled` is `null`, since nothing was settled.
 }
 ```
 
+`resumed`, present when it is not 0, counts the outcomes after the outbox's: an earlier
+publish's writes this one sent again.
+
 #### `settle`
+
+A publish is marked settled only once every write of it is confirmed by its answer, found by
+the read-back, skipped as unchanged, or refused for its own item (`invalid`, `protected`,
+`route-command-failed` and the like, each recorded in `pending.json`). A batch that settles
+exits 0 with the document below. One that does not exits 1 with the same document, `hook`
+`null`, `retired` empty, `needs_attention` `true` and `unresolved` listing each write it could
+not close out — `{"write", "op", "item", "standing", "error"}`, `write` naming it by where the
+batch state records it (`publishes[0].writes[3]: the comment on followups:item-7`) and
+`standing` one of `unsent`, `unconfirmed` or `store-refused` — and the pass stays open for the
+next `publish`.
 
 ```json
 {
@@ -1100,8 +1113,8 @@ batch already sends; a configuration that assigns nobody writes no assignee and 
 file names. Two moments exist; any other key is refused:
 
 - `batch_preparing`: `prepare` and `snapshot` run it before they snapshot (a pass `snapshot`
-  opened is continued by `prepare` without running it again, except one after a settled pass,
-  which `snapshot` does not save), with
+  opened, or one with a publish still unresolved, is continued by `prepare` without running it
+  again; one after a settled pass, which `snapshot` does not save, runs it), with
   `{"schema_version": 1, "batch": "<id>"}` on stdin. Its stdout is the additional inputs
   needing a disposition, `{"schema_version": 1, "inputs": [{"id", "source", "summary",
   "detail"}]}`, `source` saying where the input came from (such as `budget-overrun`). A
@@ -1568,7 +1581,7 @@ the batch id stands where they say `run`.
 | Grooming batch, snapshot and plan | 1 | `groom/<batch>/batch.json`, `snapshot.json` and `plan.json`, onefollowup's own working files, keyed `schema_version`. |
 | Grooming receipts and report | 1 | `groom/<batch>/receipts.json`, what `groom publish` sent and heard back, and `report.json`, what it did, beside `report.md`; keyed `schema_version`. |
 | Governor state | 1 | `<governor.state_dir>/<backend kind>.json`: the quota governor's host-level state (The quota governor, above). A file of another schema, or one that cannot be read, is read as no history and replaced, never refused. |
-| Batch state | 1 | `state/<batch>.json`: onefollowup's own working file — the input set, prepare's reads and each publish. An optional member onefollowup adds within 1: `relations` (prepare's `task relations` read of the tickets it found), omitted when empty; and on each input, `author` (a draft's source, as `draft_sources` holds it) and `transcript`, each omitted when absent. |
+| Batch state | 1 | `state/<batch>.json`: onefollowup's own working file — the input set, prepare's reads and each publish. An optional member onefollowup adds within 1: `relations` (prepare's `task relations` read of the tickets it found), omitted when empty; on each publish, `checked` (each write's digest as the passing `check` that held it computed it, a copy's taken over its ticket file), omitted for a record written before it; and on each input, `author` (a draft's source, as `draft_sources` holds it) and `transcript`, each omitted when absent. |
 
 ## Development
 

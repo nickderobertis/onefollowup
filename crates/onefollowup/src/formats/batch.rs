@@ -105,6 +105,11 @@ pub struct PublishRecord {
     pub writes: Vec<StagedWrite>,
     /// Each copied ticket's digest, by its staged write's index.
     pub digests: IndexMap<String, String>,
+    /// Each write's digest as the passing `check` that held it computed it, in write order —
+    /// for a copy, its ticket file then — so a resend copies only content a check held; empty
+    /// for a write no check digest is known for, and omitted for a record written before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked: Vec<String>,
     /// Whether `settle` closed it out.
     pub settled: bool,
 }

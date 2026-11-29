@@ -967,25 +967,36 @@ fn settle_reads_back_every_write_whose_answer_was_lost_and_pends_one_that_never_
     assert!(failed.contains("run `onefollowup settle"), "{failed}");
     assert_eq!(world.filed("followups").len(), 2, "the copy landed");
 
+    // The comment on the deleted item is not on the destination: settle names it unsent and
+    // closes out nothing, so the next publish can send it.
     world.reset_phases();
-    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    let (settled, refused) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
+    world.keep("settle", &settled);
     assert_eq!(settled["read_back"], 4, "{settled}");
     assert_eq!(
         settled["confirmed"], 3,
         "each write that landed was found: {settled}"
     );
-    assert_eq!(settled["pending"], 1, "{settled}");
     assert_eq!(settled["needs_attention"], true, "{settled}");
-    let pending: Value = serde_json::from_str(
-        &std::fs::read_to_string(world.work().join("feedback/pending.json")).expect("pending.json"),
-    )
-    .expect("JSON");
     assert_eq!(
-        pending["entries"][0]["item"], "followups:gone-later",
-        "{pending}"
+        settled["unresolved"].as_array().map(Vec::len),
+        Some(1),
+        "{settled}"
     );
-    assert_eq!(pending["entries"][0]["write"], "comment", "{pending}");
-    assert_eq!(pending["entries"][0]["state"], "unknown", "{pending}");
+    assert_eq!(
+        settled["unresolved"][0]["item"], "followups:gone-later",
+        "{settled}"
+    );
+    assert_eq!(settled["unresolved"][0]["standing"], "unsent", "{settled}");
+    assert!(
+        refused.contains("the comment on followups:gone-later (unsent)")
+            && refused.contains("onefollowup publish --batch"),
+        "{refused}"
+    );
+    assert!(
+        !world.work().join("feedback/pending.json").exists(),
+        "nothing marks the unsent comment resolved"
+    );
     let operations = world.destination_operations();
     let ops: Vec<&str> = operations.iter().map(|(_, op, _, _)| op.as_str()).collect();
     assert_eq!(
@@ -993,6 +1004,38 @@ fn settle_reads_back_every_write_whose_answer_was_lost_and_pends_one_that_never_
         ["read", "find"],
         "one read of the items named, one search by origin for the new ticket: {operations:?}"
     );
+
+    // The resend reaches the store, which refuses it for its item; that refusal is pending.
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(published["resumed"], 1, "{published}");
+    assert_eq!(
+        published["outcomes"].as_array().map(Vec::len),
+        Some(1),
+        "{published}"
+    );
+    assert_eq!(
+        published["outcomes"][0]["item"], "followups:gone-later",
+        "{published}"
+    );
+    assert_eq!(world.filed("followups").len(), 2, "nothing was filed twice");
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert_eq!(settled["pending"], 1, "{settled}");
+    assert_eq!(settled["needs_attention"], true, "{settled}");
+    let pending: Value = serde_json::from_str(
+        &std::fs::read_to_string(world.work().join("feedback/pending.json")).expect("pending.json"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        pending["entries"].as_array().map(Vec::len),
+        Some(1),
+        "{pending}"
+    );
+    assert_eq!(
+        pending["entries"][0]["item"], "followups:gone-later",
+        "{pending}"
+    );
+    assert_eq!(pending["entries"][0]["write"], "comment", "{pending}");
+    assert_eq!(pending["entries"][0]["state"], "failed", "{pending}");
 }
 
 #[test]
@@ -1509,8 +1552,10 @@ fn a_withdrawal_a_restaged_comment_and_a_kind_removed_before_publish_are_each_ha
 
 #[cfg(unix)]
 #[test]
-fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
+fn a_destination_refusing_every_write_leaves_each_receipted_and_the_next_publish_sends_them() {
     use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::journey::comments;
 
     let mut world = World::new(&["followups"], "host_label: build-host-1\n");
     world.item(
@@ -1608,12 +1653,14 @@ fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
             )
         })
         .collect();
+    // The destination refused each request whole — it could not be written at all — so every
+    // write is receipted as the store's refusal, not as its item's.
     assert_eq!(
         outcomes,
         [
             ("copy", "store-refused"),
-            ("comment", "error"),
-            ("re-estimate", "error"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
         ],
         "{published}"
     );
@@ -1634,17 +1681,83 @@ fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
         kinds,
         [
             ("copy", "store-refused"),
-            ("comment", "error"),
-            ("re-estimate", "error"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
         ],
         "{journal:?}"
     );
 
-    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    // Settle keeps the pass open for all three, pending none of them.
+    let (settled, refused) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
     assert_eq!(
         settled["read_back"], 0,
         "every refusal was answered: {settled}"
     );
-    assert_eq!(settled["pending"], 3, "{settled}");
     assert_eq!(settled["needs_attention"], true, "{settled}");
+    let standing: Vec<(&str, &str)> = settled["unresolved"]
+        .as_array()
+        .expect("each unresolved write")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["standing"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        standing,
+        [
+            ("copy", "store-refused"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
+        ],
+        "{settled}"
+    );
+    assert!(
+        refused.contains("(store-refused") && refused.contains("onefollowup publish --batch"),
+        "{refused}"
+    );
+    assert!(
+        !world.work().join("feedback/pending.json").exists(),
+        "nothing is pending"
+    );
+
+    // Writable again, the next publish sends all three, and settle closes the batch out.
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let outcomes: Vec<(&str, &str)> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["outcome"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("copy", "created"),
+            ("comment", "written"),
+            ("re-estimate", "written"),
+        ],
+        "{published}"
+    );
+    assert_eq!(
+        world.items("followups").len(),
+        before.len() + 1,
+        "filed once"
+    );
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(settled.get("pending").is_none(), "{settled}");
+    assert_eq!(
+        comments(&world.read_item("followups", "export-older"))
+            .matches(&format!("Host {HOST}: again."))
+            .count(),
+        1,
+        "the comment landed once"
+    );
 }

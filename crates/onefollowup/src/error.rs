@@ -72,6 +72,16 @@ pub enum Error {
         /// The publish's answer: what the read-back confirmed and found.
         answer: Box<crate::api::GroomPublished>,
     },
+    /// `settle` found a recorded write unsent, unconfirmed or refused as a whole call, so it
+    /// closed out nothing: no hook ran and no working file was retired; the CLI prints
+    /// `answer` on stdout as the verb's document and exits failed.
+    #[error("{message}")]
+    Unresolved {
+        /// Each unresolved write, and the next action.
+        message: String,
+        /// The settle's answer: what it read back, and each unresolved write.
+        answer: Box<crate::api::Settled>,
+    },
 }
 
 impl Error {
@@ -92,6 +102,7 @@ impl Error {
             Self::Unsettled { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unpassed { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unpublished { answer, .. } => Some(crate::cli::print(answer)),
+            Self::Unresolved { answer, .. } => Some(crate::cli::print(answer)),
             _ => None,
         }
     }
@@ -110,7 +121,8 @@ impl Error {
             | Self::Template(_)
             | Self::Failed(_)
             | Self::Unsettled { .. }
-            | Self::Unpublished { .. } => EXIT_FAILED,
+            | Self::Unpublished { .. }
+            | Self::Unresolved { .. } => EXIT_FAILED,
         }
     }
 }

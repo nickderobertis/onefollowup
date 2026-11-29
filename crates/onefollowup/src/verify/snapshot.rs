@@ -24,8 +24,8 @@ pub fn run(settings: &Settings, args: SnapshotArgs) -> Result<Snapshotted, Error
         .filter(|input| input.source == "draft")
         .count();
     let empty = state.inputs.is_empty();
-    // Only a first pass is saved: a continuing one is already the state, and one after a
-    // settled pass cannot be marked open in the batch-state format, so `prepare` opens it.
+    // Only a first pass is saved: a continuing one — no publish yet, or one with a write
+    // still open — is already the state, and one after a settled pass is opened by `prepare`.
     if !empty && pass == Pass::First {
         batch.save_state(&state)?;
     }

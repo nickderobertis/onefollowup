@@ -315,6 +315,11 @@ pub struct Published {
     pub receipts: PathBuf,
     /// Each staged write's outcome.
     pub outcomes: Vec<PublishOutcome>,
+    /// How many of the outcomes, after the outbox's, are an earlier publish's writes it
+    /// resumed: each one no receipt confirmed and the read-back did not find, or the store
+    /// refused as a whole call.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumed: usize,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,
@@ -350,15 +355,60 @@ pub struct Settled {
     /// How many writes did not certainly land, now in `pending.json`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pending: usize,
-    /// Whether any did not: a person should look at `pending.json`.
+    /// Whether any did not, or a write is unresolved: a person should look at `pending.json`,
+    /// or `publish` has writes to send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub needs_attention: bool,
+    /// Each recorded write not certainly on the destination — unsent, unconfirmed or refused as
+    /// a whole call — that keeps its publish open; empty when the batch settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<UnresolvedWrite>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,
     /// What the quota governor did, beside the store operations.
     #[serde(flatten)]
     pub governed: Governed,
+}
+
+/// A recorded write `settle` could not close out, which the next `publish` sends or reads back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnresolvedWrite {
+    /// The write, named by where the batch state records it.
+    pub write: String,
+    /// What it is.
+    pub op: StagedOp,
+    /// The destination item it writes, where it names one.
+    pub item: Option<String>,
+    /// Why it is not closed out.
+    pub standing: UnresolvedStanding,
+    /// Why, where there is more to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Why a recorded write keeps its publish open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnresolvedStanding {
+    /// The destination answered, and does not hold it.
+    Unsent,
+    /// No answer was recorded, and the read-back failed or its answer was incomplete.
+    Unconfirmed,
+    /// The store refused the whole call it rode in.
+    StoreRefused,
+}
+
+impl UnresolvedStanding {
+    /// The word the document spells it as.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Unsent => "unsent",
+            Self::Unconfirmed => "unconfirmed",
+            Self::StoreRefused => "store-refused",
+        }
+    }
 }
 
 /// What `comments gather` gathered.
@@ -922,12 +972,14 @@ pub fn check(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
     verify::check::run(settings, args)
 }
 
-/// Send the batch's staged writes and receipt every outcome.
+/// Send the batch's staged writes, with every write an earlier publish of the pass left
+/// unresolved, and receipt every outcome.
 ///
 /// # Errors
 ///
 /// A batch not prepared; an outbox the latest passing `check` did not hold exactly as it
-/// stands, refused with nothing written; or a journal that could not record every answer.
+/// stands, refused with nothing written; a read-back that cannot tell whether an earlier write
+/// landed, with nothing written; or a journal that could not record every answer.
 pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     verify::publish::run(settings, args)
 }
@@ -936,8 +988,9 @@ pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error>
 ///
 /// # Errors
 ///
-/// A batch not prepared, the store's refusal of the read-back, or a `hooks.batch_settled`
-/// command that could not run.
+/// A batch not prepared, or a `hooks.batch_settled` command that could not run;
+/// [`Error::Unresolved`], carrying the settle's answer as the CLI prints it, while a recorded
+/// write is unsent, unconfirmed or refused as a whole call — then nothing was closed out.
 pub fn settle(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
     verify::settle::run(settings, args)
 }

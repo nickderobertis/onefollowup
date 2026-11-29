@@ -26,10 +26,12 @@ mod governed_publish;
 mod graphql_cost;
 mod hook_context;
 mod host_governor;
+mod interrupted_publish;
 #[path = "../isolated/mod.rs"]
 mod isolated;
 mod isolated_environment;
 mod journey;
+mod legacy_recovery;
 mod loopback_boards;
 mod loopback_github;
 mod outstanding;
@@ -45,6 +47,7 @@ mod recorded_burn;
 mod refusals;
 mod refused_accounts;
 mod renamed_shape;
+mod resumed_github;
 mod rollups;
 mod routed_duplicates;
 mod safeguards;
@@ -53,6 +56,7 @@ mod snapshots;
 mod telemetry;
 mod template_data;
 mod template_refusals;
+mod unchecked_resume;
 mod world;
 
 #[path = "../groom/mod.rs"]

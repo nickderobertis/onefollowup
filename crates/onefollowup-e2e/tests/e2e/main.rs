@@ -31,6 +31,7 @@ mod interrupted_publish;
 mod isolated;
 mod isolated_environment;
 mod journey;
+mod legacy_recovery;
 mod loopback_boards;
 mod loopback_github;
 mod outstanding;

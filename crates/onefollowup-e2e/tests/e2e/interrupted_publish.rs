@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use crate::journey::{HOOKED, comments, hooks, inputs, record};
 use crate::world::{Ticket, World, answer, filed_body, filed_item};
 
-const BATCH: &str = "nightly-2026-11-24";
+pub const BATCH: &str = "nightly-2026-11-24";
 /// The existing items the batch comments on and re-estimates, in the order it stages them.
-const EXISTING: [(&str, &str, &str); 2] = [
+pub const EXISTING: [(&str, &str, &str); 2] = [
     (
         "export-older",
         "export-dialog-drops-unicode",
@@ -30,7 +30,7 @@ const EXISTING: [(&str, &str, &str); 2] = [
     ),
 ];
 /// The batch's new tickets.
-const NEW: [(&str, &str); 2] = [
+pub const NEW: [(&str, &str); 2] = [
     (
         "layout-save-reads-size-twice",
         "a layout save reads the window size twice",
@@ -44,7 +44,7 @@ const NEW: [(&str, &str); 2] = [
 /// A world whose batch stages a copy of each new ticket, then an evidence comment on and a
 /// re-estimate of each existing item, and is checked; `settled.log` records each run of its
 /// `batch_settled` hook.
-fn staged() -> World {
+pub fn staged() -> World {
     let mut world = World::new(&["followups"], HOOKED);
     hooks(&world);
     inputs(&world, &json!([]));
@@ -114,7 +114,7 @@ fn staged() -> World {
 }
 
 /// The estimate the existing item `id`'s record holds.
-fn estimate(world: &World, id: &str) -> String {
+pub fn estimate(world: &World, id: &str) -> String {
     record(&world.read_item("followups", id))["priority_estimate"]
         .as_str()
         .unwrap_or_default()
@@ -122,14 +122,14 @@ fn estimate(world: &World, id: &str) -> String {
 }
 
 /// How many of this batch's evidence comments the existing item `id` holds.
-fn evidence(world: &World, id: &str) -> usize {
+pub fn evidence(world: &World, id: &str) -> usize {
     comments(&world.read_item("followups", id))
         .matches(&format!("follow-up-comment run=\"{BATCH}\""))
         .count()
 }
 
 /// The root cause of each new ticket on the destination, sorted.
-fn filed_tickets(world: &World) -> Vec<String> {
+pub fn filed_tickets(world: &World) -> Vec<String> {
     let mut causes: Vec<String> = world
         .filed("followups")
         .iter()
@@ -147,7 +147,7 @@ fn filed_tickets(world: &World) -> Vec<String> {
 
 /// Start `publish`, let it land the new tickets and the first item's re-estimate while the
 /// second item's lock is held, and kill it (started here, by its own handle) there.
-fn stopped(world: &World) {
+pub fn stopped(world: &World) {
     let (first, second) = (EXISTING[0].0, EXISTING[1].0);
     let path = world
         .root
@@ -194,7 +194,7 @@ fn stopped(world: &World) {
 }
 
 /// What `published` sent, as `(op, item, outcome)`.
-fn sent(published: &Value) -> Vec<(String, String, String)> {
+pub fn sent(published: &Value) -> Vec<(String, String, String)> {
     published["outcomes"]
         .as_array()
         .expect("outcomes")

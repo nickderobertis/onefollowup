@@ -26,6 +26,7 @@ mod governed_publish;
 mod graphql_cost;
 mod hook_context;
 mod host_governor;
+mod interrupted_publish;
 #[path = "../isolated/mod.rs"]
 mod isolated;
 mod isolated_environment;

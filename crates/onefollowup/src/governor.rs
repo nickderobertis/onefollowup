@@ -95,6 +95,11 @@ use crate::config::GovernorSettings;
 /// ruling repair-20 as amended by ruling `a7`), whatever `sample_seconds` says.
 pub const HELD_REFRESH: Duration = Duration::from_secs(30);
 
+/// How often a hold that has outlived the resume time it announced says again that it is
+/// holding, with the latest refresh's figures: a decided constant, not a setting, so a held
+/// step is never silent long enough to pass for a hung one.
+pub const HELD_RESTATE: Duration = Duration::from_secs(300);
+
 /// The resource a source names a write to its own files by (onetaskgraph's `GatedRequest`
 /// vocabulary): no response to it reports a reading.
 pub const OWN_FILES: &str = "local";
@@ -1312,24 +1317,14 @@ impl Governor {
 
     /// Wait out `blocked` until a fresh reading admits the request or its window resets:
     /// one line on standard error, a refresh every [`HELD_REFRESH`], and the wait recorded.
+    /// Once the clock passes the resume time it announced and the request is still held, the
+    /// line is said again from the latest refresh's figures, with how long the hold has lasted
+    /// and a fresh resume estimate, then every [`HELD_RESTATE`] while the hold lasts.
     async fn hold(&self, blocked: Blocked, cost: f64, settings: &GovernorSettings) {
         let started = self.clock.now();
-        (self.notices)(&format!(
-            "onefollowup: holding requests to {} on {}: remaining {:.0} of {}, floor {:.0}, reserve {:.0}; this request {:.1} of the window resetting {}; others burn {:.1}/min mean, {:.1}/min peak; resuming by {}",
-            blocked.source,
-            blocked.resource,
-            blocked.remaining,
-            blocked.limit,
-            blocked.floor,
-            blocked.reserve,
-            blocked.cost,
-            blocked.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            blocked.mean_per_minute,
-            blocked.peak_per_minute,
-            blocked.resume_by.to_rfc3339_opts(SecondsFormat::Secs, true),
-        ));
-        let mut cost_left = true;
-        while cost_left {
+        (self.notices)(&hold_line(&blocked, None));
+        let mut restated: Option<DateTime<Utc>> = None;
+        loop {
             let now = self.clock.now();
             let to_reset = seconds(now, blocked.resets_at);
             let pause = if to_reset > 0.0 && to_reset < HELD_REFRESH.as_secs_f64() {
@@ -1339,9 +1334,20 @@ impl Governor {
             };
             self.clock.sleep(pause).await;
             self.refresh(&blocked.source).await;
-            cost_left = self
+            let Some(still) = self
                 .decide(&blocked.source, &blocked.resource, cost, settings)
-                .is_some_and(|still| still.resets_at == blocked.resets_at);
+                .filter(|still| still.resets_at == blocked.resets_at)
+            else {
+                break;
+            };
+            let now = self.clock.now();
+            let due = restated.map_or(now > blocked.resume_by, |at| {
+                seconds(at, now) >= HELD_RESTATE.as_secs_f64()
+            });
+            if due {
+                (self.notices)(&hold_line(&still, Some(seconds(started, now))));
+                restated = Some(now);
+            }
         }
         let waited = seconds(started, self.clock.now());
         self.state().waits.push(Wait {
@@ -1351,6 +1357,29 @@ impl Governor {
             reason: blocked.reason,
         });
     }
+}
+
+/// The line a quota hold prints: its first, or — given how long it has lasted — a repeat,
+/// which keeps the first's prefix and fields and adds the elapsed hold, so a reader matching
+/// either sees every line.
+fn hold_line(blocked: &Blocked, held: Option<f64>) -> String {
+    let elapsed = held.map_or_else(String::new, |held| {
+        format!("; still held after {}s", whole_seconds(held))
+    });
+    format!(
+        "onefollowup: holding requests to {} on {}: remaining {:.0} of {}, floor {:.0}, reserve {:.0}; this request {:.1} of the window resetting {}; others burn {:.1}/min mean, {:.1}/min peak; resuming by {}{elapsed}",
+        blocked.source,
+        blocked.resource,
+        blocked.remaining,
+        blocked.limit,
+        blocked.floor,
+        blocked.reserve,
+        blocked.cost,
+        blocked.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        blocked.mean_per_minute,
+        blocked.peak_per_minute,
+        blocked.resume_by.to_rfc3339_opts(SecondsFormat::Secs, true),
+    )
 }
 
 /// Why the live window of `resource` in `held` that answered last refuses a cost of `cost`
@@ -1638,33 +1667,74 @@ fn fold(history: &mut VecDeque<Interval>, now: DateTime<Utc>, peak_window_second
     *history = folded;
 }
 
-/// Others' mean and peak burn of one resource in one window, in points a minute, the most of
-/// any window `metered` remembers: each window's peak the most others spent of it over any
-/// `window_seconds` ending at one of its readings, pro rata within each interval — a history
-/// shorter than one span counts what it did not see as nothing, which the seeded peak stands
-/// in for. A token answered from two windows at once spends each at its own rate, and each
-/// window keeps its own reserve, so their falls are never added together.
+/// Others' mean and peak burn of one resource, in points a minute. The mean is everything they
+/// spent of every window remembered over the time those windows' readings span together, so
+/// one short window's burst is not named as their rate, and two windows answering one token in
+/// turn — each spent at its own share of that rate — are counted over the time they shared. The
+/// peak is the most of any window's own: the most others spent of it over any `window_seconds`
+/// ending at one of its readings, pro rata within each interval — a history shorter than one
+/// span counts what it did not see as nothing, which the seeded peak stands in for. Each window
+/// keeps its own reserve, so their falls are never added together into a peak.
 fn burn(metered: &Metered, window_seconds: u64) -> (f64, f64) {
     let mut windows: BTreeMap<DateTime<Utc>, Vec<Interval>> = BTreeMap::new();
     for interval in &metered.history {
         windows.entry(interval.window).or_default().push(*interval);
     }
-    windows
+    let burns: Vec<WindowBurn> = windows
         .values()
         .map(|intervals| burn_of(intervals, window_seconds))
-        .fold((0.0, 0.0), |(mean, peak), (one, two)| {
-            (f64::max(mean, one), f64::max(peak, two))
-        })
+        .collect();
+    let spent: f64 = burns.iter().map(|one| one.spent).sum();
+    let peak = burns.iter().map(|one| one.peak).fold(0.0, f64::max);
+    // The time any window was observed: the union of their reading spans.
+    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+        burns.iter().map(|one| (one.from, one.to)).collect();
+    spans.sort();
+    let mut observed = 0.0;
+    let mut open: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    for (from, to) in spans {
+        open = match open {
+            Some((start, end)) if from <= end => Some((start, end.max(to))),
+            Some((start, end)) => {
+                observed += seconds(start, end);
+                Some((from, to))
+            }
+            None => Some((from, to)),
+        };
+    }
+    if let Some((start, end)) = open {
+        observed += seconds(start, end);
+    }
+    let mean = if observed > 0.0 {
+        spent / observed * 60.0
+    } else {
+        0.0
+    };
+    (mean, peak)
 }
 
-/// Others' mean and peak burn over `history`, the intervals of one window, in points a minute.
-fn burn_of(history: &[Interval], window_seconds: u64) -> (f64, f64) {
+/// Others' burn over the intervals of one window.
+struct WindowBurn {
+    /// Points spent.
+    spent: f64,
+    /// Its first reading and its last.
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    /// Points a minute over the busiest `window_seconds`.
+    peak: f64,
+}
+
+/// Others' burn over `history`, the intervals of one window.
+fn burn_of(history: &[Interval], window_seconds: u64) -> WindowBurn {
     let (Some(first), Some(last)) = (history.first(), history.last()) else {
-        return (0.0, 0.0);
+        return WindowBurn {
+            spent: 0.0,
+            from: DateTime::<Utc>::MIN_UTC,
+            to: DateTime::<Utc>::MIN_UTC,
+            peak: 0.0,
+        };
     };
-    let span = seconds(first.from, last.to);
     let total: f64 = history.iter().map(|interval| interval.spend).sum();
-    let mean = if span > 0.0 { total / span * 60.0 } else { 0.0 };
     let width = points(window_seconds);
     let width_nanos = whole_millis(width) * 1_000_000;
     // Each interval in nanoseconds since the epoch, in the order kept: by when it ended, since
@@ -1710,5 +1780,10 @@ fn burn_of(history: &[Interval], window_seconds: u64) -> (f64, f64) {
         }
         peak = peak.max(spent / width * 60.0);
     }
-    (mean, peak)
+    WindowBurn {
+        spent: total,
+        from: first.from,
+        to: last.to,
+        peak,
+    }
 }

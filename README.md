@@ -859,9 +859,11 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   reported by the response carrying the later one and less own spend no reading showed in
   between, over the interval, kept window by window: each interval belongs to the window (by
   its reset) both readings named, so a fall is never taken between readings of two windows,
-  and a window's spend ends at its reset. The mean and peak are each window's own, the most
-  of any window remembered; two windows answering one token in turn are never added together,
-  since each keeps its own reserve. (0.14.1 and earlier added them, so a token other work
+  and a window's spend ends at its reset. The peak is each window's own, the most of any
+  window remembered; two windows answering one token in turn are never added together into it,
+  since each keeps its own reserve. The mean, which the hold line prints and nothing admits by,
+  is everything others spent of every window remembered over the time those windows' readings
+  span together, so one short window's burst is never printed as their rate. (0.14.1 and earlier added them, so a token other work
   spent at 14.3 points a minute read as a 104.9-a-minute peak and held a full window for most
   of an hour.) The reserve uses the peak in any one
   window over any `peak_window_seconds` within the last `burn_history_seconds`, never less than
@@ -872,7 +874,15 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   resource, the remaining, the floor and reserve, the request's own estimated cost and the
   window (by its reset) that held it, others' mean and peak burn and the expected resume, then
   re-reads every 30 seconds — that read itself passing the gate — and goes as soon as a reading
-  admits it, or the window resets.
+  admits it, or the window resets. A hold still held at a re-read past the resume time it
+  announced prints the line again, with the same prefix and fields from that re-read — a fresh
+  expected resume among them — and `; still held after <seconds>s` at its end, then again
+  every 5 minutes while it lasts, so a held step is never silent past its own estimate. A hold
+  admitted by its announced resume prints only its first line. The expected resume assumes
+  remaining stays put while the reserve shrinks, so it is late by however much others spend
+  meanwhile: others spending at the reserve's own rate keep a request held until the reset.
+  A hold on the content-write caps prints a line each time it waits out to its resume and
+  holds again.
 - **What it guarantees.** Each request is admitted only against the latest reading of the
   window that answered last, less onefollowup's own spend no reading has shown. One process has at most one metered request in flight, even
   where a destination sends several at once: the next waits for its response's reading, or

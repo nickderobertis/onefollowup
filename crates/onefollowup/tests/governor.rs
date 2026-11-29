@@ -141,6 +141,93 @@ fn when_the_reserve_is_not_covered_a_request_waits_says_so_and_resumes_at_the_re
     );
 }
 
+/// A `graphql` window resetting at 1800 s with 2141 left, which others spend from at
+/// `per_minute`: floor 1000, and at the seeded 40/min the reserve is 1200 at the start, so a
+/// request of 1 is held, announcing it resumes once the reserve has shrunk to the 1140 above
+/// the floor — at 90 s, were remaining to stay put.
+fn held_while_others_spend(per_minute: u64) -> Harness {
+    Harness::new(shipped(), instant(T0), move |at| {
+        let elapsed = (at.timestamp() - T0) as u64;
+        vec![
+            reading("graphql", 2141 - elapsed * per_minute / 60, T0 + 1800),
+            reading("core", 5000, T0 + 3600),
+        ]
+    })
+}
+
+#[test]
+fn a_hold_outliving_its_announced_resume_says_so_again_every_five_minutes_with_fresh_figures() {
+    // Others spend 35/min against a reserve shrinking at the seeded 40/min, so the shortfall
+    // closes at 5/min rather than the 40/min the estimate assumed: the first refresh to admit
+    // is at 720 s. Past the announced 90 s, the refresh at 120 s says so again (2071 left,
+    // reserve 1680 s * 40/60 = 1120, resuming once the reserve is 1070: at 195 s), then the
+    // one at 420 s (1896 left, reserve 920, resuming at 457.5 s), and 720 s admits before a
+    // third is due.
+    let harness = held_while_others_spend(35);
+    assert_eq!(harness.request(Kind::Read, "graphql", Some(1)), 720.0);
+    assert_eq!(
+        harness.notices(),
+        [
+            "onefollowup: holding requests to followups on graphql: remaining 2141 of 5000, floor 1000, reserve 1200; this request 1.0 of the window resetting 2026-11-22T00:30:00Z; others burn 0.0/min mean, 40.0/min peak; resuming by 2026-11-22T00:01:30Z",
+            "onefollowup: holding requests to followups on graphql: remaining 2071 of 5000, floor 1000, reserve 1120; this request 1.0 of the window resetting 2026-11-22T00:30:00Z; others burn 35.0/min mean, 40.0/min peak; resuming by 2026-11-22T00:03:15Z; still held after 120s",
+            "onefollowup: holding requests to followups on graphql: remaining 1896 of 5000, floor 1000, reserve 920; this request 1.0 of the window resetting 2026-11-22T00:30:00Z; others burn 35.0/min mean, 40.0/min peak; resuming by 2026-11-22T00:07:37Z; still held after 420s",
+        ]
+    );
+    let waits = harness.waits();
+    assert_eq!(waits.len(), 1, "one hold, however many lines: {waits:?}");
+    assert_eq!(waits[0].seconds, 720);
+}
+
+#[test]
+fn a_hold_ending_by_its_announced_resume_prints_only_its_first_line() {
+    // Others spend nothing, so remaining stays put as the estimate assumed and the refresh at
+    // the announced 90 s admits the request.
+    let harness = held_while_others_spend(0);
+    assert_eq!(harness.request(Kind::Read, "graphql", Some(1)), 90.0);
+    let notices = harness.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].ends_with("resuming by 2026-11-22T00:01:30Z"),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn others_mean_burn_is_what_they_spent_over_every_window_remembered_not_one_short_window_s_rate() {
+    // One `graphql` window read every 30 s for an hour while others spend 20/min (1190 points
+    // over 3570 s), then the next, whose first 30 s others spend 600 in: 1200/min for that
+    // short span. Over the 3600 s of history the governor saw, others spent 1790 points:
+    // 29.8/min, which is the mean the hold that burst causes names. The peak (600 over the
+    // 300 s peak window, 120/min) is the burst's, and sizes the reserve as before.
+    let harness = Harness::new(shipped(), instant(T0), |at| {
+        let elapsed = (at.timestamp() - T0) as u64;
+        let graphql = if elapsed < 3600 {
+            reading("graphql", 5000 - elapsed * 20 / 60, T0 + 3600)
+        } else if elapsed < 3630 {
+            reading("graphql", 5000, T0 + 7200)
+        } else {
+            reading("graphql", 4400, T0 + 7200)
+        };
+        let core = if elapsed < 3600 { T0 + 3600 } else { T0 + 7200 };
+        vec![graphql, reading("core", 5000, core)]
+    });
+    for _ in 0..=120 {
+        assert_eq!(harness.request(Kind::Read, "graphql", Some(0)), 0.0);
+        harness.end();
+        harness.clock.advance(30.0);
+    }
+    assert!(
+        harness.request(Kind::Read, "graphql", Some(0)) > 0.0,
+        "the burst holds"
+    );
+    let line = &harness.notices()[0];
+    assert!(
+        line.contains("remaining 4400 of 5000")
+            && line.contains("others burn 29.8/min mean, 120.0/min peak"),
+        "{line}"
+    );
+}
+
 #[test]
 fn a_spike_in_others_spend_under_the_floor_stops_every_request_until_a_reading_shows_recovery() {
     // 1100 left, resetting at 120 s: a request goes. By the next reading others have taken it
@@ -1109,9 +1196,13 @@ fn the_recorded_runs_readings_count_each_windows_own_burn_and_a_full_window_admi
         "the peak is the most other work spent of one window in an hour, {busiest:.2}, not both windows' {}: {line}",
         recorded_burn::BUSY_PER_MINUTE
     );
+    // The mean is everything other work spent of both windows over the eight hours they were
+    // read — not the busiest window's own rate, nor either window's half of the token's — less
+    // only what each window fell before its first reading and after its last.
     assert!(
-        (mean - busiest).abs() < 1.5,
-        "the mean is the busiest window's own, {busiest:.2}: {line}"
+        (mean - recorded_burn::MEAN_PER_MINUTE).abs() < 0.5,
+        "the mean is other work's whole recorded rate, {}: {line}",
+        recorded_burn::MEAN_PER_MINUTE
     );
 }
 

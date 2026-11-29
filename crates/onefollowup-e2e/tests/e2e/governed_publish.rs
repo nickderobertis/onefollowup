@@ -23,12 +23,12 @@ use crate::world::{Ticket, World, answer};
 const BATCH: &str = "nightly-2026-11-22";
 
 /// The instant the killed publish runs at.
-fn start() -> DateTime<Utc> {
+pub fn start() -> DateTime<Utc> {
     DateTime::from_timestamp(1_795_305_600, 0).expect("an instant")
 }
 
 /// A clock that kills the publish at its first wait.
-struct KilledAtFirstWait;
+pub struct KilledAtFirstWait;
 
 impl Clock for KilledAtFirstWait {
     fn now(&self) -> DateTime<Utc> {
@@ -40,7 +40,7 @@ impl Clock for KilledAtFirstWait {
     }
 }
 
-struct Killed;
+pub struct Killed;
 
 /// GitHub's rate-limit state over the record writes local-md names `local`: 1000, floor 200,
 /// 208 left — enough for the copy to land two of the batch's tickets, and the next record
@@ -65,7 +65,7 @@ impl Readings for EightWritesLeft {
 }
 
 /// The world's verbs' settings, resolved as the binary resolves them there.
-fn settings(world: &World) -> onefollowup::Settings {
+pub fn settings(world: &World) -> onefollowup::Settings {
     resolve(&Inputs {
         config_file: None,
         set: Vec::new(),

@@ -367,3 +367,52 @@ fn a_recovered_batch_sends_the_union_of_its_unsent_writes_and_the_checked_outbox
     assert_eq!(first.matches("seen a third time.").count(), 1, "{first}");
     settled_clean(&mut world);
 }
+
+#[test]
+fn a_recovered_copy_whose_ticket_changed_since_it_was_first_sent_sends_none_of_the_change() {
+    let mut world = staged();
+    stopped(&world);
+    retired_by_an_earlier_release(&world);
+    continued(&mut world);
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+
+    // That release's record holds no check digest: what it sent the copy as is its digest,
+    // which an edit to the ticket since, unchecked, no longer renders to.
+    let (slug, _) = NEW[MISSING];
+    let path = world
+        .work()
+        .join(format!("tasks/{BATCH}/tickets/{slug}.md"));
+    let text = std::fs::read_to_string(&path).expect("the ticket");
+    let edit = "An edit no check held.";
+    std::fs::write(
+        &path,
+        text.replacen(
+            "Read the window size once per save.",
+            &format!("Read the window size once per save. {edit}"),
+            1,
+        ),
+    )
+    .expect("edited");
+
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let copies: Vec<&str> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .filter(|one| one["op"] == "copy")
+        .map(|one| one["outcome"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(copies, ["unchecked"], "{published}");
+    assert_eq!(
+        filed_tickets(&world),
+        [NEW[EDITED].0],
+        "the copy was not sent"
+    );
+    for (_, text) in world.items("followups") {
+        assert!(!text.contains(edit), "unchecked content landed: {text}");
+    }
+    for (id, _, _) in EXISTING {
+        assert_eq!(evidence(&world, id), 1, "{id}'s comment is still resumed");
+    }
+}

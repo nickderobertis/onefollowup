@@ -37,6 +37,8 @@ pub struct Recorded {
     pub receipt: Option<Receipt>,
     /// Its copy's recorded digest.
     pub digest: Option<String>,
+    /// Its digest as the passing `check` that held it computed it, where its record says.
+    pub checked: Option<String>,
     /// Its ticket's drafts-source item, for a copy.
     pub ticket_item: Option<String>,
     /// Whether its record was marked settled by an earlier release, the write left `unknown`.
@@ -352,6 +354,11 @@ pub fn recorded(
                 write: write.clone(),
                 receipt: found.map(|position| after[position].clone()),
                 digest: publish.digests.get(&index.to_string()).cloned(),
+                checked: publish
+                    .checked
+                    .get(index)
+                    .filter(|digest| !digest.is_empty())
+                    .cloned(),
                 ticket_item,
                 legacy,
             });

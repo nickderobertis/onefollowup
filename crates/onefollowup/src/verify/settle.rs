@@ -134,6 +134,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
                 receipt: Some(Receipt::clone(receipt)),
                 digest: None,
                 ticket_item: None,
+                checked: None,
                 legacy: false,
             });
         }

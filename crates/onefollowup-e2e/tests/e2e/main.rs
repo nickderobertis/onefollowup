@@ -56,6 +56,7 @@ mod snapshots;
 mod telemetry;
 mod template_data;
 mod template_refusals;
+mod unchecked_resume;
 mod world;
 
 #[path = "../groom/mod.rs"]

@@ -367,3 +367,63 @@ fn a_batch_left_settled_with_writes_unsent_waits_out_a_failing_read_then_recover
             .all(|publish| publish["settled"] == true)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_refused_copy_whose_ticket_changed_since_its_check_is_withheld_until_checked_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut world = World::new(&["followups"], "host_label: build-host-1\n");
+    let (slug, title) = NEW[0];
+    let draft = world.draft(BATCH, title, &["src/a.rs"], "Seen.\n");
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    world.ticket(BATCH, &Ticket::new(slug, title, &[&draft]));
+    world.ok("agent", &["ticket", "copy", "--batch", BATCH, slug], "");
+    world.answer(
+        BATCH,
+        &[answer(&draft, "root-cause", "filed", &[slug], "Verified.")],
+    );
+    world.ok("check", &["check", "--batch", BATCH], "");
+
+    // The destination refuses every write, so the copy is to be resumed.
+    let tasks = world.root.join("followups-root/tasks");
+    std::fs::set_permissions(&tasks, std::fs::Permissions::from_mode(0o555)).expect("read-only");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    std::fs::set_permissions(&tasks, std::fs::Permissions::from_mode(0o755)).expect("writable");
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "store-refused",
+        "{published}"
+    );
+
+    // Its ticket is edited, with no check since: the resend sends none of the edit.
+    let path = world
+        .work()
+        .join(format!("tasks/{BATCH}/tickets/{slug}.md"));
+    let checked = std::fs::read_to_string(&path).expect("the ticket");
+    let edit = "An edit no check held.";
+    std::fs::write(&path, format!("{checked}\n{edit}\n")).expect("edited");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "unchecked",
+        "{published}"
+    );
+    assert!(world.filed("followups").is_empty(), "nothing was copied");
+
+    // Withheld, it is resumed no more; taken back and staged again, a passing check holds it.
+    assert_eq!(
+        world.ok("publish", &["publish", "--batch", BATCH], "")["outcomes"],
+        json!([]),
+        "nothing is resent unchecked"
+    );
+    std::fs::write(&path, &checked).expect("restored");
+    world.ok("agent", &["ticket", "copy", "--batch", BATCH, slug], "");
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "created",
+        "{published}"
+    );
+    let filed = world.filed("followups");
+    assert_eq!(filed.len(), 1, "filed once");
+    assert!(!filed[0].1.contains(edit), "{}", filed[0].1);
+}

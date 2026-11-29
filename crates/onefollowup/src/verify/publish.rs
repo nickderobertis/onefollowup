@@ -226,8 +226,12 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
             batch.batch, batch.batch
         )));
     }
+    let current = if staged.writes.is_empty() {
+        Vec::new()
+    } else {
+        check::digests(&batch, &staged)?
+    };
     if !staged.writes.is_empty() {
-        let current = check::digests(&batch, &staged)?;
         let checked = state.checked.clone().unwrap_or_default();
         let unchecked: Vec<String> = staged
             .writes
@@ -250,9 +254,41 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     let mut opened: Option<Store> = None;
     let resumed = resume(&batch, &recorded, &mut bound, &mut opened, &mut pending)?;
     let mut writes = staged.writes.clone();
-    for write in &resumed {
-        if !writes.contains(write) {
-            writes.push(write.clone());
+    // What a passing check held of each write sent, carried into this publish's record; a
+    // resumed copy whose ticket changed since is withheld, as is a legacy one whose content
+    // renders otherwise than its record says it was sent.
+    let mut held_by_check = current;
+    let mut unchecked: Vec<usize> = Vec::new();
+    let mut rendered: BTreeMap<usize, String> = BTreeMap::new();
+    for one in &resumed {
+        if writes.contains(&one.write) {
+            continue;
+        }
+        let index = writes.len();
+        writes.push(one.write.clone());
+        let now = check::digests(
+            &batch,
+            &Outbox {
+                batch: batch.batch.clone(),
+                writes: vec![one.write.clone()],
+            },
+        )?
+        .pop()
+        .unwrap_or_default();
+        match (&one.write, &one.checked) {
+            (StagedWrite::Copy { .. }, Some(held)) => {
+                if *held != now {
+                    unchecked.push(index);
+                }
+                held_by_check.push(held.clone());
+            }
+            (StagedWrite::Copy { .. }, None) => {
+                if let Some(digest) = &one.digest {
+                    rendered.insert(index, digest.clone());
+                }
+                held_by_check.push(String::new());
+            }
+            _ => held_by_check.push(now),
         }
     }
     let resumed_count = writes.len() - staged.writes.len();
@@ -290,6 +326,15 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         let StagedWrite::Copy { ticket: key, .. } = write else {
             continue;
         };
+        if unchecked.contains(&index) {
+            let message = unchecked_message(&batch, key);
+            answers.push(
+                index,
+                journal::refused_copy(&batch.batch, key, None, "unchecked", &message),
+                outcome(index, StagedOp::Copy, None, "unchecked", Some(message)),
+            );
+            continue;
+        }
         let slug = batch.ticket_slug(key).unwrap_or_default();
         let file = batch.ticket(&slug)?;
         let mut decision =
@@ -474,6 +519,32 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
             plan.record = ticket::record_value(&plan.decision.record);
             plan.digest = ticket::digest(&plan.title, &plan.decision.body, &plan.record);
             digests.insert(plan.index.to_string(), plan.digest.clone());
+            if rendered
+                .get(&plan.index)
+                .is_some_and(|sent| *sent != plan.digest)
+            {
+                plan.unchanged = true;
+                let key = &batch.ticket_key(&plan.decision.slug);
+                let message = unchecked_message(&batch, key);
+                answers.push(
+                    plan.index,
+                    journal::refused_copy(
+                        &batch.batch,
+                        &plan.item,
+                        plan.decision.card.clone(),
+                        "unchecked",
+                        &message,
+                    ),
+                    outcome(
+                        plan.index,
+                        StagedOp::Copy,
+                        plan.decision.card.clone(),
+                        "unchecked",
+                        Some(message),
+                    ),
+                );
+                continue;
+            }
             // A withdrawal changes the item's status, which the digest does not hold, so it is
             // never an unchanged re-copy.
             if plan.decision.card.is_some()
@@ -515,6 +586,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                 journal_from: journal.receipts.len(),
                 writes: outbox.writes.clone(),
                 digests: digests.clone(),
+                checked: held_by_check.clone(),
                 settled: false,
             });
             state.checked = None;
@@ -727,7 +799,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     // A write an earlier release left `unknown` is no longer pending once its resend lands.
     let landed: Vec<StagedWrite> = recorded
         .iter()
-        .filter(|one| one.legacy && resumed.contains(&one.write))
+        .filter(|one| one.legacy && resumed.iter().any(|again| again.write == one.write))
         .filter(|one| {
             receipts.iter().any(|receipt| {
                 landing::answers(&one.write, receipt, one.ticket_item.as_deref())
@@ -754,7 +826,8 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
 /// The open writes of earlier publishes this one sends again: each no receipt confirms that the
 /// read-back does not find, and each the store refused as a whole call. A copy the read-back
 /// finds binds its ticket to the card found, so nothing creates a second one; an earlier
-/// release's `unknown` write found or confirmed leaves `pending.json`.
+/// release's `unknown` write found or confirmed leaves `pending.json`. Each is answered as the
+/// latest record holding it records it, so its digests say what a check last held of it.
 ///
 /// # Errors
 ///
@@ -766,7 +839,7 @@ fn resume(
     bound: &mut Bound,
     opened: &mut Option<Store>,
     pending: &mut Pending,
-) -> Result<Vec<StagedWrite>, Error> {
+) -> Result<Vec<Recorded>, Error> {
     let asked: Vec<&Recorded> = recorded
         .iter()
         .filter(|one| landing::standing(one) == Standing::Unconfirmed)
@@ -810,8 +883,13 @@ fn resume(
         match (landing::standing(one), landing) {
             (Standing::StoreRefused { .. }, _)
             | (Standing::Unconfirmed, Some(Landing::Missing)) => {
-                if !resumed.contains(&one.write) {
-                    resumed.push(one.write.clone());
+                // The latest record holding a write says what a check last held of it.
+                match resumed
+                    .iter_mut()
+                    .find(|again: &&mut Recorded| again.write == one.write)
+                {
+                    Some(again) => *again = one.clone(),
+                    None => resumed.push(one.clone()),
                 }
             }
             (Standing::Unconfirmed, Some(Landing::Landed { card, version })) => {
@@ -832,6 +910,15 @@ fn resume(
     }
     forget_unknown(batch, pending, &settled)?;
     Ok(resumed)
+}
+
+/// Why a resumed copy was withheld: its ticket no longer holds what the check that held it did.
+fn unchecked_message(batch: &Batch<'_>, ticket: &str) -> String {
+    let slug = batch.ticket_slug(ticket).unwrap_or_default();
+    format!(
+        "{ticket} changed since the passing `check` that held its copy, so the change was not sent; next: stage it again with `onefollowup ticket copy --batch {} {slug}` and run `onefollowup check --batch {}` until it passes",
+        batch.batch, batch.batch
+    )
 }
 
 /// Drop from `pending.json` each `unknown` entry an earlier release left for one of `writes`.

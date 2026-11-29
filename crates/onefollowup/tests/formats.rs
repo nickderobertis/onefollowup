@@ -799,3 +799,17 @@ fn a_batch_state_written_before_relations_still_reads_and_one_carrying_them_roun
     );
     assert_eq!(state.render(), with);
 }
+
+#[test]
+fn a_publish_record_carrying_its_check_digests_round_trips_and_one_without_reads_as_none() {
+    // A record a release before them wrote carries no `checked`: it reads as none, and writes
+    // as it was.
+    let before = fixture("batch-state/state-with-relations.json");
+    let state = BatchState::parse(&before).expect("a schema-1 state");
+    assert!(state.publishes[0].checked.is_empty());
+    assert_eq!(state.render(), before);
+    let with = fixture("batch-state/state-with-checked-publish.json");
+    let state = BatchState::parse(&with).expect("a schema-1 state whose publish holds them");
+    assert_eq!(state.publishes[0].checked.len(), 1);
+    assert_eq!(state.render(), with);
+}

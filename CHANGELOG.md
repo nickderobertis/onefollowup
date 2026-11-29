@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/nickderobertis/onefollowup/compare/v0.15.2...v0.16.0) - 2026-11-29
+
+### Added
+
+- *(publish)* [**breaking**] send a batch's unsent writes on its next publish, and refuse to settle while any stays unsent ([#112](https://github.com/nickderobertis/onefollowup/pull/112))
+
 ## [0.15.2](https://github.com/nickderobertis/onefollowup/compare/v0.15.1...v0.15.2) - 2026-11-29
 
 ### Fixed

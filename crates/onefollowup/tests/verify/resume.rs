@@ -6,7 +6,8 @@
 //! one in: no receipts, the publish marked settled, the working files retired, an `unknown`
 //! entry in `pending.json` for each write its settle could not find. Of those, one copy and one
 //! re-estimate are on the destination; one copy, the other re-estimate and both comments are
-//! not.
+//! not. This release's own stop before any receipt — its record left open — is taken back to in
+//! the same way, through a destination that cannot be read and a ticket changed since its check.
 
 use serde_json::{Value, json};
 
@@ -128,15 +129,10 @@ fn published() -> World {
     world
 }
 
-/// Take the published batch back to what the earlier release left; answers the landed copy's
-/// card.
-fn left_by_an_earlier_release(world: &World) -> String {
-    let mut state = json_file(world, &format!("state/{BATCH}.json"));
-    let receipts = world.work().join(format!("receipts/{BATCH}.jsonl"));
-    std::fs::remove_file(&receipts).expect("the answers were never recorded");
-    // Undo on the destination what never left: the second copy, the second re-estimate and
-    // both comments.
-    let missing = card_of(world, NEW[1].0);
+/// Undo on the destination the copy of the ticket `slug`: its card gone, and its drafts-source
+/// item holding no record of the copy.
+fn unsend_copy(world: &World, state: &Value, slug: &str) {
+    let missing = card_of(world, slug);
     std::fs::remove_file(
         world
             .root
@@ -145,7 +141,7 @@ fn left_by_an_earlier_release(world: &World) -> String {
     .expect("removed");
     let drafted = world.root.join(format!(
         "drafts-root/tasks/{}.md",
-        state["tickets"][NEW[1].0]
+        state["tickets"][slug]
             .as_str()
             .and_then(|item| item.split_once(':'))
             .map(|(_, id)| id)
@@ -161,6 +157,17 @@ fn left_by_an_earlier_release(world: &World) -> String {
         .map(|line| format!("{line}\n"))
         .collect();
     std::fs::write(&drafted, uncopied).expect("written");
+}
+
+/// Take the published batch back to what the earlier release left; answers the landed copy's
+/// card.
+fn left_by_an_earlier_release(world: &World) -> String {
+    let mut state = json_file(world, &format!("state/{BATCH}.json"));
+    let receipts = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    std::fs::remove_file(&receipts).expect("the answers were never recorded");
+    // Undo on the destination what never left: the second copy, the second re-estimate and
+    // both comments.
+    unsend_copy(world, &state, NEW[1].0);
     for (id, _, _) in EXISTING {
         let path = world.root.join(format!("followups-root/tasks/{id}.md"));
         let text = std::fs::read_to_string(&path).expect("the item");
@@ -520,4 +527,191 @@ fn a_legacy_copy_whose_ticket_was_edited_since_it_was_sent_is_withheld_until_che
     assert!(settled.get("needs_attention").is_none(), "{settled}");
     assert!(world.root.join("settled.log").is_file(), "the hook ran");
     assert_eq!(unknown(&world), 0, "every resolved entry is gone");
+}
+
+/// An update to two filed tickets stopped after the first landed and before any receipt was
+/// recorded: its record open, its outbox emptied. The next publish reads each copy back by the
+/// card its ticket is bound to, holds off while that card cannot be read, and then sends only
+/// the update the card does not hold — once, though the same update is staged again.
+#[test]
+fn an_update_stopped_before_its_receipts_resends_only_what_its_card_does_not_hold() {
+    let mut world = World::new(&["followups"], "host_label: build-host-1\n");
+    let tickets: Vec<Ticket> = NEW
+        .iter()
+        .map(|(slug, title)| {
+            let draft = world.draft(BATCH, title, &["src/a.rs"], "Seen.\n");
+            Ticket::new(slug, title, &[&draft])
+        })
+        .collect();
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let mut answers = Vec::new();
+    for ticket in &tickets {
+        world.ticket(BATCH, ticket);
+        world.ok(
+            "agent",
+            &["ticket", "copy", "--batch", BATCH, &ticket.slug],
+            "",
+        );
+        answers.push(answer(
+            &ticket.drafts[0],
+            "root-cause",
+            "filed",
+            &[&ticket.slug],
+            "Verified.",
+        ));
+    }
+    world.answer(BATCH, &answers);
+    world.ok("check", &["check", "--batch", BATCH], "");
+    world.ok("publish", &["publish", "--batch", BATCH], "");
+    let receipted = std::fs::read_to_string(world.work().join(format!("receipts/{BATCH}.jsonl")))
+        .expect("the first publish's receipts");
+    let cards: Vec<String> = NEW.iter().map(|(slug, _)| card_of(&world, slug)).collect();
+    let filed: Vec<String> = cards
+        .iter()
+        .map(|card| world.read_item("followups", card))
+        .collect();
+
+    // Both tickets gain evidence and are staged, checked and published again.
+    let more = "A second run shows it again.";
+    let edited: Vec<Ticket> = tickets
+        .iter()
+        .map(|ticket| {
+            let mut ticket = ticket.clone();
+            ticket.evidence = format!("{}\n\n{more}", ticket.evidence);
+            ticket
+        })
+        .collect();
+    for ticket in &edited {
+        world.ticket(BATCH, ticket);
+        world.ok(
+            "agent",
+            &["ticket", "copy", "--batch", BATCH, &ticket.slug],
+            "",
+        );
+    }
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let updated = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(updated["outcomes"][1]["outcome"], "updated", "{updated}");
+
+    // Stopped before its receipts, with only the first card updated.
+    std::fs::write(
+        world.work().join(format!("receipts/{BATCH}.jsonl")),
+        &receipted,
+    )
+    .expect("the second publish's answers were never recorded");
+    let second = world
+        .root
+        .join(format!("followups-root/tasks/{}.md", cards[1]));
+    std::fs::write(&second, &filed[1]).expect("its update never left");
+    let (settled, stderr) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
+    assert_eq!(
+        settled["unresolved"].as_array().map(Vec::len),
+        Some(1),
+        "{settled}"
+    );
+    assert!(
+        stderr.contains(&format!("the copy of drafts:{BATCH}/tickets/{}", NEW[1].0)),
+        "{stderr}"
+    );
+
+    // A card that cannot be read leaves its update's landing unknown: nothing is sent.
+    let unreadable = world
+        .root
+        .join(format!("followups-root/tasks/{}.md", cards[0]));
+    let held = std::fs::read_to_string(&unreadable).expect("the first card");
+    std::fs::write(&unreadable, format!("---\ntitle: [\n{held}")).expect("broken");
+    let refused = world.fails(1, &["publish", "--batch", BATCH], "");
+    assert!(
+        refused.contains("could not tell whether an earlier write")
+            && refused.contains(&format!("the copy of drafts:{BATCH}/tickets/{}", NEW[0].0)),
+        "{refused}"
+    );
+    std::fs::write(&unreadable, &held).expect("readable again");
+
+    // Staged again as it was, the update not on its card is sent once with what is staged.
+    world.ok(
+        "agent",
+        &["ticket", "copy", "--batch", BATCH, &edited[1].slug],
+        "",
+    );
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let resumed = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let outcomes = resumed["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 1, "{resumed}");
+    assert_eq!(outcomes[0]["outcome"], "updated", "{resumed}");
+    assert_eq!(world.filed("followups").len(), 2, "no second item");
+    for card in &cards {
+        let text = world.read_item("followups", card);
+        assert_eq!(text.matches(more).count(), 1, "{card}: {text}");
+    }
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+}
+
+/// A whole publish stopped before it recorded any receipt, with one copy not landed: its record
+/// open, its outbox emptied. An item that cannot be read leaves its comment and re-estimate
+/// unknown, so nothing is sent; and the unlanded copy, its ticket changed since its check, is
+/// withheld until staged and checked again — then filed once, and nothing else is resent.
+#[test]
+fn a_publish_stopped_before_its_receipts_holds_off_on_an_unread_item_and_an_unchecked_copy() {
+    let mut world = published();
+    let state = json_file(&world, &format!("state/{BATCH}.json"));
+    std::fs::remove_file(world.work().join(format!("receipts/{BATCH}.jsonl")))
+        .expect("the answers were never recorded");
+    let (slug, _) = NEW[1];
+    unsend_copy(&world, &state, slug);
+
+    let (id, _, _) = EXISTING[0];
+    let unreadable = world.root.join(format!("followups-root/tasks/{id}.md"));
+    let held = std::fs::read_to_string(&unreadable).expect("the item");
+    std::fs::write(&unreadable, format!("---\ntitle: [\n{held}")).expect("broken");
+    let refused = world.fails(1, &["publish", "--batch", BATCH], "");
+    for write in [
+        format!("the comment on followups:{id} ("),
+        format!("the re-estimate of followups:{id} ("),
+    ] {
+        assert!(
+            refused.contains("could not tell whether earlier writes") && refused.contains(&write),
+            "{write}: {refused}"
+        );
+    }
+    std::fs::write(&unreadable, &held).expect("readable again");
+
+    let path = world
+        .work()
+        .join(format!("tasks/{BATCH}/tickets/{slug}.md"));
+    let checked = std::fs::read_to_string(&path).expect("the ticket");
+    let edit = "An edit no check held.";
+    std::fs::write(&path, format!("{checked}\n{edit}\n")).expect("edited");
+    let withheld = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        withheld["outcomes"].as_array().map(|outcomes| outcomes
+            .iter()
+            .map(|one| (one["op"].clone(), one["outcome"].clone()))
+            .collect::<Vec<_>>()),
+        Some(vec![(json!("copy"), json!("unchecked"))]),
+        "{withheld}"
+    );
+    assert_eq!(world.filed("followups").len(), 3, "the edit was not sent");
+
+    std::fs::write(&path, &checked).expect("restored");
+    world.ok("agent", &["ticket", "copy", "--batch", BATCH, slug], "");
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        published["outcomes"].as_array().map(Vec::len),
+        Some(1),
+        "{published}"
+    );
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "created",
+        "{published}"
+    );
+    assert_eq!(world.filed("followups").len(), 4, "each ticket filed once");
+    for (id, _, _) in EXISTING {
+        assert_eq!(evidence(&world, id), 1, "{id}'s comment once");
+    }
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(world.root.join("settled.log").is_file(), "the hook ran");
 }

@@ -380,12 +380,35 @@ pub struct UnresolvedWrite {
     pub op: StagedOp,
     /// The destination item it writes, where it names one.
     pub item: Option<String>,
-    /// `unsent` (the destination does not hold it), `unconfirmed` (no answer was recorded and
-    /// the read-back could not tell) or `store-refused`.
-    pub standing: String,
+    /// Why it is not closed out.
+    pub standing: UnresolvedStanding,
     /// Why, where there is more to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Why a recorded write keeps its publish open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnresolvedStanding {
+    /// The destination answered, and does not hold it.
+    Unsent,
+    /// No answer was recorded, and the read-back failed or its answer was incomplete.
+    Unconfirmed,
+    /// The store refused the whole call it rode in.
+    StoreRefused,
+}
+
+impl UnresolvedStanding {
+    /// The word the document spells it as.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Unsent => "unsent",
+            Self::Unconfirmed => "unconfirmed",
+            Self::StoreRefused => "store-refused",
+        }
+    }
 }
 
 /// What `comments gather` gathered.

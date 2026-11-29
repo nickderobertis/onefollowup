@@ -11,7 +11,9 @@
 
 use serde_json::json;
 
-use crate::api::{BatchArgs, HookRun, SCHEMA_VERSION, Settled, UnresolvedWrite};
+use crate::api::{
+    BatchArgs, HookRun, SCHEMA_VERSION, Settled, UnresolvedStanding, UnresolvedWrite,
+};
 use crate::config::CONTEXT_FILE;
 use crate::config::Settings;
 use crate::error::Error;
@@ -35,7 +37,7 @@ enum Settles {
     /// It did not land for a reason of its own item: recorded in `pending.json`.
     Pending(PendingState, String, Option<String>),
     /// The next `publish` sends it or reads it back.
-    Unresolved(&'static str, Option<String>),
+    Unresolved(UnresolvedStanding, Option<String>),
 }
 
 fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
@@ -54,12 +56,14 @@ fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
             format!("{kind}: {message}"),
             card.or_else(|| landing::write_item(&one.write)),
         ),
-        Standing::StoreRefused { message } => Settles::Unresolved("store-refused", Some(message)),
+        Standing::StoreRefused { message } => {
+            Settles::Unresolved(UnresolvedStanding::StoreRefused, Some(message))
+        }
         Standing::Unconfirmed => match landing {
             Some(Landing::Landed { .. }) => Settles::Resolved,
-            Some(Landing::Missing) | None => Settles::Unresolved("unsent", None),
+            Some(Landing::Missing) | None => Settles::Unresolved(UnresolvedStanding::Unsent, None),
             Some(Landing::Inconclusive(why)) => Settles::Unresolved(
-                "unconfirmed",
+                UnresolvedStanding::Unconfirmed,
                 Some(format!(
                     "the store's answer was not recorded, and reading the item back could not tell: {why}"
                 )),
@@ -173,7 +177,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         let verdict = match settles(one, landing_of(one)) {
             Settles::Unresolved(kind, error) if one.index == DERIVED => Settles::Pending(
                 PendingState::Failed,
-                format!("{kind}: {}", error.unwrap_or_default()),
+                format!("{}: {}", kind.word(), error.unwrap_or_default()),
                 None,
             ),
             other => other,
@@ -204,7 +208,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
                         StagedWrite::Copy { ticket, .. } => Some(ticket.clone()),
                         _ => None,
                     }),
-                    standing: standing.to_owned(),
+                    standing,
                     error,
                 });
                 continue;
@@ -265,8 +269,8 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
             .unresolved
             .iter()
             .map(|one| match &one.error {
-                Some(error) => format!("{} ({}: {error})", one.write, one.standing),
-                None => format!("{} ({})", one.write, one.standing),
+                Some(error) => format!("{} ({}: {error})", one.write, one.standing.word()),
+                None => format!("{} ({})", one.write, one.standing.word()),
             })
             .collect();
         let message = format!(

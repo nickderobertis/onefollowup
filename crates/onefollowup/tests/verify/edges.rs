@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::journey::{HOOKED, comments, front, hooks, inputs, record};
+use crate::journey::{HOOKED, front, hooks, inputs, record};
 use crate::world::{COMMIT, HOST, REPOSITORY, Ticket, World, answer, filed_body, filed_item};
 
 const BATCH: &str = "nightly-2026-11-09";
@@ -1554,6 +1554,8 @@ fn a_withdrawal_a_restaged_comment_and_a_kind_removed_before_publish_are_each_ha
 #[test]
 fn a_destination_refusing_every_write_leaves_each_receipted_and_the_next_publish_sends_them() {
     use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::journey::comments;
 
     let mut world = World::new(&["followups"], "host_label: build-host-1\n");
     world.item(

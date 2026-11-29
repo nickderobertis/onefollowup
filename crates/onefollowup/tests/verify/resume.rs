@@ -1,0 +1,369 @@
+//! A batch an earlier release (0.13.x–0.15.1) settled with writes it never sent, recovered by
+//! the ordinary pass — through a destination read that fails part way. (`crates/onefollowup-e2e`
+//! builds the same shape from a publish really stopped part way.)
+//!
+//! The fixture is a whole publish then taken back to the shape that release left a stopped
+//! one in: no receipts, the publish marked settled, the working files retired, an `unknown`
+//! entry in `pending.json` for each write its settle could not find. Of those, one copy and one
+//! re-estimate are on the destination; one copy, the other re-estimate and both comments are
+//! not.
+
+use serde_json::{Value, json};
+
+use crate::journey::{HOOKED, comments, hooks, inputs, record};
+use crate::world::{Ticket, World, answer, filed_body, filed_item};
+
+const BATCH: &str = "nightly-2026-11-26";
+const EXISTING: [(&str, &str, &str); 2] = [
+    (
+        "export-older",
+        "export-dialog-drops-unicode",
+        "the export dialog drops unicode titles",
+    ),
+    (
+        "print-older",
+        "print-preview-crops-margins",
+        "the print preview crops its margins",
+    ),
+];
+const NEW: [(&str, &str); 2] = [
+    (
+        "layout-save-reads-size-twice",
+        "a layout save reads the window size twice",
+    ),
+    (
+        "theme-resets-after-update",
+        "the theme resets after an update",
+    ),
+];
+const STALE: &str = "\"priority_estimate\":\"low\"";
+
+fn json_file(world: &World, path: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(world.work().join(path)).expect(path))
+        .expect("JSON")
+}
+
+fn card_of(world: &World, slug: &str) -> String {
+    world
+        .filed("followups")
+        .into_iter()
+        .find(|(_, text)| record(text)["root_cause"] == slug)
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| panic!("{slug} is on the destination"))
+}
+
+fn evidence(world: &World, id: &str) -> usize {
+    comments(&world.read_item("followups", id))
+        .matches(&format!("follow-up-comment run=\"{BATCH}\""))
+        .count()
+}
+
+/// The batch staged — a copy of each new ticket, a comment on and a re-estimate of each
+/// existing item — and published whole.
+fn published() -> World {
+    let mut world = World::new(&["followups"], HOOKED);
+    hooks(&world);
+    inputs(&world, &json!([]));
+    for (id, root_cause, title) in EXISTING {
+        world.item(
+            "followups",
+            id,
+            &filed_item(
+                &format!("widgets: {title}"),
+                "nightly-2026-10-01",
+                root_cause,
+                &json!({"priority_estimate": "low"}),
+                "medium",
+            ),
+            &filed_body(&format!("{title}.")),
+        );
+    }
+    let fresh: Vec<String> = NEW
+        .iter()
+        .map(|(_, title)| world.draft(BATCH, title, &["src/a.rs"], "Seen.\n"))
+        .collect();
+    let recurring: Vec<String> = EXISTING
+        .iter()
+        .map(|(_, _, title)| world.draft(BATCH, title, &["src/b.rs"], "Seen again.\n"))
+        .collect();
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let mut answers = Vec::new();
+    for ((slug, title), draft) in NEW.iter().zip(&fresh) {
+        world.ticket(BATCH, &Ticket::new(slug, title, &[draft]));
+        world.ok("agent", &["ticket", "copy", "--batch", BATCH, slug], "");
+        answers.push(answer(draft, "root-cause", "filed", &[slug], "Verified."));
+    }
+    for ((id, root_cause, _), draft) in EXISTING.iter().zip(&recurring) {
+        let item = format!("followups:{id}");
+        world.ok(
+            "agent",
+            &[
+                "ticket",
+                "comment",
+                "--batch",
+                BATCH,
+                "--item",
+                &item,
+                "--root-cause",
+                root_cause,
+            ],
+            "Host build-host-1: seen again.\n",
+        );
+        world.ok(
+            "agent",
+            &["ticket", "re-estimate", "--batch", BATCH, &item],
+            "",
+        );
+        answers.push(answer(
+            draft,
+            "root-cause",
+            "filed",
+            &[root_cause],
+            "Evidence.",
+        ));
+    }
+    world.answer(BATCH, &answers);
+    world.ok("check", &["check", "--batch", BATCH], "");
+    world.ok("publish", &["publish", "--batch", BATCH], "");
+    world
+}
+
+/// Take the published batch back to what the earlier release left; answers the landed copy's
+/// card.
+fn left_by_an_earlier_release(world: &World) -> String {
+    let mut state = json_file(world, &format!("state/{BATCH}.json"));
+    let receipts = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    std::fs::remove_file(&receipts).expect("the answers were never recorded");
+    // Undo on the destination what never left: the second copy, the second re-estimate and
+    // both comments.
+    let missing = card_of(world, NEW[1].0);
+    std::fs::remove_file(
+        world
+            .root
+            .join(format!("followups-root/tasks/{missing}.md")),
+    )
+    .expect("removed");
+    let drafted = world.root.join(format!(
+        "drafts-root/tasks/{}.md",
+        state["tickets"][NEW[1].0]
+            .as_str()
+            .and_then(|item| item.split_once(':'))
+            .map(|(_, id)| id)
+            .expect("its drafts-source item")
+    ));
+    let text = std::fs::read_to_string(&drafted).expect("the drafts-source item");
+    let uncopied: String = text
+        .lines()
+        .filter(|line| {
+            !line.starts_with("  \"onetaskgraph.copies\"")
+                && !line.starts_with("  \"onetaskgraph.copy_locations\"")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&drafted, uncopied).expect("written");
+    for (id, _, _) in EXISTING {
+        let path = world.root.join(format!("followups-root/tasks/{id}.md"));
+        let text = std::fs::read_to_string(&path).expect("the item");
+        let kept = text
+            .split("\n## Comments")
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        std::fs::write(&path, kept).expect("written");
+    }
+    let print = EXISTING[1].0;
+    let text = world.read_item("followups", print);
+    let reverted = text
+        .replace("priority_estimate: medium", "priority_estimate: low")
+        .replace("\"priority_estimate\":\"medium\"", STALE);
+    assert_ne!(reverted, text, "{text}");
+    std::fs::write(
+        world.root.join(format!("followups-root/tasks/{print}.md")),
+        reverted,
+    )
+    .expect("written");
+    assert_eq!(
+        record(&world.read_item("followups", print))["priority_estimate"],
+        "low"
+    );
+
+    let path = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    let mut entries = Vec::new();
+    for write in state["publishes"][0]["writes"].as_array().expect("writes") {
+        let (item, kind, intended) = match write["op"].as_str().unwrap_or_default() {
+            "copy" => {
+                let ticket = write["ticket"].as_str().unwrap_or_default();
+                let slug = ticket.rsplit('/').next().unwrap_or_default();
+                (
+                    state["tickets"][slug].clone(),
+                    "ticket-copy",
+                    json!({"ticket": ticket, "destination": write["destination"]}),
+                )
+            }
+            "comment" => (
+                write["item"].clone(),
+                "comment",
+                json!({"root_cause": write["root_cause"], "body": write["body"]}),
+            ),
+            "re-estimate" if write["item"] == format!("followups:{print}") => (
+                write["item"].clone(),
+                "priority",
+                json!({"priority_estimate": write["priority_estimate"]}),
+            ),
+            _ => continue,
+        };
+        entries.push(json!({
+            "snapshot": path.display().to_string(),
+            "run": BATCH,
+            "item": item,
+            "write": kind,
+            "state": "unknown",
+            "snapshot_version": null,
+            "seen_version": null,
+            "intended": intended,
+            "parts": [],
+            "error": "the store's answer was not recorded, and reading the item back did not find the write",
+            "recorded_at": "2026-11-26T09:30:00Z",
+        }));
+    }
+    assert_eq!(entries.len(), 5);
+    std::fs::create_dir_all(world.work().join("feedback")).expect("feedback");
+    std::fs::write(
+        world.work().join("feedback/pending.json"),
+        serde_json::to_string_pretty(&json!({"schema": 1, "entries": entries})).expect("JSON"),
+    )
+    .expect("pending.json");
+    state["publishes"][0]["settled"] = json!(true);
+    state["checked"] = json!([]);
+    std::fs::write(
+        world.work().join(format!("state/{BATCH}.json")),
+        serde_json::to_string_pretty(&state).expect("JSON"),
+    )
+    .expect("the state");
+    for retired in [
+        format!("outbox/{BATCH}.json"),
+        format!("tasks/{BATCH}/task.md"),
+        format!("tasks/{BATCH}/existing-tickets.json"),
+    ] {
+        std::fs::remove_file(world.work().join(retired)).expect("retired");
+    }
+    card_of(world, NEW[0].0)
+}
+
+fn unknown(world: &World) -> usize {
+    json_file(world, "feedback/pending.json")["entries"]
+        .as_array()
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["run"] == BATCH && entry["state"] == "unknown")
+                .count()
+        })
+}
+
+#[test]
+fn a_batch_left_settled_with_writes_unsent_waits_out_a_failing_read_then_recovers_each_once() {
+    let mut world = published();
+    let landed = left_by_an_earlier_release(&world);
+
+    let snapshotted = world.ok("snapshot", &["snapshot", "--batch", BATCH], "");
+    assert_eq!(snapshotted["empty"], false, "{snapshotted}");
+    let hooked = std::fs::read_to_string(world.root.join("preparing.log")).unwrap_or_default();
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    assert_eq!(
+        std::fs::read_to_string(world.root.join("preparing.log")).unwrap_or_default(),
+        hooked,
+        "the pass is continued, not opened afresh"
+    );
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+
+    // A person's edit leaves the landed copy's file unreadable: no read of the destination can
+    // say whether the copies landed, so publish sends nothing and settle closes out nothing.
+    let path = world.root.join(format!("followups-root/tasks/{landed}.md"));
+    let readable = std::fs::read_to_string(&path).expect("the landed copy");
+    world.edit_item(
+        "followups",
+        &landed,
+        "a layout save reads the window size twice",
+        "a layout save reads the window size twice, a person's wording",
+    );
+    let refused = world.fails(1, &["publish", "--batch", BATCH], "");
+    assert!(
+        refused.contains("could not tell whether")
+            && refused.contains(&format!("the copy of drafts:{BATCH}/tickets/{}", NEW[0].0)),
+        "{refused}"
+    );
+    let (settled, stderr) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
+    let standings: Vec<&str> = settled["unresolved"]
+        .as_array()
+        .expect("unresolved")
+        .iter()
+        .filter(|one| one["op"] == "copy")
+        .map(|one| one["standing"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(standings, ["unconfirmed", "unconfirmed"], "{settled}");
+    assert!(stderr.contains("(unconfirmed: "), "{stderr}");
+    assert_eq!(unknown(&world), 5, "nothing marks a write resolved");
+    assert!(!world.root.join("settled.log").exists(), "no hook ran");
+
+    // Readable again — the person's edit in place — publish sends exactly what never left.
+    std::fs::write(
+        &path,
+        readable.replace(
+            "a layout save reads the window size twice",
+            "a layout save reads the window size twice, as a person reworded it",
+        ),
+    )
+    .expect("edited");
+    let edited = world.read_item("followups", &landed);
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(published["resumed"], 4, "{published}");
+    let mut sent: Vec<(String, String)> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default().to_owned(),
+                one["outcome"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(
+        sent,
+        [
+            ("comment".to_owned(), "written".to_owned()),
+            ("comment".to_owned(), "written".to_owned()),
+            ("copy".to_owned(), "created".to_owned()),
+            ("re-estimate".to_owned(), "written".to_owned()),
+        ],
+        "{published}"
+    );
+    assert_eq!(
+        world.read_item("followups", &landed),
+        edited,
+        "the edit stands"
+    );
+    assert_eq!(world.filed("followups").len(), 4, "each ticket filed once");
+    for (id, _, _) in EXISTING {
+        assert_eq!(evidence(&world, id), 1, "{id}'s comment once");
+        assert_eq!(
+            record(&world.read_item("followups", id))["priority_estimate"],
+            "medium"
+        );
+    }
+
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(world.root.join("settled.log").is_file(), "the hook ran");
+    assert_eq!(unknown(&world), 0, "every resolved entry is gone");
+    assert!(
+        json_file(&world, &format!("state/{BATCH}.json"))["publishes"]
+            .as_array()
+            .expect("publishes")
+            .iter()
+            .all(|publish| publish["settled"] == true)
+    );
+}

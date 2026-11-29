@@ -427,3 +427,97 @@ fn a_refused_copy_whose_ticket_changed_since_its_check_is_withheld_until_checked
     assert_eq!(filed.len(), 1, "filed once");
     assert!(!filed[0].1.contains(edit), "{}", filed[0].1);
 }
+
+/// A legacy record holds no check's digest of a copy, only what was sent; a ticket edited since
+/// renders otherwise, so its copy is withheld rather than sent unchecked, while the batch's
+/// other unsent writes still go — and staged and checked again, it is filed once.
+#[test]
+fn a_legacy_copy_whose_ticket_was_edited_since_it_was_sent_is_withheld_until_checked_again() {
+    let mut world = published();
+    left_by_an_earlier_release(&world);
+    // An earlier release recorded no check's digests at all.
+    let at = format!("state/{BATCH}.json");
+    let mut state = json_file(&world, &at);
+    state["publishes"][0]
+        .as_object_mut()
+        .expect("the publish")
+        .remove("checked")
+        .expect("this release's check digests");
+    std::fs::write(
+        world.work().join(&at),
+        serde_json::to_string_pretty(&state).expect("JSON"),
+    )
+    .expect("the state");
+    let (slug, _) = NEW[1];
+    let path = world
+        .work()
+        .join(format!("tasks/{BATCH}/tickets/{slug}.md"));
+    let sent = std::fs::read_to_string(&path).expect("the ticket");
+    let edit = "An edit no check held.";
+    std::fs::write(&path, format!("{sent}\n{edit}\n")).expect("edited");
+
+    world.ok("snapshot", &["snapshot", "--batch", BATCH], "");
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let outcomes: Vec<(&str, &str)> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["outcome"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("copy", "unchecked"),
+            ("comment", "written"),
+            ("comment", "written"),
+            ("re-estimate", "written"),
+        ],
+        "{published}"
+    );
+    let withheld = published["outcomes"][0]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        withheld.contains(&format!("onefollowup ticket copy --batch {BATCH} {slug}")),
+        "{withheld}"
+    );
+    assert_eq!(
+        world.filed("followups").len(),
+        3,
+        "the edited copy was not sent"
+    );
+
+    world.ok("agent", &["ticket", "copy", "--batch", BATCH, slug], "");
+    world.ok("check", &["check", "--batch", BATCH], "");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        published["outcomes"].as_array().map(Vec::len),
+        Some(1),
+        "{published}"
+    );
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "created",
+        "{published}"
+    );
+    let filed = world.filed("followups");
+    assert_eq!(filed.len(), 4, "each ticket filed once");
+    assert!(
+        filed.iter().any(|(_, text)| text.contains(edit)),
+        "the checked edit is what was filed"
+    );
+    for (id, _, _) in EXISTING {
+        assert_eq!(evidence(&world, id), 1, "{id}'s comment once");
+    }
+
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(world.root.join("settled.log").is_file(), "the hook ran");
+    assert_eq!(unknown(&world), 0, "every resolved entry is gone");
+}

@@ -856,6 +856,22 @@ fn forget_unknown(
     Ok(())
 }
 
+/// What an answer of a batched write is receipted as: its outcome, or `store-refused` for an
+/// `error` the source gave about the request itself — onetaskgraph answers each item of a
+/// request the source refused whole with that refusal — so the write is resumed.
+fn refused_word(answer: &crate::store::BatchAnswer) -> String {
+    if answer.outcome == "error"
+        && answer
+            .reason
+            .as_deref()
+            .is_some_and(landing::request_refused)
+    {
+        "store-refused".to_owned()
+    } else {
+        answer.outcome.clone()
+    }
+}
+
 /// Give each planned copy its level: one past the deepest new ticket of this publish its
 /// edges point to, so that ticket's card exists when its own record is written. A cycle is
 /// cut at the number of tickets.
@@ -1376,7 +1392,7 @@ fn updates(
                     Some("the update answered nothing".to_owned()),
                 ),
                 (Ok(_), Some(answer)) => (
-                    answer.outcome.clone(),
+                    refused_word(answer),
                     match answer.outcome.as_str() {
                         "written" => None,
                         "version-moved" => Some(format!(
@@ -1807,7 +1823,7 @@ fn comments(
                     ("written".to_owned(), None)
                 }
                 (Ok(_), Some(answer)) => (
-                    answer.outcome.clone(),
+                    refused_word(answer),
                     Some(
                         answer
                             .reason

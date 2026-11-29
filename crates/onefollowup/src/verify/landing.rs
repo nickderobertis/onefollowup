@@ -558,6 +558,21 @@ pub fn read_back(
         .collect()
 }
 
+/// Whether a write's error is the source's refusal of the request it rode in rather than of its
+/// item: its credential rejected, its rate limit hit, or the source unreachable — as
+/// onetaskgraph's source errors word them. Nothing of such a request was written, and a resend
+/// may get past it.
+#[must_use]
+pub fn request_refused(reason: &str) -> bool {
+    [
+        "authentication for this source failed",
+        "the source rate-limited the request",
+        "the source could not be reached",
+    ]
+    .iter()
+    .any(|wording| reason.contains(wording))
+}
+
 /// Whether a read's error says the source holds no such task — onetaskgraph answers a read of
 /// one with a refusal naming "no task with the id" — rather than that the read failed.
 fn is_absent(error: &str) -> bool {

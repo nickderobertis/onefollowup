@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::journey::{HOOKED, front, hooks, inputs, record};
+use crate::journey::{HOOKED, comments, front, hooks, inputs, record};
 use crate::world::{COMMIT, HOST, REPOSITORY, Ticket, World, answer, filed_body, filed_item};
 
 const BATCH: &str = "nightly-2026-11-09";
@@ -1552,7 +1552,7 @@ fn a_withdrawal_a_restaged_comment_and_a_kind_removed_before_publish_are_each_ha
 
 #[cfg(unix)]
 #[test]
-fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
+fn a_destination_refusing_every_write_leaves_each_receipted_and_the_next_publish_sends_them() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let mut world = World::new(&["followups"], "host_label: build-host-1\n");
@@ -1651,12 +1651,14 @@ fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
             )
         })
         .collect();
+    // The destination refused each request whole — it could not be written at all — so every
+    // write is receipted as the store's refusal, not as its item's.
     assert_eq!(
         outcomes,
         [
             ("copy", "store-refused"),
-            ("comment", "error"),
-            ("re-estimate", "error"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
         ],
         "{published}"
     );
@@ -1677,37 +1679,49 @@ fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
         kinds,
         [
             ("copy", "store-refused"),
-            ("comment", "error"),
-            ("re-estimate", "error"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
         ],
         "{journal:?}"
     );
 
-    // The copy rode a call the store refused whole: settle keeps the pass open for it, and
-    // pends the two writes refused for their own items.
+    // Settle keeps the pass open for all three, pending none of them.
     let (settled, refused) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
     assert_eq!(
         settled["read_back"], 0,
         "every refusal was answered: {settled}"
     );
-    assert_eq!(settled["pending"], 2, "{settled}");
     assert_eq!(settled["needs_attention"], true, "{settled}");
+    let standing: Vec<(&str, &str)> = settled["unresolved"]
+        .as_array()
+        .expect("each unresolved write")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["standing"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
     assert_eq!(
-        settled["unresolved"].as_array().map(Vec::len),
-        Some(1),
-        "{settled}"
-    );
-    assert_eq!(settled["unresolved"][0]["op"], "copy", "{settled}");
-    assert_eq!(
-        settled["unresolved"][0]["standing"], "store-refused",
+        standing,
+        [
+            ("copy", "store-refused"),
+            ("comment", "store-refused"),
+            ("re-estimate", "store-refused"),
+        ],
         "{settled}"
     );
     assert!(
         refused.contains("(store-refused") && refused.contains("onefollowup publish --batch"),
         "{refused}"
     );
+    assert!(
+        !world.work().join("feedback/pending.json").exists(),
+        "nothing is pending"
+    );
 
-    // Writable again, the next publish sends the copy alone, and settle closes the batch out.
+    // Writable again, the next publish sends all three, and settle closes the batch out.
     let published = world.ok("publish", &["publish", "--batch", BATCH], "");
     let outcomes: Vec<(&str, &str)> = published["outcomes"]
         .as_array()
@@ -1720,21 +1734,28 @@ fn a_destination_refusing_every_write_leaves_each_receipted_and_pending() {
             )
         })
         .collect();
-    assert_eq!(outcomes, [("copy", "created")], "{published}");
+    assert_eq!(
+        outcomes,
+        [
+            ("copy", "created"),
+            ("comment", "written"),
+            ("re-estimate", "written"),
+        ],
+        "{published}"
+    );
     assert_eq!(
         world.items("followups").len(),
         before.len() + 1,
         "filed once"
     );
     let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
-    assert_eq!(settled["pending"], 2, "{settled}");
-    let pending: Value = serde_json::from_str(
-        &std::fs::read_to_string(world.work().join("feedback/pending.json")).expect("pending.json"),
-    )
-    .expect("JSON");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(settled.get("pending").is_none(), "{settled}");
     assert_eq!(
-        pending["entries"].as_array().map(Vec::len),
-        Some(2),
-        "each refusal pended once: {pending}"
+        comments(&world.read_item("followups", "export-older"))
+            .matches(&format!("Host {HOST}: again."))
+            .count(),
+        1,
+        "the comment landed once"
     );
 }

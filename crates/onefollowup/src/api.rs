@@ -315,6 +315,11 @@ pub struct Published {
     pub receipts: PathBuf,
     /// Each staged write's outcome.
     pub outcomes: Vec<PublishOutcome>,
+    /// How many of the outcomes, after the outbox's, are an earlier publish's writes it
+    /// resumed: each one no receipt confirmed and the read-back did not find, or the store
+    /// refused as a whole call.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resumed: usize,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,
@@ -350,15 +355,37 @@ pub struct Settled {
     /// How many writes did not certainly land, now in `pending.json`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pending: usize,
-    /// Whether any did not: a person should look at `pending.json`.
+    /// Whether any did not, or a write is unresolved: a person should look at `pending.json`,
+    /// or `publish` has writes to send.
     #[serde(default, skip_serializing_if = "is_false")]
     pub needs_attention: bool,
+    /// Each recorded write not certainly on the destination — unsent, unconfirmed or refused as
+    /// a whole call — that keeps its publish open; empty when the batch settled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<UnresolvedWrite>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,
     /// What the quota governor did, beside the store operations.
     #[serde(flatten)]
     pub governed: Governed,
+}
+
+/// A recorded write `settle` could not close out, which the next `publish` sends or reads back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnresolvedWrite {
+    /// The write, named by where the batch state records it.
+    pub write: String,
+    /// What it is.
+    pub op: StagedOp,
+    /// The destination item it writes, where it names one.
+    pub item: Option<String>,
+    /// `unsent` (the destination does not hold it), `unconfirmed` (no answer was recorded and
+    /// the read-back could not tell) or `store-refused`.
+    pub standing: String,
+    /// Why, where there is more to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// What `comments gather` gathered.

@@ -172,7 +172,7 @@ fn answers(batch: &Batch<'_>) -> Result<(Vec<DispositionEntry>, Option<Dispositi
 pub enum Pass {
     /// The batch's first: it had no state.
     First,
-    /// The open pass its state holds: no publish yet, or one not settled.
+    /// The open pass its state holds: no publish yet, or one with a write still open.
     Continuing,
     /// The pass after a settled one, carrying that pass's inputs.
     AfterSettled,
@@ -198,8 +198,11 @@ pub fn input_set(
     let pass = match &existing {
         None => Pass::First,
         Some(state)
-            if state.publishes.is_empty()
-                || state.publishes.iter().any(|publish| !publish.settled) =>
+            if crate::verify::landing::pass_open(
+                batch,
+                state,
+                &crate::verify::landing::pending(batch)?,
+            ) =>
         {
             Pass::Continuing
         }

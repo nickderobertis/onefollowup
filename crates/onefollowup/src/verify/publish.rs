@@ -22,6 +22,7 @@ use crate::config::{Priority, RelationStore, Route, Settings, StatusRole};
 use crate::error::Error;
 use crate::formats::batch::{BatchState, PublishRecord};
 use crate::formats::outbox::{Outbox, StagedWrite};
+use crate::formats::pending::Pending;
 use crate::formats::receipts::{
     AssignAction, AssignOutcome, CommentOutcome, Condition, CopyAction, CopyOutcome, EdgeAction,
     EdgeStore, Outcome, ReEstimateOutcome, ReEstimateWrite, Receipt, ReceiptError, ReceiptResult,
@@ -37,6 +38,7 @@ use crate::verify::command;
 use crate::verify::context::Batch;
 use crate::verify::decide::{self, Bound, Decision, priority_of};
 use crate::verify::journal;
+use crate::verify::landing::{self, Landing, Recorded, Standing};
 use crate::verify::relations::{self, End, Graph, Scope};
 use crate::verify::routes::{self, Facts};
 use crate::verify::ticket::{self, priority_word};
@@ -211,46 +213,73 @@ fn level_word(level: Level) -> &'static str {
 pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     let batch = Batch::new(settings, &args.batch)?;
     let mut state = batch.state()?;
-    let outbox = batch.outbox()?;
+    let staged = batch.outbox()?;
     let receipts_path = batch.work.receipts(&batch.batch);
-    if state.checked.is_none() {
+    let journal = journal::read(&batch)?;
+    let mut pending = landing::pending(&batch)?;
+    let recorded = landing::recorded(&batch, &state, &journal, &pending);
+    // An earlier publish's open writes were each held by a passing `check` when it sent them,
+    // so they are resumed with no check since; anything staged since needs one.
+    if state.checked.is_none() && (!staged.writes.is_empty() || recorded.is_empty()) {
         return Err(Error::Refused(format!(
             "no `check` of batch `{}` has passed since it was last prepared or published, so nothing was written: run `onefollowup check --batch {}` until it passes",
             batch.batch, batch.batch
         )));
     }
-    if outbox.writes.is_empty() {
+    if !staged.writes.is_empty() {
+        let current = check::digests(&batch, &staged)?;
+        let checked = state.checked.clone().unwrap_or_default();
+        let unchecked: Vec<String> = staged
+            .writes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                checked.get(*index) != current.get(*index) || checked.len() != current.len()
+            })
+            .map(|(index, write)| named(index, write))
+            .collect();
+        if !unchecked.is_empty() {
+            return Err(Error::Refused(format!(
+                "publish sends only what the latest passing `check` held, and {} was staged or changed since; nothing was written: run `onefollowup check --batch {}` until it passes",
+                unchecked.join(", "),
+                batch.batch
+            )));
+        }
+    }
+    let mut bound = journal::bound(&journal);
+    let mut opened: Option<Store> = None;
+    let resumed = resume(&batch, &recorded, &mut bound, &mut opened, &mut pending)?;
+    let mut writes = staged.writes.clone();
+    for write in &resumed {
+        if !writes.contains(write) {
+            writes.push(write.clone());
+        }
+    }
+    let resumed_count = writes.len() - staged.writes.len();
+    if writes.is_empty() {
         return Ok(Published {
             schema_version: SCHEMA_VERSION,
             batch: batch.batch,
             receipts: receipts_path,
             outcomes: Vec::new(),
-            store_operations: Vec::new(),
-            governed: crate::api::Governed::default(),
+            resumed: 0,
+            store_operations: opened.as_ref().map(Store::operations).unwrap_or_default(),
+            governed: opened
+                .as_ref()
+                .map(crate::api::Governed::of)
+                .unwrap_or_default(),
         });
     }
-    let current = check::digests(&batch, &outbox)?;
-    let checked = state.checked.clone().unwrap_or_default();
-    let unchecked: Vec<String> = outbox
-        .writes
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            checked.get(*index) != current.get(*index) || checked.len() != current.len()
-        })
-        .map(|(index, write)| named(index, write))
-        .collect();
-    if !unchecked.is_empty() {
-        return Err(Error::Refused(format!(
-            "publish sends only what the latest passing `check` held, and {} was staged or changed since; nothing was written: run `onefollowup check --batch {}` until it passes",
-            unchecked.join(", "),
-            batch.batch
-        )));
-    }
-    let journal = journal::read(&batch)?;
-    let bound = journal::bound(&journal);
+    let outbox = Outbox {
+        batch: batch.batch.clone(),
+        writes,
+    };
+    let bound = bound;
     let latest = journal::latest(&journal, state.read_at_receipt);
-    let store = batch.store()?;
+    let store = match opened {
+        Some(store) => store,
+        None => batch.store()?,
+    };
     let graph = Graph::of(&batch, &state, &outbox, &bound, Scope::Staged)?;
     let mut answers = Answers::default();
     let mut planned: Vec<Planned> = Vec::new();
@@ -695,14 +724,136 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
             batch.batch
         )));
     }
+    // A write an earlier release left `unknown` is no longer pending once its resend lands.
+    let landed: Vec<StagedWrite> = recorded
+        .iter()
+        .filter(|one| one.legacy && resumed.contains(&one.write))
+        .filter(|one| {
+            receipts.iter().any(|receipt| {
+                landing::answers(&one.write, receipt, one.ticket_item.as_deref())
+                    && landing::standing(&landing::Recorded {
+                        receipt: Some(receipt.clone()),
+                        ..Recorded::clone(one)
+                    }) == Standing::Confirmed
+            })
+        })
+        .map(|one| one.write.clone())
+        .collect();
+    forget_unknown(&batch, &mut pending, &landed)?;
     Ok(Published {
         schema_version: SCHEMA_VERSION,
         batch: batch.batch,
         receipts: receipts_path,
         outcomes,
+        resumed: resumed_count,
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
     })
+}
+
+/// The open writes of earlier publishes this one sends again: each no receipt confirms that the
+/// read-back does not find, and each the store refused as a whole call. A copy the read-back
+/// finds binds its ticket to the card found, so nothing creates a second one; an earlier
+/// release's `unknown` write found or confirmed leaves `pending.json`.
+///
+/// # Errors
+///
+/// A read-back that cannot tell whether a write landed — nothing is written then — or a
+/// `pending.json` that cannot be written.
+fn resume(
+    batch: &Batch<'_>,
+    recorded: &[Recorded],
+    bound: &mut Bound,
+    opened: &mut Option<Store>,
+    pending: &mut Pending,
+) -> Result<Vec<StagedWrite>, Error> {
+    let asked: Vec<&Recorded> = recorded
+        .iter()
+        .filter(|one| landing::standing(one) == Standing::Unconfirmed)
+        .collect();
+    let landings = if asked.is_empty() {
+        Vec::new()
+    } else {
+        let store = batch.store()?;
+        let landings = landing::read_back(batch, &store, bound, &asked);
+        *opened = Some(store);
+        landings
+    };
+    let unsure: Vec<String> = asked
+        .iter()
+        .zip(&landings)
+        .filter_map(|(one, landing)| match landing {
+            Landing::Inconclusive(why) => Some(format!("{} ({why})", landing::named(one))),
+            _ => None,
+        })
+        .collect();
+    if !unsure.is_empty() {
+        return Err(Error::Failed(format!(
+            "publish could not tell whether {} of batch `{}` landed, so nothing was written and nothing is sent twice: {}; next: run `onefollowup publish --batch {}` again once the store answers its reads",
+            if unsure.len() == 1 {
+                "an earlier write"
+            } else {
+                "earlier writes"
+            },
+            batch.batch,
+            unsure.join("; "),
+            batch.batch
+        )));
+    }
+    let mut resumed = Vec::new();
+    let mut settled = Vec::new();
+    for one in recorded {
+        let landing = asked
+            .iter()
+            .position(|asked| std::ptr::eq(*asked, one))
+            .and_then(|at| landings.get(at));
+        match (landing::standing(one), landing) {
+            (Standing::StoreRefused { .. }, _)
+            | (Standing::Unconfirmed, Some(Landing::Missing)) => {
+                if !resumed.contains(&one.write) {
+                    resumed.push(one.write.clone());
+                }
+            }
+            (Standing::Unconfirmed, Some(Landing::Landed { card, version })) => {
+                if let (Some(item), Some(card)) = (&one.ticket_item, card) {
+                    bound
+                        .entry(item.clone())
+                        .or_insert_with(|| (card.clone(), version.clone()));
+                }
+                if one.legacy {
+                    settled.push(one.write.clone());
+                }
+            }
+            (Standing::Confirmed | Standing::Nothing, _) if one.legacy => {
+                settled.push(one.write.clone());
+            }
+            _ => {}
+        }
+    }
+    forget_unknown(batch, pending, &settled)?;
+    Ok(resumed)
+}
+
+/// Drop from `pending.json` each `unknown` entry an earlier release left for one of `writes`.
+///
+/// # Errors
+///
+/// A `pending.json` that cannot be written.
+fn forget_unknown(
+    batch: &Batch<'_>,
+    pending: &mut Pending,
+    writes: &[StagedWrite],
+) -> Result<(), Error> {
+    let before = pending.entries.len();
+    pending.entries.retain(|entry| {
+        !writes
+            .iter()
+            .any(|write| landing::leaves_unknown(batch, entry, write))
+    });
+    if pending.entries.len() != before {
+        crate::work::write(&batch.work.pending(), pending)?;
+    }
+    Ok(())
 }
 
 /// Give each planned copy its level: one past the deepest new ticket of this publish its

@@ -1,198 +1,83 @@
 //! `settle`: close out a published batch. A write whose answer named the item's resulting
 //! version is confirmed by that answer; only the writes no answer confirmed are read back,
-//! in one batched read; any that did not certainly land, refused ones included, are recorded
-//! in `pending.json`; then the `batch_settled` hook runs and the working files are retired.
+//! in one batched read. A write refused for its own item is recorded in `pending.json`.
+//!
+//! A publish record is closed out — marked settled — only once every write of it is
+//! confirmed, found by the read-back, skipped as unchanged or refused for its own item. While
+//! any write is unsent, unconfirmed or refused as a whole call, settle closes out nothing
+//! else: it runs no `batch_settled` hook, retires no working file, names each such write and
+//! the next action, and fails with its document, so the pass stays open for the next
+//! `publish` to send them.
 
-use indexmap::IndexMap;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::api::{BatchArgs, HookRun, SCHEMA_VERSION, Settled};
+use crate::api::{BatchArgs, HookRun, SCHEMA_VERSION, Settled, UnresolvedWrite};
 use crate::config::CONTEXT_FILE;
 use crate::config::Settings;
 use crate::error::Error;
-use crate::formats::Versioned;
-use crate::formats::markers;
 use crate::formats::outbox::StagedWrite;
-use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite};
-use crate::formats::receipts::{AssignAction, Outcome, Receipt};
-use crate::formats::ticket::TicketRecord;
-use crate::store::Search;
+use crate::formats::pending::{PendingEntry, PendingState};
+use crate::formats::receipts::{Outcome, Receipt};
 use crate::verify::context::Batch;
 use crate::verify::hook;
 use crate::verify::journal;
-use crate::verify::ticket;
+use crate::verify::landing::{self, Landing, Recorded, Standing};
 use crate::work;
 
-/// One sent write, and what its receipt says of it.
-struct Sent {
-    write: StagedWrite,
-    receipt: Option<Receipt>,
-    digest: Option<String>,
-    ticket_item: Option<String>,
+/// The index a derived edge's [`Recorded`] carries: it answers no staged write, so no
+/// `publish` resends it, and a refusal of it is pending however it was refused.
+const DERIVED: usize = usize::MAX;
+
+/// Where one write stands once its receipt and the read-back are both weighed.
+enum Settles {
+    /// It is on the destination, or meant to write nothing.
+    Resolved,
+    /// It did not land for a reason of its own item: recorded in `pending.json`.
+    Pending(PendingState, String, Option<String>),
+    /// The next `publish` sends it or reads it back.
+    Unresolved(&'static str, Option<String>),
 }
 
-enum Standing {
-    /// Its answer confirmed it landed.
-    Confirmed,
-    /// It was refused or withheld: it did not land.
-    Refused {
-        kind: String,
-        message: String,
-        card: Option<String>,
-    },
-    /// Nothing confirmed it: it is read back.
-    Unconfirmed,
-    /// It wrote nothing on purpose (skipped as unchanged).
-    Nothing,
-}
-
-fn standing(sent: &Sent) -> Standing {
-    let Some(receipt) = &sent.receipt else {
-        return Standing::Unconfirmed;
-    };
-    match &receipt.outcome {
-        Outcome::Copy(copy) => match (&copy.error, copy.action) {
-            (Some(error), _) => Standing::Refused {
-                kind: error.kind.clone(),
-                message: error.message.clone(),
-                card: receipt.card.clone(),
+fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
+    match landing::standing(one) {
+        Standing::Confirmed | Standing::Nothing => Settles::Resolved,
+        Standing::Refused {
+            kind,
+            message,
+            card,
+        } => Settles::Pending(
+            if kind == "route-command-failed" || kind == "protected" {
+                PendingState::Withheld
+            } else {
+                PendingState::Failed
             },
-            (None, crate::formats::receipts::CopyAction::SkippedUnchanged) => Standing::Nothing,
-            (None, _)
-                if copy
-                    .result
-                    .as_ref()
-                    .is_some_and(|result| result.version.is_some()) =>
-            {
-                Standing::Confirmed
-            }
-            (None, _) => Standing::Unconfirmed,
-        },
-        Outcome::Comment(comment) => match &comment.error {
-            Some(error) => Standing::Refused {
-                kind: error.kind.clone(),
-                message: error.message.clone(),
-                card: receipt.card.clone(),
-            },
-            None if comment.id.is_some() => Standing::Confirmed,
-            None => Standing::Unconfirmed,
-        },
-        Outcome::ReEstimate(estimate) => match &estimate.error {
-            Some(error) => Standing::Refused {
-                kind: error.kind.clone(),
-                message: error.message.clone(),
-                card: receipt.card.clone(),
-            },
-            None if estimate.writes.iter().any(|write| {
-                write
-                    .result
-                    .as_ref()
-                    .is_some_and(|result| result.version.is_some())
-            }) =>
-            {
-                Standing::Confirmed
-            }
-            None => Standing::Unconfirmed,
-        },
-        Outcome::Relate(edge) => match &edge.error {
-            Some(error) => Standing::Refused {
-                kind: error.kind.clone(),
-                message: error.message.clone(),
-                card: receipt.card.clone(),
-            },
-            None => Standing::Confirmed,
-        },
-        // A held assignee is a person's own assignment standing, which is what was meant.
-        Outcome::Assign(assign) => match &assign.error {
-            Some(error) if assign.action == AssignAction::Failed => Standing::Refused {
-                kind: error.kind.clone(),
-                message: error.message.clone(),
-                card: receipt.card.clone(),
-            },
-            _ => Standing::Confirmed,
+            format!("{kind}: {message}"),
+            card.or_else(|| landing::write_item(&one.write)),
+        ),
+        Standing::StoreRefused { message } => Settles::Unresolved("store-refused", Some(message)),
+        Standing::Unconfirmed => match landing {
+            Some(Landing::Landed { .. }) => Settles::Resolved,
+            Some(Landing::Missing) | None => Settles::Unresolved("unsent", None),
+            Some(Landing::Inconclusive(why)) => Settles::Unresolved(
+                "unconfirmed",
+                Some(format!(
+                    "the store's answer was not recorded, and reading the item back could not tell: {why}"
+                )),
+            ),
         },
     }
 }
 
-/// Whether `receipt` answers `write`.
-fn answers(
-    batch: &Batch<'_>,
-    write: &StagedWrite,
-    receipt: &Receipt,
-    ticket_item: Option<&str>,
-) -> bool {
-    match (write, &receipt.outcome) {
-        (StagedWrite::Copy { ticket, .. }, Outcome::Copy(_)) => {
-            receipt.ticket.as_deref() == Some(ticket.as_str())
-                || (ticket_item.is_some() && receipt.ticket.as_deref() == ticket_item)
-                || batch
-                    .ticket_slug(ticket)
-                    .is_some_and(|_| receipt.ticket.as_deref() == Some(ticket.as_str()))
-        }
-        (
-            StagedWrite::Comment {
-                item, root_cause, ..
-            },
-            Outcome::Comment(comment),
-        ) => {
-            receipt.card.as_deref() == Some(item.as_str())
-                && comment.root_cause.as_deref() == Some(root_cause.as_str())
-        }
-        (StagedWrite::ReEstimate { item, .. }, Outcome::ReEstimate(_)) => {
-            receipt.card.as_deref() == Some(item.as_str())
-        }
-        (StagedWrite::Relate { relation, from, to }, Outcome::Relate(edge)) => {
-            !edge.derived && edge.relation == *relation && edge.from == *from && edge.to == *to
-        }
-        _ => false,
-    }
-}
-
-fn pending_kind(write: &StagedWrite, withdrawal: bool) -> PendingWrite {
-    match write {
-        StagedWrite::Copy { .. } if withdrawal => PendingWrite::Withdrawal,
-        StagedWrite::Copy { .. } | StagedWrite::Relate { .. } => PendingWrite::TicketCopy,
-        StagedWrite::Comment { .. } => PendingWrite::Comment,
-        StagedWrite::ReEstimate { .. } => PendingWrite::Priority,
-    }
-}
-
-fn intended(write: &StagedWrite) -> IndexMap<String, Value> {
-    match write {
-        StagedWrite::Copy {
-            ticket,
-            destination,
-        } => IndexMap::from([
-            ("ticket".to_owned(), Value::from(ticket.as_str())),
-            ("destination".to_owned(), Value::from(destination.as_str())),
-        ]),
-        StagedWrite::Comment {
-            root_cause, body, ..
-        } => IndexMap::from([
-            ("root_cause".to_owned(), Value::from(root_cause.as_str())),
-            ("body".to_owned(), Value::from(body.as_str())),
-        ]),
-        StagedWrite::ReEstimate {
-            priority_estimate, ..
-        } => IndexMap::from([(
-            "priority_estimate".to_owned(),
-            serde_json::to_value(priority_estimate).unwrap_or(Value::Null),
-        )]),
-        StagedWrite::Relate { relation, from, to } => IndexMap::from([
-            ("relation".to_owned(), Value::from(relation.as_str())),
-            ("from".to_owned(), Value::from(from.as_str())),
-            ("to".to_owned(), Value::from(to.as_str())),
-        ]),
-    }
-}
-
-fn write_item(write: &StagedWrite) -> Option<String> {
-    match write {
-        StagedWrite::Comment { item, .. } | StagedWrite::ReEstimate { item, .. } => {
-            Some(item.clone())
-        }
-        StagedWrite::Copy { .. } | StagedWrite::Relate { .. } => None,
-    }
+/// Whether `pending` already holds `entry` but for when it was recorded.
+fn holds(pending: &[PendingEntry], entry: &PendingEntry) -> bool {
+    pending.iter().any(|held| {
+        held.batch == entry.batch
+            && held.item == entry.item
+            && held.write == entry.write
+            && held.state == entry.state
+            && held.intended == entry.intended
+            && held.error == entry.error
+    })
 }
 
 /// Close out the batch.
@@ -200,7 +85,8 @@ fn write_item(write: &StagedWrite) -> Option<String> {
 /// # Errors
 ///
 /// A batch not prepared, the store's refusal of the read-back, or a working file that cannot
-/// be written.
+/// be written; [`Error::Unresolved`], carrying the settle's answer, while a recorded write is
+/// unsent, unconfirmed or refused as a whole call.
 #[allow(
     clippy::too_many_lines,
     reason = "one pass: match receipts, read back what nothing confirmed, record, hook, retire"
@@ -210,287 +96,237 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
     hook::check_owner(&batch, batch.config.hooks.batch_settled.as_ref())?;
     let mut state = batch.state()?;
     let journal = journal::read(&batch)?;
-    let mut sent: Vec<Sent> = Vec::new();
-    for publish in state.publishes.iter().filter(|publish| !publish.settled) {
-        let after: Vec<&Receipt> = journal.receipts.iter().skip(publish.journal_from).collect();
-        let mut used = vec![false; after.len()];
-        for (index, write) in publish.writes.iter().enumerate() {
-            let ticket_item = match write {
-                StagedWrite::Copy { ticket, .. } => batch
-                    .ticket_slug(ticket)
-                    .and_then(|slug| state.tickets.get(&slug).cloned()),
-                _ => None,
-            };
-            let found = after.iter().enumerate().position(|(at, receipt)| {
-                !used[at] && answers(&batch, write, receipt, ticket_item.as_deref())
-            });
-            if let Some(at) = found {
-                used[at] = true;
-            }
-            sent.push(Sent {
-                write: write.clone(),
-                receipt: found.map(|at| after[at].clone()),
-                digest: publish.digests.get(&index.to_string()).cloned(),
-                ticket_item,
-            });
+    let mut pending = landing::pending(&batch)?;
+    let mut sent = landing::recorded(&batch, &state, &journal, &pending);
+    // An edge derived from the tickets' fields answers no staged write of its own: it stands
+    // as its receipt says, pending when it did not land. (An assignee's receipt is the
+    // journal's alone: pending writes name no assignee.)
+    let mut derived: Vec<usize> = Vec::new();
+    for (at, publish) in state.publishes.iter().enumerate() {
+        if publish.settled {
+            continue;
         }
-        // An edge derived from the tickets' fields answers no staged write of its own: it
-        // stands as its receipt says, pending when it did not land. (An assignee's receipt is
-        // the journal's alone: pending writes name no assignee.)
-        for (at, receipt) in after.iter().enumerate() {
-            let write = match &receipt.outcome {
-                Outcome::Relate(edge) if !used[at] => StagedWrite::Relate {
+        for (position, receipt) in journal
+            .receipts
+            .iter()
+            .enumerate()
+            .skip(publish.journal_from)
+        {
+            let Outcome::Relate(edge) = &receipt.outcome else {
+                continue;
+            };
+            if !edge.derived || derived.contains(&position) {
+                continue;
+            }
+            derived.push(position);
+            sent.push(Recorded {
+                publish: at,
+                index: DERIVED,
+                write: StagedWrite::Relate {
                     relation: edge.relation.clone(),
                     from: edge.from.clone(),
                     to: edge.to.clone(),
                 },
-                _ => continue,
-            };
-            sent.push(Sent {
-                write,
-                receipt: Some((*receipt).clone()),
+                receipt: Some(Receipt::clone(receipt)),
                 digest: None,
                 ticket_item: None,
+                legacy: false,
             });
         }
     }
 
     // Read back, in one read, only what no answer confirmed.
-    let store_needed = sent
+    let asked: Vec<&Recorded> = sent
         .iter()
-        .any(|one| matches!(standing(one), Standing::Unconfirmed));
-    let mut store = if store_needed {
-        Some(batch.store()?)
-    } else {
+        .filter(|one| landing::standing(one) == Standing::Unconfirmed)
+        .collect();
+    let read_back = asked.len();
+    let mut store = if asked.is_empty() {
         None
+    } else {
+        Some(batch.store()?)
     };
-    let mut confirmed_by_read = vec![false; sent.len()];
-    let mut read_back = 0;
-    if let Some(store) = &store {
-        let mut ids: Vec<String> = Vec::new();
-        let mut origins: Vec<(usize, String, String)> = Vec::new();
-        for (at, one) in sent.iter().enumerate() {
-            if !matches!(standing(one), Standing::Unconfirmed) {
-                continue;
-            }
-            read_back += 1;
-            let card = one
-                .receipt
-                .as_ref()
-                .and_then(|receipt| receipt.card.clone());
-            match (&one.write, card.or_else(|| write_item(&one.write))) {
-                (_, Some(item)) => {
-                    if !ids.contains(&item) {
-                        ids.push(item);
-                    }
-                }
-                (StagedWrite::Copy { destination, .. }, None) => {
-                    if let Some(item) = &one.ticket_item {
-                        origins.push((at, destination.clone(), item.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let read = if ids.is_empty() {
-            Vec::new()
-        } else {
-            store.read(&ids, true)?
-        };
-        let mut found_cards: Vec<(usize, crate::store::StoreItem)> = Vec::new();
-        let mut by_destination: IndexMap<String, Vec<(usize, String)>> = IndexMap::new();
-        for (at, destination, item) in origins {
-            by_destination
-                .entry(destination)
-                .or_default()
-                .push((at, item));
-        }
-        for (destination, asked) in by_destination {
-            let searches: Vec<Search> = asked
-                .iter()
-                .map(|(at, item)| Search {
-                    key: format!("sent:{at}"),
-                    origin: Some(item.clone()),
-                    ..Search::default()
-                })
-                .collect();
-            for found in store.find(&destination, &searches)? {
-                let at: usize = found
-                    .key
-                    .trim_start_matches("sent:")
-                    .parse()
-                    .unwrap_or(usize::MAX);
-                if let Some(item) = found.items.into_iter().next() {
-                    found_cards.push((at, item));
-                }
-            }
-        }
-        for (at, one) in sent.iter().enumerate() {
-            if !matches!(standing(one), Standing::Unconfirmed) {
-                continue;
-            }
-            let card = one
-                .receipt
-                .as_ref()
-                .and_then(|receipt| receipt.card.clone())
-                .or_else(|| write_item(&one.write));
-            let detail = card.as_ref().and_then(|card| {
-                ids.iter()
-                    .position(|id| id == card)
-                    .and_then(|position| read.get(position))
-            });
-            let landed = match &one.write {
-                StagedWrite::Copy { .. } => {
-                    let item = detail.and_then(|detail| detail.item.clone()).or_else(|| {
-                        found_cards
-                            .iter()
-                            .find(|(found, _)| *found == at)
-                            .map(|(_, item)| item.clone())
-                    });
-                    item.is_some_and(|item| {
-                        let record = item
-                            .metadata
-                            .get(&batch.record_key())
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        one.digest.as_deref()
-                            == Some(ticket::digest(&item.title, &item.content, &record).as_str())
-                    })
-                }
-                StagedWrite::Comment {
-                    root_cause, body, ..
-                } => detail.is_some_and(|detail| {
-                    detail.comments.iter().flatten().any(|comment| {
-                        markers::owner(&comment.body, &batch.config.namespace).is_some_and(|held| {
-                            held.reply.is_none()
-                                && held.batch == batch.batch
-                                && &held.root_cause == root_cause
-                        }) && comment.body.trim() == body.trim()
-                    })
-                }),
-                StagedWrite::ReEstimate {
-                    priority_estimate, ..
-                } => detail
-                    .and_then(|detail| detail.item.as_ref())
-                    .and_then(|item| item.metadata.get(&batch.record_key()))
-                    .and_then(|value| TicketRecord::parse(&value.to_string()).ok())
-                    .is_some_and(|record| record.priority_estimate == *priority_estimate),
-                StagedWrite::Relate { .. } => false,
-            };
-            confirmed_by_read[at] = landed;
-        }
-    }
+    let landings = match &store {
+        Some(store) => landing::read_back(&batch, store, &journal::bound(&journal), &asked),
+        None => Vec::new(),
+    };
+    let landing_of = |one: &Recorded| {
+        asked
+            .iter()
+            .position(|asked| std::ptr::eq(*asked, one))
+            .and_then(|at| landings.get(at))
+    };
+    let confirmed = landings
+        .iter()
+        .filter(|landing| matches!(landing, Landing::Landed { .. }))
+        .count();
 
-    // What did not certainly land is pending.
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let journal_path = batch.work.receipts(&batch.batch).display().to_string();
     let mut entries: Vec<PendingEntry> = Vec::new();
-    let mut confirmed = 0;
-    for (at, one) in sent.iter().enumerate() {
+    let mut unresolved: Vec<UnresolvedWrite> = Vec::new();
+    let mut open_records: Vec<usize> = Vec::new();
+    let mut resolved_legacy: Vec<StagedWrite> = Vec::new();
+    for one in &sent {
         let withdrawal = matches!(&one.write, StagedWrite::Copy { ticket, .. }
             if batch.ticket_slug(ticket).and_then(|slug| batch.ticket(&slug).ok()).is_some_and(|file| file.withdrawn()));
-        let (state_of, error, card) = match standing(one) {
-            Standing::Confirmed | Standing::Nothing => continue,
-            Standing::Unconfirmed if confirmed_by_read[at] => {
-                confirmed += 1;
+        let verdict = match settles(one, landing_of(one)) {
+            Settles::Unresolved(kind, error) if one.index == DERIVED => Settles::Pending(
+                PendingState::Failed,
+                format!("{kind}: {}", error.unwrap_or_default()),
+                None,
+            ),
+            other => other,
+        };
+        match verdict {
+            Settles::Resolved => {}
+            Settles::Pending(state_of, error, card) => {
+                entries.push(PendingEntry {
+                    snapshot: journal_path.clone(),
+                    batch: batch.batch.clone(),
+                    item: card.or_else(|| one.ticket_item.clone()).unwrap_or_default(),
+                    write: landing::pending_kind(&one.write, withdrawal),
+                    state: state_of,
+                    snapshot_version: None,
+                    seen_version: None,
+                    intended: landing::intended(&one.write),
+                    parts: Vec::new(),
+                    error: Some(error),
+                    recorded_at: now.clone(),
+                });
+            }
+            Settles::Unresolved(standing, error) => {
+                open_records.push(one.publish);
+                unresolved.push(UnresolvedWrite {
+                    write: landing::named(one),
+                    op: landing::op_of(&one.write),
+                    item: landing::write_item(&one.write).or_else(|| match &one.write {
+                        StagedWrite::Copy { ticket, .. } => Some(ticket.clone()),
+                        _ => None,
+                    }),
+                    standing: standing.to_owned(),
+                    error,
+                });
                 continue;
             }
-            Standing::Unconfirmed => (
-                PendingState::Unknown,
-                Some("the store's answer was not recorded, and reading the item back did not find the write".to_owned()),
-                one.receipt.as_ref().and_then(|receipt| receipt.card.clone()).or_else(|| write_item(&one.write)),
-            ),
-            Standing::Refused { kind, message, card } => (
-                if kind == "route-command-failed" || kind == "protected" {
-                    PendingState::Withheld
-                } else {
-                    PendingState::Failed
-                },
-                Some(format!("{kind}: {message}")),
-                card.or_else(|| write_item(&one.write)),
-            ),
-        };
-        entries.push(PendingEntry {
-            snapshot: journal_path.clone(),
-            batch: batch.batch.clone(),
-            item: card.or_else(|| one.ticket_item.clone()).unwrap_or_default(),
-            write: pending_kind(&one.write, withdrawal),
-            state: state_of,
-            snapshot_version: None,
-            seen_version: None,
-            intended: intended(&one.write),
-            parts: Vec::new(),
-            error,
-            recorded_at: now.clone(),
-        });
+        }
+        if one.legacy {
+            resolved_legacy.push(one.write.clone());
+        }
     }
-    let pending_count = entries.len();
-    if !entries.is_empty() {
-        let path = batch.work.pending();
-        let mut pending: Pending = work::read(&path)?.unwrap_or(Pending {
-            entries: Vec::new(),
-        });
-        pending.entries.extend(entries);
-        work::write(&path, &pending)?;
+    // A write an earlier release left `unknown` is settled now: its entry goes, and a refusal
+    // of its own item stands in its place.
+    let before = pending.entries.len();
+    pending.entries.retain(|entry| {
+        !resolved_legacy
+            .iter()
+            .any(|write| landing::leaves_unknown(&batch, entry, write))
+    });
+    let mut changed = pending.entries.len() != before;
+    // A write resent by a later publish stands in each record holding it: it is pended once.
+    let mut counted: Vec<PendingEntry> = Vec::new();
+    for entry in entries {
+        if holds(&counted, &entry) {
+            continue;
+        }
+        if !holds(&pending.entries, &entry) {
+            pending.entries.push(entry.clone());
+            changed = true;
+        }
+        counted.push(entry);
     }
-    for publish in &mut state.publishes {
-        publish.settled = true;
+    let pending_count = counted.len();
+    if changed {
+        work::write(&batch.work.pending(), &pending)?;
+    }
+    for (at, publish) in state.publishes.iter_mut().enumerate() {
+        if !open_records.contains(&at) {
+            publish.settled = true;
+        }
     }
     batch.save_state(&state)?;
 
-    let needs_attention = pending_count > 0;
-    let hook = match &batch.config.hooks.batch_settled {
-        None => None,
-        Some(argv) => {
-            let summary = json!({
-                "schema_version": 1,
-                "batch": batch.batch,
-                "writes": sent.len(),
-                "read_back": read_back,
-                "confirmed": confirmed,
-                "pending": pending_count,
-                "needs_attention": needs_attention,
-                "receipts": batch.work.receipts(&batch.batch),
-            });
-            // A context file reads the batch's tickets: through the store the read-back
-            // opened, or one opened for it, so the read is counted with the verb's own.
-            if store.is_none() && argv.iter().any(|one| one.contains(CONTEXT_FILE)) {
-                store = Some(batch.store()?);
-            }
-            let ran = hook::run(&batch, store.as_ref(), "batch_settled", argv, &summary)?;
-            Some(HookRun {
-                argv: argv.clone(),
-                exit: ran.exit,
-            })
-        }
+    let needs_attention = pending_count > 0 || !unresolved.is_empty();
+    let mut settled = Settled {
+        schema_version: SCHEMA_VERSION,
+        batch: batch.batch.clone(),
+        read_back,
+        confirmed,
+        hook: None,
+        retired: Vec::new(),
+        pending: pending_count,
+        needs_attention,
+        unresolved,
+        store_operations: Vec::new(),
+        governed: crate::api::Governed::default(),
     };
+    if !settled.unresolved.is_empty() {
+        let named: Vec<String> = settled
+            .unresolved
+            .iter()
+            .map(|one| match &one.error {
+                Some(error) => format!("{} ({}: {error})", one.write, one.standing),
+                None => format!("{} ({})", one.write, one.standing),
+            })
+            .collect();
+        let message = format!(
+            "batch `{}` is not settled: {} recorded {} not certainly on the destination — {}; no hook ran and nothing was retired, so the pass stays open; next: run `onefollowup publish --batch {}`, which sends each unsent write and reads back the rest, then `onefollowup settle --batch {}`",
+            batch.batch,
+            named.len(),
+            if named.len() == 1 {
+                "write is"
+            } else {
+                "writes are"
+            },
+            named.join("; "),
+            batch.batch,
+            batch.batch
+        );
+        if let Some(store) = &store {
+            settled.store_operations = store.operations();
+            settled.governed = crate::api::Governed::of(store);
+        }
+        return Err(Error::Unresolved {
+            message,
+            answer: Box::new(settled),
+        });
+    }
 
-    let mut retired = Vec::new();
+    if let Some(argv) = &batch.config.hooks.batch_settled {
+        let summary = json!({
+            "schema_version": 1,
+            "batch": batch.batch,
+            "writes": sent.len(),
+            "read_back": read_back,
+            "confirmed": confirmed,
+            "pending": pending_count,
+            "needs_attention": needs_attention,
+            "receipts": batch.work.receipts(&batch.batch),
+        });
+        // A context file reads the batch's tickets: through the store the read-back
+        // opened, or one opened for it, so the read is counted with the verb's own.
+        if store.is_none() && argv.iter().any(|one| one.contains(CONTEXT_FILE)) {
+            store = Some(batch.store()?);
+        }
+        let ran = hook::run(&batch, store.as_ref(), "batch_settled", argv, &summary)?;
+        settled.hook = Some(HookRun {
+            argv: argv.clone(),
+            exit: ran.exit,
+        });
+    }
+
     for path in [
         batch.work.outbox(&batch.batch),
         batch.work.task(&batch.batch),
         batch.work.existing_tickets(&batch.batch),
     ] {
         if work::remove(&path)? {
-            retired.push(path);
+            settled.retired.push(path);
         }
     }
-    Ok(Settled {
-        schema_version: SCHEMA_VERSION,
-        batch: batch.batch,
-        read_back,
-        confirmed,
-        hook,
-        retired,
-        pending: pending_count,
-        needs_attention,
-        store_operations: store
-            .as_ref()
-            .map(|store| store.operations())
-            .unwrap_or_default(),
-        governed: store
-            .as_ref()
-            .map(crate::api::Governed::of)
-            .unwrap_or_default(),
-    })
+    if let Some(store) = &store {
+        settled.store_operations = store.operations();
+        settled.governed = crate::api::Governed::of(store);
+    }
+    Ok(settled)
 }

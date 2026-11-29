@@ -306,6 +306,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                     outcome: "created".to_owned(),
                     error: None,
                 }],
+                resumed: 0,
                 store_operations: Vec::new(),
                 governed: Governed {
                     quota_reads: 3,
@@ -334,6 +335,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 retired: vec![PathBuf::from(format!("outbox/{BATCH}.json"))],
                 pending: 0,
                 needs_attention: false,
+                unresolved: Vec::new(),
                 store_operations: Vec::new(),
                 governed: Governed::default(),
             })),

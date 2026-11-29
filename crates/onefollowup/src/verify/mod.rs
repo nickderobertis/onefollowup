@@ -6,6 +6,7 @@
 //! - [`decide`] — what a ticket's copy, or an item's re-estimate, would write.
 //! - [`routes`], [`command`], [`template`] — routes, configured commands and templates.
 //! - [`journal`] — what the receipt journal says.
+//! - [`landing`] — which recorded writes `publish` resumes and `settle` closes out.
 //! - [`relations`] — the batch's edges, held to the configured relations.
 //! - [`candidates`] — each input's duplicate queries and ranked candidates.
 
@@ -17,6 +18,7 @@ pub mod decide;
 pub mod draft;
 pub mod hook;
 pub mod journal;
+pub mod landing;
 pub mod prepare;
 pub mod publish;
 pub mod relations;

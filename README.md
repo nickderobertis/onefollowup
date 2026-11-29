@@ -859,9 +859,11 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   reported by the response carrying the later one and less own spend no reading showed in
   between, over the interval, kept window by window: each interval belongs to the window (by
   its reset) both readings named, so a fall is never taken between readings of two windows,
-  and a window's spend ends at its reset. The mean and peak are each window's own, the most
-  of any window remembered; two windows answering one token in turn are never added together,
-  since each keeps its own reserve. (0.14.1 and earlier added them, so a token other work
+  and a window's spend ends at its reset. The peak is each window's own, the most of any
+  window remembered; two windows answering one token in turn are never added together into it,
+  since each keeps its own reserve. The mean, which the hold line prints and nothing admits by,
+  is everything others spent of every window remembered over the time those windows' readings
+  span together, so one short window's burst is never printed as their rate. (0.14.1 and earlier added them, so a token other work
   spent at 14.3 points a minute read as a 104.9-a-minute peak and held a full window for most
   of an hour.) The reserve uses the peak in any one
   window over any `peak_window_seconds` within the last `burn_history_seconds`, never less than

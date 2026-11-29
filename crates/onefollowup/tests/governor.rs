@@ -193,6 +193,42 @@ fn a_hold_ending_by_its_announced_resume_prints_only_its_first_line() {
 }
 
 #[test]
+fn others_mean_burn_is_what_they_spent_over_every_window_remembered_not_one_short_window_s_rate() {
+    // One `graphql` window read every 30 s for an hour while others spend 20/min (1190 points
+    // over 3570 s), then the next, whose first 30 s others spend 600 in: 1200/min for that
+    // short span. Over the 3600 s of history the governor saw, others spent 1790 points:
+    // 29.8/min, which is the mean the hold that burst causes names. The peak (600 over the
+    // 300 s peak window, 120/min) is the burst's, and sizes the reserve as before.
+    let harness = Harness::new(shipped(), instant(T0), |at| {
+        let elapsed = (at.timestamp() - T0) as u64;
+        let graphql = if elapsed < 3600 {
+            reading("graphql", 5000 - elapsed * 20 / 60, T0 + 3600)
+        } else if elapsed < 3630 {
+            reading("graphql", 5000, T0 + 7200)
+        } else {
+            reading("graphql", 4400, T0 + 7200)
+        };
+        let core = if elapsed < 3600 { T0 + 3600 } else { T0 + 7200 };
+        vec![graphql, reading("core", 5000, core)]
+    });
+    for _ in 0..=120 {
+        assert_eq!(harness.request(Kind::Read, "graphql", Some(0)), 0.0);
+        harness.end();
+        harness.clock.advance(30.0);
+    }
+    assert!(
+        harness.request(Kind::Read, "graphql", Some(0)) > 0.0,
+        "the burst holds"
+    );
+    let line = &harness.notices()[0];
+    assert!(
+        line.contains("remaining 4400 of 5000")
+            && line.contains("others burn 29.8/min mean, 120.0/min peak"),
+        "{line}"
+    );
+}
+
+#[test]
 fn a_spike_in_others_spend_under_the_floor_stops_every_request_until_a_reading_shows_recovery() {
     // 1100 left, resetting at 120 s: a request goes. By the next reading others have taken it
     // to 900, under the floor; the window resets at 120 s and the new one is full.
@@ -1160,9 +1196,13 @@ fn the_recorded_runs_readings_count_each_windows_own_burn_and_a_full_window_admi
         "the peak is the most other work spent of one window in an hour, {busiest:.2}, not both windows' {}: {line}",
         recorded_burn::BUSY_PER_MINUTE
     );
+    // The mean is everything other work spent of both windows over the eight hours they were
+    // read — not the busiest window's own rate, nor either window's half of the token's — less
+    // only what each window fell before its first reading and after its last.
     assert!(
-        (mean - busiest).abs() < 1.5,
-        "the mean is the busiest window's own, {busiest:.2}: {line}"
+        (mean - recorded_burn::MEAN_PER_MINUTE).abs() < 0.5,
+        "the mean is other work's whole recorded rate, {}: {line}",
+        recorded_burn::MEAN_PER_MINUTE
     );
 }
 

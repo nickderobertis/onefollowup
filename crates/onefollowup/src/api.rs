@@ -949,12 +949,14 @@ pub fn check(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
     verify::check::run(settings, args)
 }
 
-/// Send the batch's staged writes and receipt every outcome.
+/// Send the batch's staged writes, with every write an earlier publish of the pass left
+/// unresolved, and receipt every outcome.
 ///
 /// # Errors
 ///
 /// A batch not prepared; an outbox the latest passing `check` did not hold exactly as it
-/// stands, refused with nothing written; or a journal that could not record every answer.
+/// stands, refused with nothing written; a read-back that cannot tell whether an earlier write
+/// landed, with nothing written; or a journal that could not record every answer.
 pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     verify::publish::run(settings, args)
 }
@@ -963,8 +965,9 @@ pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error>
 ///
 /// # Errors
 ///
-/// A batch not prepared, the store's refusal of the read-back, or a `hooks.batch_settled`
-/// command that could not run.
+/// A batch not prepared, or a `hooks.batch_settled` command that could not run;
+/// [`Error::Unresolved`], carrying the settle's answer as the CLI prints it, while a recorded
+/// write is unsent, unconfirmed or refused as a whole call — then nothing was closed out.
 pub fn settle(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
     verify::settle::run(settings, args)
 }

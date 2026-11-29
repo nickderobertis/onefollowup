@@ -872,7 +872,15 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   resource, the remaining, the floor and reserve, the request's own estimated cost and the
   window (by its reset) that held it, others' mean and peak burn and the expected resume, then
   re-reads every 30 seconds — that read itself passing the gate — and goes as soon as a reading
-  admits it, or the window resets.
+  admits it, or the window resets. A hold still held at a re-read past the resume time it
+  announced prints the line again, with the same prefix and fields from that re-read — a fresh
+  expected resume among them — and `; still held after <seconds>s` at its end, then again
+  every 5 minutes while it lasts, so a held step is never silent past its own estimate. A hold
+  admitted by its announced resume prints only its first line. The expected resume assumes
+  remaining stays put while the reserve shrinks, so it is late by however much others spend
+  meanwhile: others spending at the reserve's own rate keep a request held until the reset.
+  A hold on the content-write caps prints a line each time it waits out to its resume and
+  holds again.
 - **What it guarantees.** Each request is admitted only against the latest reading of the
   window that answered last, less onefollowup's own spend no reading has shown. One process has at most one metered request in flight, even
   where a destination sends several at once: the next waits for its response's reading, or

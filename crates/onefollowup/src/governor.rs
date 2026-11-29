@@ -95,6 +95,11 @@ use crate::config::GovernorSettings;
 /// ruling repair-20 as amended by ruling `a7`), whatever `sample_seconds` says.
 pub const HELD_REFRESH: Duration = Duration::from_secs(30);
 
+/// How often a hold that has outlived the resume time it announced says again that it is
+/// holding, with the latest refresh's figures: a decided constant, not a setting, so a held
+/// step is never silent long enough to pass for a hung one.
+pub const HELD_RESTATE: Duration = Duration::from_secs(300);
+
 /// The resource a source names a write to its own files by (onetaskgraph's `GatedRequest`
 /// vocabulary): no response to it reports a reading.
 pub const OWN_FILES: &str = "local";
@@ -1312,24 +1317,14 @@ impl Governor {
 
     /// Wait out `blocked` until a fresh reading admits the request or its window resets:
     /// one line on standard error, a refresh every [`HELD_REFRESH`], and the wait recorded.
+    /// Once the clock passes the resume time it announced and the request is still held, the
+    /// line is said again from the latest refresh's figures, with how long the hold has lasted
+    /// and a fresh resume estimate, then every [`HELD_RESTATE`] while the hold lasts.
     async fn hold(&self, blocked: Blocked, cost: f64, settings: &GovernorSettings) {
         let started = self.clock.now();
-        (self.notices)(&format!(
-            "onefollowup: holding requests to {} on {}: remaining {:.0} of {}, floor {:.0}, reserve {:.0}; this request {:.1} of the window resetting {}; others burn {:.1}/min mean, {:.1}/min peak; resuming by {}",
-            blocked.source,
-            blocked.resource,
-            blocked.remaining,
-            blocked.limit,
-            blocked.floor,
-            blocked.reserve,
-            blocked.cost,
-            blocked.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            blocked.mean_per_minute,
-            blocked.peak_per_minute,
-            blocked.resume_by.to_rfc3339_opts(SecondsFormat::Secs, true),
-        ));
-        let mut cost_left = true;
-        while cost_left {
+        (self.notices)(&hold_line(&blocked, None));
+        let mut restated: Option<DateTime<Utc>> = None;
+        loop {
             let now = self.clock.now();
             let to_reset = seconds(now, blocked.resets_at);
             let pause = if to_reset > 0.0 && to_reset < HELD_REFRESH.as_secs_f64() {
@@ -1339,9 +1334,20 @@ impl Governor {
             };
             self.clock.sleep(pause).await;
             self.refresh(&blocked.source).await;
-            cost_left = self
+            let Some(still) = self
                 .decide(&blocked.source, &blocked.resource, cost, settings)
-                .is_some_and(|still| still.resets_at == blocked.resets_at);
+                .filter(|still| still.resets_at == blocked.resets_at)
+            else {
+                break;
+            };
+            let now = self.clock.now();
+            let due = restated.map_or(now > blocked.resume_by, |at| {
+                seconds(at, now) >= HELD_RESTATE.as_secs_f64()
+            });
+            if due {
+                (self.notices)(&hold_line(&still, Some(seconds(started, now))));
+                restated = Some(now);
+            }
         }
         let waited = seconds(started, self.clock.now());
         self.state().waits.push(Wait {
@@ -1351,6 +1357,29 @@ impl Governor {
             reason: blocked.reason,
         });
     }
+}
+
+/// The line a quota hold prints: its first, or — given how long it has lasted — a repeat,
+/// which keeps the first's prefix and fields and adds the elapsed hold, so a reader matching
+/// either sees every line.
+fn hold_line(blocked: &Blocked, held: Option<f64>) -> String {
+    let elapsed = held.map_or_else(String::new, |held| {
+        format!("; still held after {}s", whole_seconds(held))
+    });
+    format!(
+        "onefollowup: holding requests to {} on {}: remaining {:.0} of {}, floor {:.0}, reserve {:.0}; this request {:.1} of the window resetting {}; others burn {:.1}/min mean, {:.1}/min peak; resuming by {}{elapsed}",
+        blocked.source,
+        blocked.resource,
+        blocked.remaining,
+        blocked.limit,
+        blocked.floor,
+        blocked.reserve,
+        blocked.cost,
+        blocked.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        blocked.mean_per_minute,
+        blocked.peak_per_minute,
+        blocked.resume_by.to_rfc3339_opts(SecondsFormat::Secs, true),
+    )
 }
 
 /// Why the live window of `resource` in `held` that answered last refuses a cost of `cost`

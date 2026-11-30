@@ -33,6 +33,12 @@ const OLDER_TITLE: &str = "the export dialog drops unicode titles";
 /// A world whose store routes `example-private` tickets to `vault` and holds `followups`'s
 /// earlier item, its write policy refusing whatever names a line of `private-terms`.
 fn bounded() -> World {
+    bounded_routing(true)
+}
+
+/// [`bounded`], `followups` routing the invented repository's tickets to `vault` only when
+/// `routing`; while a file `policy-down` exists the check cannot decide.
+fn bounded_routing(routing: bool) -> World {
     let world = World::new(&["followups", "vault"], HOOKED);
     hooks(&world);
     inputs(&world, &json!([]));
@@ -44,7 +50,7 @@ fn bounded() -> World {
     world.script(
         "boundary-check",
         &format!(
-            "input=$(cat)\nwhile read -r term; do\n  case \"$input\" in *\"$term\"*) echo '{{\"verdict\": \"refuse\", \"surface\": \"text\"}}'; exit 1 ;; esac\ndone < {root}/private-terms\necho '{{\"verdict\": \"pass\"}}'"
+            "input=$(cat)\nif [ -f {root}/policy-down ]; then echo '{{\"verdict\": \"unavailable\", \"reason\": \"registry\"}}'; exit 2; fi\nwhile read -r term; do\n  case \"$input\" in *\"$term\"*) echo '{{\"verdict\": \"refuse\", \"surface\": \"text\"}}'; exit 1 ;; esac\ndone < {root}/private-terms\necho '{{\"verdict\": \"pass\"}}'"
         ),
     );
     world.script(
@@ -55,6 +61,11 @@ fn bounded() -> World {
     );
     terms(&world, &[TERM]);
     let bin = format!("{root}/bin");
+    let routes = if routing {
+        "    routes:\n      - repositories: [\"github.com/example-private/*\"]\n        to: vault\n"
+    } else {
+        ""
+    };
     std::fs::write(
         world.root.join("onetaskgraph.yaml"),
         format!(
@@ -73,10 +84,7 @@ sources:
     visibility: public
     config:
       root: followups-root
-    routes:
-      - repositories: [\"github.com/example-private/*\"]
-        to: vault
-  vault:
+{routes}  vault:
     plugin: local-md
     visibility: private
     config:
@@ -598,6 +606,27 @@ fn a_term_the_policy_gains_after_check_withholds_only_those_writes_until_their_r
     // Before the rewrite, `check` still refuses both.
     let (printed, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(refused(&printed).len(), 2, "{printed}");
+    // A write withheld for its text still awaits its rewrite once the policy no longer refuses
+    // it: nothing resends it as it stands.
+    terms(&world, &[TERM]);
+    let (printed, stderr) = world.fails_printing(1, &["check", "--batch", BATCH], "");
+    let verdicts: Vec<&str> = printed["refused"]
+        .as_array()
+        .expect("refused")
+        .iter()
+        .map(|one| one["verdict"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        verdicts,
+        ["awaiting-rewrite", "awaiting-rewrite"],
+        "{printed}"
+    );
+    assert!(
+        stderr.contains("an earlier publish withheld this write"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("`{LATE_TERM}`")), "{stderr}");
+    terms(&world, &[TERM, LATE_TERM]);
 
     // The scripted rewrite of both, then one publish sends each once.
     late_ticket.evidence = "A sync showed the palette forgetting its pins.".to_owned();
@@ -642,4 +671,345 @@ fn a_term_the_policy_gains_after_check_withholds_only_those_writes_until_their_r
         world.root.join("settled.log").is_file(),
         "the batch_settled hook ran"
     );
+}
+
+#[test]
+fn a_policy_that_cannot_decide_refuses_check_and_leaves_publish_s_writes_to_be_resent() {
+    let mut world = bounded();
+    let first = world.draft(
+        BATCH,
+        "the layout save loses the window size",
+        &["src/layout.rs"],
+        "Seen.\n",
+    );
+    let recurring = world.draft(BATCH, OLDER_TITLE, &["src/export.rs"], "Seen again.\n");
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    stage(
+        &mut world,
+        &Ticket::new(
+            "layout-save-loses-size",
+            "the layout save loses the window size",
+            &[&first],
+        ),
+    );
+    comment(&mut world, "Seen again at the basis.\n");
+    world.answer(
+        BATCH,
+        &[
+            answer(
+                &first,
+                "root-cause",
+                "filed",
+                &["layout-save-loses-size"],
+                "Verified.",
+            ),
+            answer(
+                &recurring,
+                "root-cause",
+                "filed",
+                &[OLDER_CAUSE],
+                "Evidence.",
+            ),
+        ],
+    );
+    // While the policy cannot decide, `check` holds nothing it could not screen.
+    let down = world.root.join("policy-down");
+    std::fs::write(&down, "").expect("the policy is down");
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], false, "{checked}");
+    let problems = checked["problems"].to_string();
+    assert!(
+        problems.contains("could not be screened against the public boundary"),
+        "{checked}"
+    );
+    std::fs::remove_file(&down).expect("the policy is up");
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+
+    // A publish whose screens cannot decide sends nothing, and records each write to resend.
+    std::fs::write(&down, "").expect("the policy is down");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let words: Vec<&str> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| one["outcome"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(words, ["store-refused", "store-refused"], "{published}");
+    assert_eq!(world.filed("followups").len(), 1, "nothing was filed");
+    std::fs::remove_file(&down).expect("the policy is up");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(published["resumed"], 2, "{published}");
+    assert_eq!(world.filed("followups").len(), 2);
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert_ne!(settled["needs_attention"], true, "{settled}");
+}
+
+#[test]
+fn a_private_ticket_no_route_sends_anywhere_private_is_unplaceable_at_check() {
+    let mut world = bounded_routing(false);
+    let private = world.draft_in(
+        BATCH,
+        PRIVATE,
+        "the ledger close double-counts refunds",
+        &["src/close.rs"],
+        "Seen.\n",
+    );
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let mut ticket = Ticket::new(
+        "close-double-counts-refunds",
+        "the ledger close double-counts refunds",
+        &[&private],
+    );
+    ticket.repository = PRIVATE.to_owned();
+    stage(&mut world, &ticket);
+    world.answer(
+        BATCH,
+        &[answer(
+            &private,
+            "root-cause",
+            "filed",
+            &["close-double-counts-refunds"],
+            "Verified.",
+        )],
+    );
+    let (printed, stderr) = world.fails_printing(1, &["check", "--batch", BATCH], "");
+    assert_eq!(printed["refused"][0]["verdict"], "unplaceable", "{printed}");
+    assert!(printed["refused"][0]["lands_on"].is_null(), "{printed}");
+    assert!(
+        stderr.contains("the routes leave this write nowhere declared private to land"),
+        "{stderr}"
+    );
+}
+
+/// One journal line as onefollowup 0.16.0 wrote it.
+fn line(card: Option<&str>, command: &str, ticket: Option<&str>, outcome: &Value) -> String {
+    json!({"card": card, "command": command, "outcome": outcome, "run": BATCH, "schema": 3, "ticket": ticket})
+        .to_string()
+}
+
+#[test]
+fn a_batch_0_16_0_left_with_refused_writes_is_rewritten_and_recovered() {
+    let mut world = bounded();
+    let clean = world.draft(
+        BATCH,
+        "the zoom slider skips its middle step",
+        &["src/zoom.rs"],
+        "Seen.\n",
+    );
+    let recurring = world.draft(BATCH, OLDER_TITLE, &["src/export.rs"], "Seen again.\n");
+    world.item(
+        "followups",
+        "older-print",
+        &filed_item(
+            "widgets: the print preview cuts the last row",
+            "nightly-2026-10-01",
+            "print-cuts-last-row",
+            &json!({}),
+            "medium",
+        ),
+        &filed_body("The print preview cuts the last row."),
+    );
+    let printing = world.draft(
+        BATCH,
+        "the print preview cuts the last row",
+        &["src/print.rs"],
+        "Seen again.\n",
+    );
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    stage(
+        &mut world,
+        &Ticket::new(
+            "zoom-skips-middle-step",
+            "the zoom slider skips its middle step",
+            &[&clean],
+        ),
+    );
+    // Staged and checked before the policy declared the term, as 0.16.0 published them.
+    terms(&world, &[]);
+    comment(&mut world, &format!("Seen again while {TERM} exported.\n"));
+    world.ok(
+        "agent",
+        &[
+            "ticket",
+            "comment",
+            "--batch",
+            BATCH,
+            "--item",
+            "followups:older-print",
+            "--root-cause",
+            "print-cuts-last-row",
+        ],
+        &format!("Seen again while {TERM} printed.\n"),
+    );
+    world.answer(
+        BATCH,
+        &[
+            answer(
+                &clean,
+                "root-cause",
+                "filed",
+                &["zoom-skips-middle-step"],
+                "Verified.",
+            ),
+            answer(
+                &recurring,
+                "root-cause",
+                "filed",
+                &[OLDER_CAUSE],
+                "Evidence.",
+            ),
+            answer(
+                &printing,
+                "root-cause",
+                "filed",
+                &["print-cuts-last-row"],
+                "Evidence.",
+            ),
+        ],
+    );
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+    // What 0.16.0's publish left: its copy refused whole, the export comment the boundary's
+    // per-item error, the print comment refused whole with the copy's request.
+    let work = world.work();
+    let state_path = work.join(format!("state/{BATCH}.json"));
+    let outbox_path = work.join(format!("outbox/{BATCH}.json"));
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state")).expect("JSON");
+    let mut outbox: Value =
+        serde_json::from_str(&std::fs::read_to_string(&outbox_path).expect("outbox"))
+            .expect("JSON");
+    let writes = outbox["writes"].take();
+    outbox["writes"] = json!([]);
+    let checked = state["checked"].take();
+    state["publishes"] = json!([{"journal_from": 0, "writes": writes, "digests": {}, "checked": checked, "settled": false}]);
+    let drafted = state["tickets"]["zoom-skips-middle-step"]
+        .as_str()
+        .expect("its drafts item")
+        .to_owned();
+    let journal = [
+        line(
+            None,
+            "copy",
+            Some(&drafted),
+            &json!({"action": "failed", "result": null, "status_condition": null, "priority_condition": null, "held": null,
+                    "error": {"kind": "store-refused", "message": "a copy to `followups` failed: the routed parent was not found on the board"}}),
+        ),
+        line(
+            Some("followups:older-export"),
+            "comment",
+            None,
+            &json!({"item": "followups:older-export", "root_cause": OLDER_CAUSE,
+                    "error": {"kind": "error", "message": "the write to followups:older-export was refused: `followups` is not a destination which is not verified private: it carries a term of a private repository in its text"}}),
+        ),
+        line(
+            Some("followups:older-print"),
+            "comment",
+            None,
+            &json!({"item": "followups:older-print", "root_cause": "print-cuts-last-row",
+                    "error": {"kind": "store-refused", "message": "the comment batch was refused: the source could not be reached"}}),
+        ),
+    ];
+    std::fs::write(
+        &state_path,
+        serde_json::to_string_pretty(&state).expect("JSON"),
+    )
+    .expect("state");
+    std::fs::write(&outbox_path, outbox.to_string()).expect("outbox");
+    std::fs::create_dir_all(work.join("receipts")).expect("receipts");
+    std::fs::write(
+        work.join(format!("receipts/{BATCH}.jsonl")),
+        journal.join("\n") + "\n",
+    )
+    .expect("journal");
+    terms(&world, &[TERM]);
+
+    // `settle` keeps the batch open; `prepare` lists both comments for rewrite.
+    let (settled, _) = world.fails_printing(1, &["settle", "--batch", BATCH], "");
+    let standings: Vec<(&str, &str)> = settled["unresolved"]
+        .as_array()
+        .expect("unresolved")
+        .iter()
+        .map(|one| {
+            (
+                one["standing"].as_str().unwrap_or_default(),
+                one["lands_on"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        standings,
+        [
+            ("store-refused", ""),
+            ("awaiting-rewrite", "followups"),
+            ("store-refused", ""),
+        ],
+        "{settled}"
+    );
+    let prepared = world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let rewrites: Vec<&str> = prepared["rewrites"]
+        .as_array()
+        .expect("rewrites")
+        .iter()
+        .map(|one| one["item"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        rewrites,
+        ["followups:older-export", "followups:older-print"],
+        "{prepared}"
+    );
+
+    // Both comments rewritten; the refused bodies are superseded, the copy resent.
+    comment(&mut world, "Seen again while a report exported.\n");
+    world.ok(
+        "agent",
+        &[
+            "ticket",
+            "comment",
+            "--batch",
+            BATCH,
+            "--item",
+            "followups:older-print",
+            "--root-cause",
+            "print-cuts-last-row",
+        ],
+        "Seen again while a report printed.\n",
+    );
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let outcomes: Vec<(&str, &str)> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["outcome"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("comment", "written"),
+            ("comment", "written"),
+            ("copy", "created")
+        ],
+        "{published}"
+    );
+    for (item, said) in [
+        ("older-export", "Seen again while a report exported."),
+        ("older-print", "Seen again while a report printed."),
+    ] {
+        let held = comments(&world.read_item("followups", item));
+        assert_eq!(held.matches(said).count(), 1, "{held}");
+        assert!(
+            !held.contains(TERM),
+            "the refused body was never sent: {held}"
+        );
+    }
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert_ne!(settled["needs_attention"], true, "{settled}");
 }

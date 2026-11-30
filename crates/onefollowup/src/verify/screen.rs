@@ -460,6 +460,9 @@ fn awaited(
 /// The rewrite a refused write takes, as the task and check's problem say it.
 #[must_use]
 pub fn rewrite_path(batch: &Batch<'_>, refused: &RefusedWrite) -> String {
+    if unplaceable(refused) {
+        return routing_path(batch, refused);
+    }
     match (&refused.ticket, &refused.item, &refused.root_cause) {
         (Some(slug), _, _) => format!(
             "rewrite the ticket `{slug}` so it names none of it, then stage it again with `onefollowup ticket copy --batch {} {slug}`",
@@ -471,6 +474,24 @@ pub fn rewrite_path(batch: &Batch<'_>, refused: &RefusedWrite) -> String {
         ),
         _ => "rewrite it so it names none of it, and stage it again".to_owned(),
     }
+}
+
+/// Whether the routes, rather than its text, keep `refused` from landing: no rewrite of its
+/// text places it.
+fn unplaceable(refused: &RefusedWrite) -> bool {
+    refused.verdict == RefusedVerdict::Unplaceable
+        || refused.surface == Some(BoundarySurface::Unplaceable)
+}
+
+/// The recovery for a ticket about a private repository that its destination's routes send
+/// nowhere declared private: its repositories say truly what it is about and stay as they are;
+/// the store's routing is what places it, or it stays unfiled.
+fn routing_path(batch: &Batch<'_>, refused: &RefusedWrite) -> String {
+    let slug = refused.ticket.as_deref().unwrap_or("<ticket>");
+    format!(
+        "keep the ticket `{slug}`'s repositories as they are — never change them to get it filed — and either have the store's onetaskgraph configuration route that repository's tickets to a source declared private, then stage it again with `onefollowup ticket copy --batch {} {slug}` and run `onefollowup check --batch {}`, or stage nothing for it and report it as unfiled",
+        batch.batch, batch.batch
+    )
 }
 
 /// `refused` as one problem's message: where it lands, where the boundary stopped, the terms
@@ -494,8 +515,9 @@ pub fn problem_message(batch: &Batch<'_>, refused: &RefusedWrite) -> String {
     let surface = refused.surface.map_or("text", BoundarySurface::word);
     match refused.verdict {
         RefusedVerdict::Unplaceable => format!(
-            "the routes leave this write nowhere declared private to land: {}; give the ticket a repository that routes it somewhere declared private, or account for its drafts otherwise",
-            refused.reason
+            "the routes leave this write nowhere declared private to land: {}; {}",
+            refused.reason,
+            routing_path(batch, refused)
         ),
         RefusedVerdict::AwaitingRewrite => format!(
             "an earlier publish withheld this write: the public boundary refused it where it lands on `{lands}`, at its {surface}{terms}; it awaits a rewrite: {}",

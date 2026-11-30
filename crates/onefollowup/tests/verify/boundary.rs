@@ -780,6 +780,98 @@ fn a_private_ticket_no_route_sends_anywhere_private_is_unplaceable_at_check() {
         stderr.contains("the routes leave this write nowhere declared private to land"),
         "{stderr}"
     );
+    // The recovery keeps what the ticket is about: its repositories stay, and the routing is
+    // what places it.
+    assert!(
+        stderr.contains("keep the ticket `close-double-counts-refunds`'s repositories as they are — never change them to get it filed"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("route that repository's tickets to a source declared private"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("give the ticket a repository"), "{stderr}");
+    assert!(!stderr.contains("rewrite the ticket"), "{stderr}");
+}
+
+#[test]
+fn a_ticket_its_routes_leave_unplaceable_at_publish_recovers_by_routing_with_its_repositories_kept()
+{
+    let mut world = bounded();
+    let private = world.draft_in(
+        BATCH,
+        PRIVATE,
+        "the ledger close double-counts refunds",
+        &["src/close.rs"],
+        "Seen.\n",
+    );
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let mut ticket = Ticket::new(
+        "close-double-counts-refunds",
+        "the ledger close double-counts refunds",
+        &[&private],
+    );
+    ticket.repository = PRIVATE.to_owned();
+    stage(&mut world, &ticket);
+    world.answer(
+        BATCH,
+        &[answer(
+            &private,
+            "root-cause",
+            "filed",
+            &["close-double-counts-refunds"],
+            "Verified.",
+        )],
+    );
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+
+    // The route goes after `check` passed: `publish` withholds the ticket as unplaceable.
+    let store = world.root.join("onetaskgraph.yaml");
+    let routed = std::fs::read_to_string(&store).expect("the store");
+    let route = "    routes:\n      - repositories: [\"github.com/example-private/*\"]\n        to: vault\n";
+    assert!(routed.contains(route), "{routed}");
+    std::fs::write(&store, routed.replacen(route, "", 1)).expect("the store");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(
+        published["outcomes"][0]["outcome"], "boundary-refused",
+        "{published}"
+    );
+    assert!(world.filed("vault").is_empty() && world.filed("followups").len() == 1);
+
+    // The task lists it with the routing recovery, never a rewrite of its repositories.
+    let prepared = world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let task = std::fs::read_to_string(prepared["task_template"].as_str().expect("the task"))
+        .expect("the task");
+    let section = task
+        .split_once("## Writes awaiting a rewrite")
+        .and_then(|(_, rest)| rest.split("\n## ").next())
+        .expect("the rewrite section");
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for stated in [
+        "refused at its unplaceable",
+        "keep the ticket `close-double-counts-refunds`'s repositories as they are — never change them to get it filed",
+        "route that repository's tickets to a source declared private, then stage it again with `onefollowup ticket copy --batch nightly-2026-11-29 close-double-counts-refunds`",
+    ] {
+        assert!(section.contains(stated), "{stated:?} in {section}");
+    }
+    assert!(!section.contains("rewrite the ticket"), "{section}");
+
+    // The route restored and the ticket staged again, unchanged, it lands where it routes.
+    std::fs::write(&store, &routed).expect("the store");
+    stage(&mut world, &ticket);
+    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+    world.ok("publish", &["publish", "--batch", BATCH], "");
+    let filed = world.filed("vault");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(
+        filed[0].1.contains(PRIVATE),
+        "its repositories are kept: {}",
+        filed[0].1
+    );
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert_ne!(settled["needs_attention"], true, "{settled}");
 }
 
 /// One journal line as onefollowup 0.16.0 wrote it.

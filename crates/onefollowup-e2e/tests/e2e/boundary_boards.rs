@@ -430,3 +430,69 @@ pub fn outcomes(published: &Value) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+/// The reads among `sent` that list the private board — its `BOARD` pages and its
+/// `SEARCH_ISSUES` pages — each `(document, variables)` spelled once per request, sorted: what
+/// a copy reads of a source declared private before it writes a public body that may address
+/// one of its items.
+pub fn private_locations(sent: &[(String, Value)]) -> Vec<String> {
+    let mut found: Vec<String> = sent
+        .iter()
+        .filter(|(document, variables)| {
+            (document == "BOARD" && variables["owner"] == "vault-org")
+                || (document == "SEARCH_ISSUES"
+                    && variables["search"]
+                        .as_str()
+                        .is_some_and(|search| search.starts_with("project:vault-org/2 ")))
+        })
+        .map(|(document, variables)| format!("{document} {variables}"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Copy the drafts-source task `item` to `followups` as `publish` copies a new ticket — one
+/// create-only copy that keeps the destination's status — through onetaskgraph's own engine over
+/// the world's store, alone: no screen runs before it. Answers what the copy did, by item.
+pub fn copy_alone(world: &World, item: &str) -> Vec<String> {
+    use onetaskgraph_core::config::{self, Layer};
+    use onetaskgraph_core::{
+        CopyConditions, CopyItems, CopyRequest, CopyScope, Engine, Environment, GlobalId,
+        StatusPolicy,
+    };
+    let loaded = config::load(
+        &world.root,
+        &Environment::from_pairs(world.environment()),
+        &Layer::new(Vec::new()),
+    )
+    .expect("the world's store");
+    let engine = Engine::build(&loaded.config, &loaded.secrets);
+    let request = CopyRequest {
+        items: CopyItems::new(vec![item.parse::<GlobalId>().expect("a qualified id")])
+            .expect("one task"),
+        scope: CopyScope::Tasks,
+        status_policy: StatusPolicy::PreserveDestination,
+        destination: onetaskgraph_plugin_api::SourceName::new("followups").expect("a source"),
+        match_by: None,
+        target_task: None,
+        recreate: false,
+        create: true,
+        dry_run: false,
+        comments: false,
+        no_link: false,
+        expect: None,
+        statuses: Vec::new(),
+        conditions: CopyConditions::default(),
+    };
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(engine.copy(&request))
+        .expect("the copy");
+    report
+        .items
+        .iter()
+        .map(|outcome| format!("{:?}", outcome.action))
+        .collect()
+}

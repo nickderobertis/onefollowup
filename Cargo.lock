@@ -1356,12 +1356,15 @@ dependencies = [
  "jsonschema",
  "onebudgetspec-core",
  "onefollowup",
+ "onetaskgraph-core",
  "onetaskgraph-github-projects",
+ "onetaskgraph-plugin-api",
  "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

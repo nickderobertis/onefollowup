@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::boundary_boards::{
     AUTHORED, Boards, OLDER, OLDER_CAUSE, OLDER_TITLE, PRIVATE, PRIVATE_PROJECT, PUBLIC,
-    PUBLIC_PROJECT, TERM, boards, configured, refused,
+    PUBLIC_PROJECT, TERM, boards, configured, copy_alone, private_locations, refused,
 };
 use crate::world::{Ticket, answer};
 
@@ -216,13 +216,20 @@ fn a_mixed_batch_is_refused_at_check_for_private_text_and_then_files_each_ticket
         .world
         .ok("publish", &["publish", "--batch", BATCH], "");
     let published = boards.graphql()[before..].to_vec();
-    // Each read `check` made is one the publish's own copy made.
-    for one in &read {
-        assert!(
-            published.contains(one),
-            "check's read {one:?} is one the copy makes: {published:?}"
-        );
-    }
+    // `publish`, its screen and its copy together, lists the private board's locations with
+    // exactly the requests `check` sent, no more; that they are the copy's own reads is held
+    // by `check_reads_what_the_copy_itself_reads`, which runs the copy alone.
+    let checked_reads = private_locations(&read);
+    assert_eq!(
+        checked_reads.len(),
+        read.len(),
+        "check read nothing else: {read:?}"
+    );
+    assert_eq!(
+        private_locations(&published),
+        checked_reads,
+        "{published:?}"
+    );
     let creates = boards.creates();
     let titled = |title: &str| {
         creates
@@ -294,4 +301,72 @@ fn check_screens_writes_whose_bodies_hold_no_reference_with_no_board_request() {
     rewrite(&mut boards, leaky);
     let (checked, _) = boards.unread("check", &["check", "--batch", BATCH], 0);
     assert_eq!(checked["sound"], true, "{checked}");
+}
+
+#[test]
+fn check_reads_what_the_copy_itself_reads() {
+    let mut boards = boards(BATCH, &[TERM]);
+    let clean = boards.world.draft_in(
+        BATCH,
+        PUBLIC,
+        "the zoom slider skips its middle step",
+        &["src/zoom.rs"],
+        "Seen.\n",
+    );
+    boards
+        .world
+        .ok("prepare", &["prepare", "--batch", BATCH], "");
+    boards.stage(
+        BATCH,
+        &Ticket::new(
+            "zoom-skips-middle-step",
+            "the zoom slider skips its middle step",
+            &[&clean],
+        ),
+    );
+    boards.world.answer(
+        BATCH,
+        &[answer(
+            &clean,
+            "root-cause",
+            "filed",
+            &["zoom-skips-middle-step"],
+            "Verified.",
+        )],
+    );
+    let (checked, _, read) = boards.sending("check", &["check", "--batch", BATCH], 0);
+    assert_eq!(checked["sound"], true, "{checked}");
+    let checked_reads = private_locations(&read);
+    assert!(
+        !checked_reads.is_empty(),
+        "the shipped body may address an item: {read:?}"
+    );
+    assert_eq!(
+        checked_reads.len(),
+        read.len(),
+        "check read nothing else: {read:?}"
+    );
+
+    // The real copy of that ticket, made alone — no screen before it — reads the private board
+    // with the same requests as `check`, as many times.
+    let state: Value = serde_json::from_str(
+        &std::fs::read_to_string(boards.world.work().join(format!("state/{BATCH}.json")))
+            .expect("the batch state"),
+    )
+    .expect("JSON");
+    let item = state["tickets"]["zoom-skips-middle-step"]
+        .as_str()
+        .expect("check wrote the ticket to the drafts source");
+    let before = boards.requests();
+    let copied = copy_alone(&boards.world, item);
+    assert!(
+        copied.len() == 1 && copied[0].starts_with("Created"),
+        "the copy landed: {copied:?}"
+    );
+    let sent: Vec<(String, Value)> = boards.github.charged()[before..]
+        .iter()
+        .map(|one| (one.document.clone(), one.variables.clone()))
+        .collect();
+    assert_eq!(private_locations(&sent), checked_reads, "{sent:?}");
+    assert_eq!(boards.created_on(PUBLIC_PROJECT).len(), 1);
 }

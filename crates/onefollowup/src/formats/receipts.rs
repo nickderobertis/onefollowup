@@ -5,6 +5,12 @@
 //! Two line kinds onefollowup adds within schema 3 — `relate`, an edge's outcome, and
 //! `assign`, an assignee's — are written only under a configuration with relations or an
 //! assignee, so a batch under neither writes exactly the lines it always did.
+//!
+//! One local record kind is added within schema 3 too: a copy's or a comment's error of the
+//! kind [`BOUNDARY_REFUSED`], a write `publish` withheld because the public boundary would
+//! refuse its text where it lands, carrying that refusal's [`BoundaryDetail`]. It is written
+//! only when a screen refused a write, so every journal an earlier release wrote reads as it
+//! stands, and it stays in the journal under `.onefollowup/`: nothing of it is sent anywhere.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -213,6 +219,10 @@ pub struct Condition {
     pub met: bool,
 }
 
+/// The error kind of a write withheld because the public boundary would refuse it where it
+/// lands: it awaits a rewrite of its text, and nothing resends it as it stands.
+pub const BOUNDARY_REFUSED: &str = "boundary-refused";
+
 /// Why a write failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +231,51 @@ pub struct ReceiptError {
     pub kind: String,
     /// Its message.
     pub message: String,
+    /// For a [`BOUNDARY_REFUSED`] write, where the refusal stopped; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<Box<BoundaryDetail>>,
+}
+
+/// Where in a write the public boundary stopped it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoundarySurface {
+    /// Prose: a body, a comment.
+    Text,
+    /// A path the write names.
+    Paths,
+    /// A title, a label or another short field.
+    Metadata,
+    /// An identifier a diagnostic of the write would print.
+    Locators,
+    /// Nowhere: the routes leave a private item no source declared private to land on.
+    Unplaceable,
+}
+
+impl BoundarySurface {
+    /// The word a record spells it as.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Paths => "paths",
+            Self::Metadata => "metadata",
+            Self::Locators => "locators",
+            Self::Unplaceable => "unplaceable",
+        }
+    }
+}
+
+/// Where the public boundary refused a write: a local record, never sent to a board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundaryDetail {
+    /// The source the write would have landed on, where the routes place it.
+    pub destination: Option<String>,
+    /// Where in the write the policy stopped, or that the routes leave it nowhere to land.
+    pub surface: BoundarySurface,
+    /// Each private term the policy named there: private output, kept on this host.
+    pub terms: Vec<String>,
 }
 
 /// A comment's outcome.

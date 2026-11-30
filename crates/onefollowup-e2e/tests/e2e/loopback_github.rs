@@ -334,6 +334,17 @@ impl LoopbackGitHub {
         format!("http://127.0.0.1:{}/graphql", self.port)
     }
 
+    /// Each issue a filing loopback's publish created, by id, beside its board's project id.
+    pub fn created(&self) -> Vec<(String, String)> {
+        self.held
+            .lock()
+            .expect("the log")
+            .filed
+            .as_ref()
+            .map(crate::loopback_boards::Filed::created)
+            .unwrap_or_default()
+    }
+
     pub fn received(&self) -> Vec<Received> {
         self.held.lock().expect("the log").received.clone()
     }
@@ -398,8 +409,40 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             )
         };
         let rate_limit = line.starts_with("GET /rate_limit");
+        // A backend reads a repository's visibility over REST before it takes private content:
+        // an `example-private` owner's repository is private, every other public.
+        let repository = line
+            .strip_prefix("GET /repos/")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_owned);
         // The window that answers this request, and what it has left once it has.
-        let (answer, window) = if rate_limit {
+        let (answer, window) = if let Some(repository) = repository {
+            let window = {
+                let mut token = token.lock().expect("the token");
+                token.now(period, boards.is_some());
+                let at = token.next();
+                token.windows[at]
+            };
+            held.lock().expect("the log").charged.push(Charged {
+                document: "repository".to_owned(),
+                variables: json!({"repository": repository}),
+                points: 0,
+                seconds: 0.0,
+                rows: 0,
+                searches: Vec::new(),
+                window: 0,
+                remaining: window.remaining,
+            });
+            let visibility = if repository.starts_with("example-private/") {
+                "private"
+            } else {
+                "public"
+            };
+            (
+                json!({"full_name": repository, "visibility": visibility}),
+                window,
+            )
+        } else if rate_limit {
             let mut token = token.lock().expect("the token");
             token.now(period, boards.is_some());
             let at = token.next();

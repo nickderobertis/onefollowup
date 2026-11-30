@@ -19,7 +19,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::formats::outbox::StagedWrite;
 use crate::formats::pending::{PendingEntry, PendingState};
-use crate::formats::receipts::{Outcome, Receipt};
+use crate::formats::receipts::{BoundaryDetail, BoundarySurface, Outcome, Receipt};
 use crate::verify::context::Batch;
 use crate::verify::hook;
 use crate::verify::journal;
@@ -38,6 +38,8 @@ enum Settles {
     Pending(PendingState, String, Option<String>),
     /// The next `publish` sends it or reads it back.
     Unresolved(UnresolvedStanding, Option<String>),
+    /// The public boundary refused its text: it is sent once rewritten.
+    Rewrite(Option<BoundaryDetail>, String),
 }
 
 fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
@@ -59,6 +61,7 @@ fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
         Standing::StoreRefused { message } => {
             Settles::Unresolved(UnresolvedStanding::StoreRefused, Some(message))
         }
+        Standing::AwaitingRewrite { detail, message } => Settles::Rewrite(detail, message),
         Standing::Unconfirmed => match landing {
             Some(Landing::Landed { .. }) => Settles::Resolved,
             Some(Landing::Missing) | None => Settles::Unresolved(UnresolvedStanding::Unsent, None),
@@ -70,6 +73,14 @@ fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
             ),
         },
     }
+}
+
+/// The item a recorded write names: the destination item it writes, or a copy's ticket.
+fn written_item(one: &Recorded) -> Option<String> {
+    landing::write_item(&one.write).or_else(|| match &one.write {
+        StagedWrite::Copy { ticket, .. } => Some(ticket.clone()),
+        _ => None,
+    })
 }
 
 /// Whether `pending` already holds `entry` but for when it was recorded.
@@ -205,12 +216,33 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
                 unresolved.push(UnresolvedWrite {
                     write: landing::named(one),
                     op: landing::op_of(&one.write),
-                    item: landing::write_item(&one.write).or_else(|| match &one.write {
-                        StagedWrite::Copy { ticket, .. } => Some(ticket.clone()),
-                        _ => None,
-                    }),
+                    item: written_item(one),
                     standing,
                     error,
+                    lands_on: None,
+                    surface: None,
+                    terms: Vec::new(),
+                });
+                continue;
+            }
+            Settles::Rewrite(detail, message) => {
+                open_records.push(one.publish);
+                unresolved.push(UnresolvedWrite {
+                    write: landing::named(one),
+                    op: landing::op_of(&one.write),
+                    item: written_item(one),
+                    standing: UnresolvedStanding::AwaitingRewrite,
+                    error: Some(message),
+                    lands_on: detail
+                        .as_ref()
+                        .and_then(|detail| detail.destination.clone())
+                        .or_else(|| {
+                            landing::write_item(&one.write).and_then(|item| {
+                                item.split_once(':').map(|(source, _)| source.to_owned())
+                            })
+                        }),
+                    surface: detail.as_ref().map(|detail| detail.surface),
+                    terms: detail.map(|detail| detail.terms).unwrap_or_default(),
                 });
                 continue;
             }
@@ -265,6 +297,55 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         store_operations: Vec::new(),
         governed: crate::api::Governed::default(),
     };
+    let rewrites: Vec<String> = settled
+        .unresolved
+        .iter()
+        .filter(|one| one.standing == UnresolvedStanding::AwaitingRewrite)
+        .map(|one| {
+            format!(
+                "{} (awaiting rewrite: refused where it lands on `{}`, at its {}{})",
+                one.write,
+                one.lands_on.as_deref().unwrap_or("its destination"),
+                one.surface.map_or("text", BoundarySurface::word),
+                if one.terms.is_empty() {
+                    String::new()
+                } else {
+                    format!(", for {}", quoted(&one.terms))
+                }
+            )
+        })
+        .collect();
+    if !rewrites.is_empty() {
+        let message = format!(
+            "batch `{}` is not settled: {} recorded {} awaiting a rewrite, the public boundary having refused {} text where {} — {}; no hook ran and nothing was retired, so the pass stays open; next: run `onefollowup prepare --batch {}`, which lists each in the verifying agent's task, rewrite each there (edit a ticket and stage it again with `onefollowup ticket copy`; stage a comment again with `onefollowup ticket comment` carrying the rewritten body), then run `onefollowup check --batch {}` until it passes, `onefollowup publish --batch {}` and `onefollowup settle --batch {}`",
+            batch.batch,
+            rewrites.len(),
+            if rewrites.len() == 1 {
+                "write is"
+            } else {
+                "writes are"
+            },
+            if rewrites.len() == 1 { "its" } else { "their" },
+            if rewrites.len() == 1 {
+                "it lands"
+            } else {
+                "they land"
+            },
+            rewrites.join("; "),
+            batch.batch,
+            batch.batch,
+            batch.batch,
+            batch.batch
+        );
+        if let Some(store) = &store {
+            settled.store_operations = store.operations();
+            settled.governed = crate::api::Governed::of(store);
+        }
+        return Err(Error::Unresolved {
+            message,
+            answer: Box::new(settled),
+        });
+    }
     if !settled.unresolved.is_empty() {
         let named: Vec<String> = settled
             .unresolved
@@ -334,4 +415,13 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         settled.governed = crate::api::Governed::of(store);
     }
     Ok(settled)
+}
+
+/// `terms`, each in backticks, joined by commas.
+fn quoted(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|term| format!("`{term}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

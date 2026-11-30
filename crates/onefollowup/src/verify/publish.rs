@@ -24,14 +24,15 @@ use crate::formats::batch::{BatchState, PublishRecord};
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::formats::pending::Pending;
 use crate::formats::receipts::{
-    AssignAction, AssignOutcome, CommentOutcome, Condition, CopyAction, CopyOutcome, EdgeAction,
-    EdgeStore, Outcome, ReEstimateOutcome, ReEstimateWrite, Receipt, ReceiptError, ReceiptResult,
-    ReceiptStatus, RelateOutcome, WriteKind,
+    AssignAction, AssignOutcome, BOUNDARY_REFUSED, BoundaryDetail, BoundarySurface, CommentOutcome,
+    Condition, CopyAction, CopyOutcome, EdgeAction, EdgeStore, Outcome, ReEstimateOutcome,
+    ReEstimateWrite, Receipt, ReceiptError, ReceiptResult, ReceiptStatus, RelateOutcome, WriteKind,
 };
 use crate::formats::ticket::{Edge as RecordEdge, TicketRecord};
 use crate::formats::{HeldPriority, Level};
 use crate::store::{
-    CommentPost, Copied, CopyBatch, EdgeWrite, HeldUpdate, NewTask, Store, TaskChange, WriteState,
+    CommentPost, Copied, CopyBatch, EdgeWrite, HeldUpdate, PlannedScreen, ScreenWord, Store,
+    WriteState,
 };
 use crate::verify::check::{self, named};
 use crate::verify::command;
@@ -41,7 +42,8 @@ use crate::verify::journal;
 use crate::verify::landing::{self, Landing, Recorded, Standing};
 use crate::verify::relations::{self, End, Graph, Scope};
 use crate::verify::routes::{self, Facts};
-use crate::verify::ticket::{self, priority_word};
+use crate::verify::screen;
+use crate::verify::ticket;
 
 /// What a route's command may print to override its `set`.
 #[derive(Debug, Default, Deserialize)]
@@ -263,6 +265,23 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     for one in &resumed {
         if writes.contains(&one.write) {
             continue;
+        }
+        // A comment rewritten on the same item for the same root cause supersedes the recorded
+        // one the boundary refuses: the rewrite is sent, and the refused body never.
+        if staged
+            .writes
+            .iter()
+            .any(|again| screen::rewrites(again, &one.write))
+        {
+            if opened.is_none() {
+                opened = Some(batch.store()?);
+            }
+            if opened
+                .as_ref()
+                .is_some_and(|store| screen::refuses_comment(store, &one.write))
+            {
+                continue;
+            }
         }
         let index = writes.len();
         writes.push(one.write.clone());
@@ -607,60 +626,23 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                 .iter()
                 .any(|at| !state.tickets.contains_key(&planned[*at].decision.slug))
         {
-            store.ensure_project(
-                &drafts,
-                &state.project,
-                &state.project,
-                &BTreeMap::new(),
-                crate::verify::draft::drafts_project_private(&store, &drafts),
-            )?;
+            screen::ensure_drafts_project(&batch, &state, &store)?;
             project_written = true;
         }
         for &at in &sending {
             let plan = &mut planned[at];
-            let decision = &plan.decision;
-            let metadata = BTreeMap::from([(batch.record_key(), plan.record.clone())]);
-            let status = batch.category_of(decision.status_role);
-            let priority = priority_word(decision.priority).to_owned();
-            // Only a ticket not yet on its card carries an assignee: the copy that creates the
-            // card writes it there.
-            let assignee = decision
-                .card
-                .is_none()
-                .then(|| decision.assignee.clone())
-                .flatten();
-            let written = match state.tickets.get(&decision.slug) {
-                Some(item) => store.update_task(
-                    item,
-                    &TaskChange {
-                        title: Some(plan.title.clone()),
-                        body: Some(decision.body.clone()),
-                        status: Some(status),
-                        priority: Some(priority),
-                        repositories: Some(vec![decision.record.repository.clone()]),
-                        metadata,
-                        assignee,
-                    },
-                )?,
-                None => store.create_task(&NewTask {
-                    source: drafts.clone(),
-                    project: state.project.clone(),
-                    title: plan.title.clone(),
-                    body: decision.body.clone(),
-                    status,
-                    priority,
-                    labels: decision.labels.clone(),
-                    repositories: vec![decision.record.repository.clone()],
-                    metadata,
-                    assignee,
-                })?,
-            };
-            state
-                .tickets
-                .insert(decision.slug.clone(), written.id.clone());
-            plan.item = written.id;
+            plan.item = screen::write_draft(
+                &batch,
+                &mut state,
+                &store,
+                &plan.title,
+                &plan.decision,
+                &plan.record,
+            )?;
         }
         batch.save_state(&state)?;
+        // Each destination's copies screened before any is sent: only the admitted are copied.
+        let sending = screened_copies(&batch, &store, &planned, sending, &mut answers);
 
         let mut groups: BTreeMap<(String, u8), Vec<usize>> = BTreeMap::new();
         for &at in &sending {
@@ -1118,6 +1100,7 @@ fn copy_receipt(
     let error = answer.error.as_ref().map(|(kind, message)| ReceiptError {
         kind: kind.clone(),
         message: message.clone(),
+        boundary: None,
     });
     let word = error
         .as_ref()
@@ -1529,6 +1512,7 @@ fn updates(
                             summary.error = Some(ReceiptError {
                                 kind: word.clone(),
                                 message: message.clone(),
+                                boundary: None,
                             });
                         }
                     }
@@ -1568,6 +1552,7 @@ fn updates(
                                 error: error.as_ref().map(|message| ReceiptError {
                                     kind: word.clone(),
                                     message: message.clone(),
+                                    boundary: None,
                                 }),
                             }),
                         },
@@ -1720,6 +1705,7 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
                         "the edge {} -> {} has an end whose ticket's copy did not land, so there is no item to join; it is written when that copy lands",
                         one.from, one.to
                     ),
+                    boundary: None,
                 }),
             ),
             Some(write) => {
@@ -1739,6 +1725,7 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
                         Some(ReceiptError {
                             kind: "store-refused".to_owned(),
                             message,
+                            boundary: None,
                         }),
                     ),
                     Ok(None) => (
@@ -1746,6 +1733,7 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
                         Some(ReceiptError {
                             kind: "unanswered".to_owned(),
                             message: "the edge batch answered nothing for this edge".to_owned(),
+                            boundary: None,
                         }),
                     ),
                     Ok(Some(answer)) => match answer.outcome.as_str() {
@@ -1756,6 +1744,7 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
                             Some(ReceiptError {
                                 kind: other.to_owned(),
                                 message: answer.reason.clone().unwrap_or_else(|| other.to_owned()),
+                                boundary: None,
                             }),
                         ),
                     },
@@ -1823,6 +1812,7 @@ fn re_estimate_refused(
             error: Some(ReceiptError {
                 kind: kind.to_owned(),
                 message: message.to_owned(),
+                boundary: None,
             }),
         }),
     }
@@ -1862,6 +1852,7 @@ fn comments(
                         error: Some(ReceiptError {
                             kind: "route-command-failed".to_owned(),
                             message: message.clone(),
+                            boundary: None,
                         }),
                     }),
                 },
@@ -1889,6 +1880,10 @@ fn comments(
         ));
     }
     for (source, entries) in by_source {
+        let entries = screened_comments(batch, store, &source, entries, answers);
+        if entries.is_empty() {
+            continue;
+        }
         let posts: Vec<CommentPost> = entries.iter().map(|(_, post, _)| post.clone()).collect();
         let phase = store.phase(
             "publish",
@@ -1931,6 +1926,7 @@ fn comments(
                     error: error.as_ref().map(|message| ReceiptError {
                         kind: word.clone(),
                         message: message.clone(),
+                        boundary: None,
                     }),
                 }),
             };
@@ -1939,6 +1935,219 @@ fn comments(
                 receipt,
                 outcome(index, StagedOp::Comment, Some(post.item), &word, error),
             );
+        }
+    }
+}
+
+/// A receipt's record of a write the public boundary refused where it lands: its detail, which
+/// stays in the journal under `.onefollowup/`, and a message naming no term.
+fn boundary_error(
+    lands_on: Option<String>,
+    verdict: &ScreenWord,
+) -> Option<(ReceiptError, String)> {
+    let (surface, terms, reason) = match verdict {
+        ScreenWord::Admitted => return None,
+        ScreenWord::Refused {
+            surface,
+            terms,
+            reason,
+        } => (*surface, terms.clone(), reason.clone()),
+        ScreenWord::Unplaceable { reason } => {
+            (BoundarySurface::Unplaceable, Vec::new(), reason.clone())
+        }
+    };
+    let message = format!(
+        "the public boundary refused this write where it lands on `{}`, so it was not sent: {reason}; it awaits a rewrite of its text, staged again and held by a passing `check`",
+        lands_on.as_deref().unwrap_or("no source declared private")
+    );
+    Some((
+        ReceiptError {
+            kind: BOUNDARY_REFUSED.to_owned(),
+            message: message.clone(),
+            boundary: Some(Box::new(BoundaryDetail {
+                destination: lands_on,
+                surface,
+                terms,
+            })),
+        },
+        message,
+    ))
+}
+
+/// Screen each destination's copies of `sending` once, before any is sent, receipting each the
+/// public boundary refuses `boundary-refused` and each a failed screen leaves unjudged
+/// `store-refused`, which the next publish resends. Answers the copies to send. A store whose
+/// boundary is inactive sends them all unscreened.
+fn screened_copies(
+    batch: &Batch<'_>,
+    store: &Store,
+    planned: &[Planned],
+    sending: Vec<usize>,
+    answers: &mut Answers,
+) -> Vec<usize> {
+    if sending.is_empty() || !store.boundary_active() {
+        return sending;
+    }
+    let mut by_destination: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for &at in &sending {
+        by_destination
+            .entry(planned[at].decision.destination.clone())
+            .or_default()
+            .push(at);
+    }
+    let mut admitted = Vec::new();
+    for (destination, members) in by_destination {
+        let writes: Vec<PlannedScreen> = members
+            .iter()
+            .map(|at| PlannedScreen::Task(planned[*at].item.clone()))
+            .collect();
+        let phase = store.phase(
+            "publish",
+            "screen",
+            &format!("{} tickets to {destination}", writes.len()),
+        );
+        let screened = store.screen(&destination, &writes);
+        phase.finish();
+        match screened {
+            Err(error) => {
+                let message = error.to_string();
+                for at in members {
+                    let plan = &planned[at];
+                    answers.push(
+                        plan.index,
+                        journal::refused_copy(
+                            &batch.batch,
+                            &plan.item,
+                            plan.decision.card.clone(),
+                            "store-refused",
+                            &message,
+                        ),
+                        outcome(
+                            plan.index,
+                            StagedOp::Copy,
+                            plan.decision.card.clone(),
+                            "store-refused",
+                            Some(message.clone()),
+                        ),
+                    );
+                }
+            }
+            Ok(screened) => {
+                for (at, one) in members.into_iter().zip(screened) {
+                    let plan = &planned[at];
+                    let Some((error, message)) = boundary_error(one.lands_on, &one.verdict) else {
+                        admitted.push(at);
+                        continue;
+                    };
+                    let mut receipt = journal::refused_copy(
+                        &batch.batch,
+                        &plan.item,
+                        plan.decision.card.clone(),
+                        BOUNDARY_REFUSED,
+                        &message,
+                    );
+                    if let Outcome::Copy(copy) = &mut receipt.outcome {
+                        copy.error = Some(error);
+                    }
+                    answers.push(
+                        plan.index,
+                        receipt,
+                        outcome(
+                            plan.index,
+                            StagedOp::Copy,
+                            plan.decision.card.clone(),
+                            BOUNDARY_REFUSED,
+                            Some(message),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    admitted.sort_unstable();
+    admitted
+}
+
+/// Screen the comments of `entries`, all on items of `source`, in one call before any is sent,
+/// receipting each the public boundary refuses `boundary-refused` and each a failed screen
+/// leaves unjudged `store-refused`, which the next publish resends. Answers the comments to
+/// send. A store whose boundary is inactive sends them all unscreened.
+fn screened_comments(
+    batch: &Batch<'_>,
+    store: &Store,
+    source: &str,
+    entries: Vec<(usize, CommentPost, String)>,
+    answers: &mut Answers,
+) -> Vec<(usize, CommentPost, String)> {
+    if entries.is_empty() || !store.boundary_active() {
+        return entries;
+    }
+    let writes: Vec<PlannedScreen> = entries
+        .iter()
+        .map(|(_, post, _)| PlannedScreen::Comment {
+            on: post.item.clone(),
+            body: post.body.clone(),
+        })
+        .collect();
+    let phase = store.phase(
+        "publish",
+        "screen",
+        &format!("{} comments on {source}", writes.len()),
+    );
+    let screened = store.screen(source, &writes);
+    phase.finish();
+    let refuse = |answers: &mut Answers,
+                  (index, post, root_cause): (usize, CommentPost, String),
+                  error: ReceiptError| {
+        let word = error.kind.clone();
+        let message = error.message.clone();
+        answers.push(
+            index,
+            Receipt {
+                batch: batch.batch.clone(),
+                ticket: None,
+                card: Some(post.item.clone()),
+                outcome: Outcome::Comment(CommentOutcome {
+                    id: None,
+                    item: Some(post.item.clone()),
+                    root_cause: Some(root_cause),
+                    url: None,
+                    error: Some(error),
+                }),
+            },
+            outcome(
+                index,
+                StagedOp::Comment,
+                Some(post.item),
+                &word,
+                Some(message),
+            ),
+        );
+    };
+    match screened {
+        Err(error) => {
+            for entry in entries {
+                refuse(
+                    answers,
+                    entry,
+                    ReceiptError {
+                        kind: "store-refused".to_owned(),
+                        message: error.to_string(),
+                        boundary: None,
+                    },
+                );
+            }
+            Vec::new()
+        }
+        Ok(screened) => {
+            let mut admitted = Vec::new();
+            for (entry, one) in entries.into_iter().zip(screened) {
+                match boundary_error(one.lands_on, &one.verdict) {
+                    None => admitted.push(entry),
+                    Some((error, _)) => refuse(answers, entry, error),
+                }
+            }
+            admitted
         }
     }
 }

@@ -22,6 +22,7 @@ use crate::config::{
 };
 use crate::error::Error;
 use crate::formats::outbox::StagedWrite;
+use crate::formats::receipts::BoundarySurface;
 use crate::formats::{HeldPriority, Level};
 use crate::governor::Report;
 use crate::store::{Store, StoreOperation};
@@ -270,6 +271,52 @@ pub struct Checked {
     pub sound: bool,
     /// Each rule it breaks.
     pub problems: Vec<Problem>,
+    /// Each write the next `publish` would send, or that awaits a rewrite, which the public
+    /// boundary refuses where it lands; omitted when there is none. Its terms are printed on
+    /// this host alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedWrite>,
+}
+
+/// Why a write [`RefusedWrite`] names is not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusedVerdict {
+    /// The public boundary refuses its text where it lands.
+    Refused,
+    /// The routes leave it nowhere declared private to land.
+    Unplaceable,
+    /// An earlier publish withheld it for that, and no rewrite of it is staged.
+    AwaitingRewrite,
+}
+
+/// A write the public boundary refuses where it lands, or one an earlier publish withheld for
+/// that and which awaits a rewrite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedWrite {
+    /// The write, by its outbox place or its publish record's.
+    pub write: String,
+    /// What it is.
+    pub op: StagedOp,
+    /// A copy's ticket, by its root-cause slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    /// A comment's item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// A comment's root cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    /// The source it lands on, where the routes place it.
+    pub lands_on: Option<String>,
+    /// Why it is not sent.
+    pub verdict: RefusedVerdict,
+    /// Where in the write the boundary stopped, where that is known.
+    pub surface: Option<BoundarySurface>,
+    /// Each private term the policy named there.
+    pub terms: Vec<String>,
+    /// The policy's or the routes' reason.
+    pub reason: String,
 }
 
 /// The operation of a staged write, as the outbox spells it.
@@ -371,7 +418,8 @@ pub struct Settled {
     pub governed: Governed,
 }
 
-/// A recorded write `settle` could not close out, which the next `publish` sends or reads back.
+/// A recorded write `settle` could not close out, which the next `publish` sends or reads back,
+/// or which awaits a rewrite of its text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnresolvedWrite {
     /// The write, named by where the batch state records it.
@@ -385,6 +433,16 @@ pub struct UnresolvedWrite {
     /// Why, where there is more to say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// For a write awaiting rewrite, the source it would land on, where its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lands_on: Option<String>,
+    /// For a write awaiting rewrite, where the boundary stopped, where its record says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<BoundarySurface>,
+    /// For a write awaiting rewrite, each private term its record names: printed on this host
+    /// alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terms: Vec<String>,
 }
 
 /// Why a recorded write keeps its publish open.
@@ -397,6 +455,8 @@ pub enum UnresolvedStanding {
     Unconfirmed,
     /// The store refused the whole call it rode in.
     StoreRefused,
+    /// The public boundary refused its text where it lands: it is sent only once rewritten.
+    AwaitingRewrite,
 }
 
 impl UnresolvedStanding {
@@ -407,6 +467,7 @@ impl UnresolvedStanding {
             Self::Unsent => "unsent",
             Self::Unconfirmed => "unconfirmed",
             Self::StoreRefused => "store-refused",
+            Self::AwaitingRewrite => "awaiting-rewrite",
         }
     }
 }
@@ -717,6 +778,10 @@ pub struct Prepared {
     /// agent judges: what it asked and the candidates the task renders for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_searches: Vec<DuplicateSearch>,
+    /// For a continuing pass, each recorded write the public boundary refuses where it lands,
+    /// or that awaits a rewrite: what the task lists for the verifying agent to rewrite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrites: Vec<RefusedWrite>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,

@@ -27,7 +27,12 @@
                      `shared` and `capped` the queries that found it under and over the hit
                      cap. An input with none is absent.
 
-  Beyond those, this template reads two optional variables:
+  Beyond those, this template reads three optional variables:
+    rewrites         list of {write, op, ticket, item, root_cause, lands_on, verdict, surface,
+                     terms, reason, rewrite}: for a continuing pass, each recorded write the
+                     public boundary refuses where it lands, or that an earlier publish
+                     withheld for that; `rewrite` says how to stage its rewrite. Empty or
+                     undefined, the task lists none.
     tickets          path of the directory the batch's tickets are written to; when
                      undefined, the task says "the batch's tickets directory".
     mode             `feedback` renders the feedback mode instead, `onefollowup comments
@@ -284,6 +289,15 @@ with a reason. This task is not finished while it refuses.
 - **A refusal is reported, never worked around.** When a command refuses a ticket, stage
   nothing for it, never retry it with its repositories removed or changed to get it filed,
   and report what was printed.
+- **Nothing bound for a destination not declared private names private work.** A ticket or a
+  comment that lands on a destination not declared private must not name a private
+  repository, its paths or its identifiers — not in its title, its body, its evidence or its
+  record. Each ticket lands where its own repositories route it, so a ticket about a private
+  repository is filed privately; the rule binds every other ticket and comment. `onefollowup
+  check` reports each private term it finds, with the write and the destination it lands on,
+  and refuses the batch until it is gone. The fix is to rewrite the text so it names none of
+  it — never to change a ticket's repositories to get it filed. The terms `check` prints are
+  for you alone: never write one into a ticket, a comment or your report.
 - **`## Root cause` is plain prose for a reader who knows what the project does but not how
   it is built**: the guarantee that is missing or broken, in the product's own terms, with
   no labelled parts and no file path, module, function, `path:line`, qualified name or
@@ -356,6 +370,22 @@ The shape, with every placeholder to fill:
 ````
 
 {% include "task-template/ownership.md.j2" %}
+{% if rewrites is defined and rewrites %}
+## Writes awaiting a rewrite
+
+An earlier publish of this batch could not send these writes as they stand: each would land on
+a destination not declared private while naming a private repository, so the public boundary
+refuses it there. Rewrite each so it names none of the terms listed — keep its meaning, say it
+without the private name — and stage the rewrite; nothing sends a refused write's old text, and
+the batch does not settle until each is rewritten, `onefollowup check` passes and
+`onefollowup publish` sends it. A copy is rewritten by editing its ticket under {{ tickets_at }}
+as verification does, then staging it again with `onefollowup ticket copy`; a comment is
+rewritten by staging it again with `onefollowup ticket comment` on the same item for the same
+root cause, carrying the rewritten body, which replaces the refused one.
+{% for one in rewrites %}
+- {{ one.write }}: lands on `{{ one.lands_on or "nowhere declared private" }}`{% if one.surface %}, refused at its {{ one.surface }}{% endif %}{% if one.terms %}, for {% for term in one.terms %}`{{ term }}`{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}: {{ one.rewrite }}.
+{%- endfor %}
+{% endif %}
 
 ## Acceptance criteria
 

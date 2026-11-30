@@ -8,6 +8,7 @@ mod answering;
 mod assignees;
 mod baseline;
 mod board_record;
+mod boundary;
 mod comment_adoption;
 mod comment_forms;
 mod comment_refusals;

@@ -115,6 +115,7 @@ pub fn refused_copy(
             error: Some(ReceiptError {
                 kind: kind.to_owned(),
                 message: message.to_owned(),
+                boundary: None,
             }),
             held: None,
             digest: None,

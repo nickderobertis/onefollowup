@@ -8,3 +8,7 @@ system_prompt: |
   the whole statement of where the drafts, the inputs and the destination are, the shape a
   ticket is written to, and who owns what at the destination. Nothing you stage reaches the
   destination until `onefollowup publish` runs.
+  A ticket or comment bound for a destination not declared private never names a private
+  repository, its paths or its identifiers: `onefollowup check` reports each such term it
+  finds, with the write and its destination, and the fix is always to rewrite the text — never
+  to change a ticket's repositories to get it filed.

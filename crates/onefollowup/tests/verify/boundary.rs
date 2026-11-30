@@ -218,7 +218,35 @@ fn check_refuses_private_text_bound_for_a_public_destination_and_publish_files_e
         "Seen.\n",
     );
     let recurring = world.draft(BATCH, OLDER_TITLE, &["src/export.rs"], "Seen again.\n");
-    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let prepared = world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    // The task the verifying agent receives, and its shipped persona, state the rule and the
+    // rewrite it asks for.
+    let task = std::fs::read_to_string(prepared["task_template"].as_str().expect("the task"))
+        .expect("the task");
+    let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    for stated in [
+        "must not name a private repository, its paths or its identifiers",
+        "`onefollowup check` reports each private term it finds, with the write and the destination it lands on",
+        "The fix is to rewrite the text so it names none of it — never to change a ticket's repositories to get it filed.",
+        "never retry it with its repositories removed or changed to get it filed",
+    ] {
+        assert!(task.contains(stated), "{stated:?} in the task");
+    }
+    let persona: Value =
+        serde_saphyr::from_str(include_str!("../../defaults/persona.yaml")).expect("the persona");
+    let persona = persona["system_prompt"]
+        .as_str()
+        .expect("its prompt")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for stated in [
+        "never names a private repository, its paths or its identifiers",
+        "`onefollowup check` reports each such term it finds, with the write and its destination",
+        "the fix is always to rewrite the text — never to change a ticket's repositories to get it filed",
+    ] {
+        assert!(persona.contains(stated), "{stated:?} in the persona");
+    }
 
     let mut leaky_ticket = Ticket::new(
         "layout-save-loses-size",

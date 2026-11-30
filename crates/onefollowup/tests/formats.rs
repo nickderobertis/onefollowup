@@ -20,7 +20,8 @@ use onefollowup::formats::markers::{
 use onefollowup::formats::outbox::{Outbox, StagedWrite};
 use onefollowup::formats::pending::Pending;
 use onefollowup::formats::receipts::{
-    AssignAction, AssignOutcome, EdgeAction, EdgeStore, Outcome, ReceiptJournal, RelateOutcome,
+    AssignAction, AssignOutcome, BOUNDARY_REFUSED, BoundaryDetail, BoundarySurface, EdgeAction,
+    EdgeStore, Outcome, ReceiptError, ReceiptJournal, RelateOutcome,
 };
 use onefollowup::formats::responses::Responses;
 use onefollowup::formats::snapshot::{Launched, Snapshot};
@@ -508,6 +509,45 @@ fn the_receipt_journal_round_trips() {
             .any(|receipt| matches!(receipt.outcome, Outcome::Comment(_)))
     );
     assert_eq!(journal.render(), text);
+}
+
+#[test]
+fn a_boundary_refused_write_is_a_receipt_line_within_schema_3_that_round_trips() {
+    let text = fixture("receipts/journal-boundary-refused-schema3.jsonl");
+    let journal = ReceiptJournal::parse(&text).expect("a schema-3 journal");
+    let errors: Vec<&ReceiptError> = journal
+        .receipts
+        .iter()
+        .filter_map(|receipt| match &receipt.outcome {
+            Outcome::Copy(copy) => copy.error.as_ref(),
+            Outcome::Comment(comment) => comment.error.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 3);
+    assert!(errors.iter().all(|error| error.kind == BOUNDARY_REFUSED));
+    assert_eq!(
+        errors[0].boundary.as_deref(),
+        Some(&BoundaryDetail {
+            destination: Some("followups".to_owned()),
+            surface: BoundarySurface::Text,
+            terms: vec!["quillmark".to_owned()],
+        })
+    );
+    assert_eq!(
+        errors[2].boundary.as_ref().map(|detail| detail.surface),
+        Some(BoundarySurface::Unplaceable)
+    );
+    assert_eq!(journal.render(), text);
+    // A journal an earlier release wrote names no `boundary`, and writes none back.
+    let earlier = fixture("receipts/journal-schema3.jsonl");
+    assert!(!earlier.contains("\"boundary\""));
+    assert_eq!(
+        ReceiptJournal::parse(&earlier)
+            .expect("a schema-3 journal")
+            .render(),
+        earlier
+    );
 }
 
 #[test]

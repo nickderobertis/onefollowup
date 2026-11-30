@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/nickderobertis/onefollowup/compare/v0.16.0...v0.17.0) - 2026-11-30
+
+### Added
+
+- *(publish)* [**breaking**] file each ticket where it routes, send only what the destination admits, and catch private text at check ([#116](https://github.com/nickderobertis/onefollowup/pull/116))
+
 ## [0.16.0](https://github.com/nickderobertis/onefollowup/compare/v0.15.2...v0.16.0) - 2026-11-29
 
 ### Added

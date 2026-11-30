@@ -664,10 +664,15 @@ pub fn name_of(document: &str) -> String {
         ("BOARD_FIELDS", documents::BOARD_FIELDS),
         ("REPOSITORY", documents::REPOSITORY),
         ("CREATE_ISSUE", documents::CREATE_ISSUE),
+        ("CREATE_ISSUES", documents::CREATE_ISSUES),
+        ("UPDATE_ISSUE", documents::UPDATE_ISSUE),
         ("CREATED_BOARD_ITEMS", documents::CREATED_BOARD_ITEMS),
         ("WRITE_FIELD_VALUES", documents::WRITE_FIELD_VALUES),
         ("ADD_COMMENTS", documents::ADD_COMMENTS),
+        ("ADD_COMMENT", documents::ADD_COMMENT),
         ("WRITE_TASKS", documents::WRITE_TASKS),
+        ("BOARD", documents::BOARD),
+        ("PROJECT_VISIBILITY", documents::PROJECT_VISIBILITY),
     ] {
         if document == known {
             return name.to_owned();
@@ -817,11 +822,17 @@ fn option_name(field: &Value, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// An issue a filing loopback created, and the board it was filed on, by its project id.
+/// An issue a filing loopback created, the board it was filed on, by its project id, and what
+/// it was created as.
 #[derive(Debug, Clone)]
 struct Created {
     id: String,
     project: String,
+    number: u64,
+    title: String,
+    body: String,
+    /// `owner/name`.
+    repository: String,
 }
 
 /// What publish wrote to a filing loopback's boards: the issues it created, each issue's board
@@ -853,6 +864,118 @@ impl Filed {
                 .insert("onetaskgraph.origin".to_owned(), origin.clone());
         }
         filed
+    }
+
+    /// Each issue publish created, by its id, beside the board it was filed on, by project id,
+    /// in the order they were created.
+    #[must_use]
+    pub fn created(&self) -> Vec<(String, String)> {
+        self.created
+            .iter()
+            .map(|created| (created.id.clone(), created.project.clone()))
+            .collect()
+    }
+
+    /// Create the issue one `CreateIssueInput` names, on the board its `projectV2Ids` names,
+    /// as GitHub does, changed `now`: answers its `createIssue` payload.
+    fn create_issue(&mut self, input: &Value, now: &str) -> Value {
+        let repository = input["repositoryId"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("R_"))
+            .unwrap_or_default()
+            .to_owned();
+        let project = input["projectV2Ids"][0]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let number = 100_000 + self.created.len() as u64 + 1;
+        let id = format!("I_created_{number}");
+        self.created.push(Created {
+            id: id.clone(),
+            project,
+            number,
+            title: input["title"].as_str().unwrap_or_default().to_owned(),
+            body: input["body"].as_str().unwrap_or_default().to_owned(),
+            repository: repository.clone(),
+        });
+        self.changed.insert(id.clone(), now.to_owned());
+        json!({"issue": {
+            "id": id,
+            "number": number,
+            "url": format!("https://github.com/{repository}/issues/{number}"),
+        }})
+    }
+
+    /// Add the comment one `AddCommentInput` names, as the token's account, `now`: answers its
+    /// `addComment` payload.
+    fn add_comment(&mut self, input: &Value, now: &str) -> Value {
+        let subject = input["subjectId"].as_str().unwrap_or_default().to_owned();
+        self.comments_added += 1;
+        *self.comments.entry(subject.clone()).or_default() += 1;
+        self.changed.insert(subject.clone(), now.to_owned());
+        let number = self.comments_added;
+        json!({
+            "subject": {"id": subject},
+            "commentEdge": {"node": {
+                "id": format!("IC_filed_{number}"),
+                "databaseId": number,
+                "url": format!("https://github.com/{}#issuecomment-{number}", subject),
+                "author": {"__typename": "User", "login": "follow-up-bot"},
+                "body": input["body"],
+                "createdAt": now,
+                "updatedAt": now,
+                "lastEditedAt": null,
+            }},
+        })
+    }
+
+    /// Every issue of the board `owner`'s project `number` holds: its own, then each publish
+    /// created there.
+    fn on_board(&self, boards: &[Board], owner: &Value, number: &Value) -> Vec<String> {
+        let Some(board) = boards.iter().find(|board| {
+            board.owner == owner.as_str().unwrap_or_default()
+                && Some(board.number) == number.as_u64()
+        }) else {
+            return Vec::new();
+        };
+        board
+            .issues
+            .iter()
+            .map(|issue| issue.id.clone())
+            .chain(
+                self.created
+                    .iter()
+                    .filter(|created| created.project == board.project_id())
+                    .map(|created| created.id.clone()),
+            )
+            .collect()
+    }
+
+    /// The issue `id` as a detail read answers it, when publish created it: on the board it
+    /// was filed on, with what has been written to it since, and an empty first page of
+    /// comments when `comments` asks for them.
+    fn created_node(&self, boards: &[Board], id: &str, comments: bool) -> Option<Value> {
+        let created = self.created.iter().find(|one| one.id == id)?;
+        let board = boards
+            .iter()
+            .find(|board| board.project_id() == created.project)?;
+        let issue = BoardIssue::new(
+            created.id.clone(),
+            created.number,
+            created.title.clone(),
+            created.body.clone(),
+            created.repository.clone(),
+            true,
+            None,
+            "Backlog",
+        );
+        let mut node = node(board, &issue);
+        if comments {
+            node["comments"] =
+                json!({"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+        }
+        self.overlay(&mut node);
+        Some(node)
     }
 
     /// The issue whose board item is `item`: every item id is `PVTI_` and its issue's id.
@@ -1042,8 +1165,51 @@ pub fn answer_filing(
             .collect()
     };
     let data = match document.as_str() {
+        // A batched search carrying origin lookups — a find asking where the batch's own
+        // earlier copies landed: its searches answered as the boards answer them, and each
+        // origin slot with the asked board's items, created ones too, whose origin field holds
+        // that origin.
+        "SEARCH_BATCH"
+            if (0..onetaskgraph_github_projects::SEARCH_BATCH_ORIGINS)
+                .any(|slot| variables[format!("origin{slot}")] == true) =>
+        {
+            let mut searched = received.clone();
+            for slot in 0..onetaskgraph_github_projects::SEARCH_BATCH_ORIGINS {
+                searched.variables[format!("origin{slot}")] = json!(false);
+            }
+            let mut answered = answer(boards, &searched);
+            for slot in 0..onetaskgraph_github_projects::SEARCH_BATCH_ORIGINS {
+                if variables[format!("origin{slot}")] != true {
+                    continue;
+                }
+                let origin = variables[format!("filter{slot}")]
+                    .as_str()
+                    .and_then(|filter| filter.strip_prefix("onetaskgraph.origin:\""))
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .unwrap_or_default()
+                    .to_owned();
+                let nodes: Vec<Value> = filed
+                    .on_board(boards, &variables["owner"], &variables["number"])
+                    .into_iter()
+                    .filter(|id| {
+                        filed
+                            .fields
+                            .get(id)
+                            .and_then(|fields| fields.get("onetaskgraph.origin"))
+                            == Some(&origin)
+                    })
+                    .map(|id| json!({"id": format!("PVTI_{id}"), "content": {"__typename": "Issue", "id": id}}))
+                    .collect();
+                answered.answer["data"][format!("o{slot}")] = json!({"projectV2": {"items": {
+                    "nodes": nodes,
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                }}});
+            }
+            return Some(answered);
+        }
         // The board's items whose origin field holds the origin asked for, by the board's own
-        // field filter; the body search answers nothing more.
+        // field filter; the body search answers nothing more. Only the board asked answers: two
+        // boards each holding a counterpart of one origin hold different items.
         "ORIGIN_LOOKUP" => {
             let filter = variables["filter"].as_str().unwrap_or_default();
             let origin = filter
@@ -1052,6 +1218,10 @@ pub fn answer_filing(
                 .unwrap_or_default();
             let items: Vec<Value> = boards
                 .iter()
+                .filter(|board| {
+                    board.owner == variables["owner"].as_str().unwrap_or_default()
+                        && Some(board.number) == variables["number"].as_u64()
+                })
                 .flat_map(|board| board.issues.iter().map(move |issue| (board, issue)))
                 .filter(|(_, issue)| {
                     filed
@@ -1084,6 +1254,43 @@ pub fn answer_filing(
                 "search": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
             })
         }
+        // One page of the board asked — its fields and every issue it holds, none created by
+        // publish: what a copy reads of a source declared private to learn where its items
+        // live before it writes a public body that may address one.
+        "BOARD" => {
+            let board = boards.iter().find(|board| {
+                board.owner == variables["owner"].as_str().unwrap_or_default()
+                    && Some(board.number) == variables["number"].as_u64()
+            });
+            let items: Vec<Value> = board
+                .map(|board| {
+                    board
+                        .issues
+                        .iter()
+                        .map(|issue| {
+                            let mut content = node(board, issue);
+                            filed.overlay(&mut content);
+                            let mut item = content["projectItems"]["nodes"][0].clone();
+                            if let Some(held) = content.as_object_mut() {
+                                held.remove("projectItems");
+                            }
+                            item["content"] = content;
+                            item
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"owner": board.map(|board| json!({"projectV2": {
+                "id": board.project_id(),
+                "title": format!("{} board {}", board.owner, board.number),
+                "fields": fields(),
+                "items": {"nodes": items, "pageInfo": {"hasNextPage": false, "endCursor": null}},
+            }}))})
+        }
+        // Whether the board's Project is public: the private board's is not.
+        "PROJECT_VISIBILITY" => json!({"visibility": {"projectV2": {
+            "public": variables["owner"].as_str() != Some("vault-org"),
+        }}}),
         "CREATION_CONTEXT" => json!({
             "boardFields": board_of(&variables["owner"], &variables["number"]),
             "repository": repository(&variables["repositoryOwner"], &variables["repositoryName"]),
@@ -1092,29 +1299,57 @@ pub fn answer_filing(
             json!({"boardFields": board_of(&variables["owner"], &variables["number"])})
         }
         "REPOSITORY" => json!({"repository": repository(&variables["owner"], &variables["name"])}),
-        "CREATE_ISSUE" => {
+        // A detail read naming an issue publish created — a read-back of what it wrote —
+        // answers each such issue as created, and every other as the boards hold it.
+        "ISSUE_DETAILS"
+            if (0..onetaskgraph_github_projects::DETAIL_BATCH).any(|slot| {
+                variables[format!("id{slot}")]
+                    .as_str()
+                    .is_some_and(|id| filed.created.iter().any(|one| one.id == id))
+            }) =>
+        {
+            let comments = variables["comments"] != false;
+            let mut result = serde_json::Map::new();
+            for slot in 0..onetaskgraph_github_projects::DETAIL_BATCH {
+                let id = variables[format!("id{slot}")].as_str().unwrap_or_default();
+                let node = filed
+                    .created_node(boards, id, comments)
+                    .or_else(|| commented(boards, id, comments));
+                result.insert(format!("i{slot}"), node.unwrap_or(Value::Null));
+            }
+            Value::Object(result)
+        }
+        "ISSUE_DETAIL"
+            if variables["id"]
+                .as_str()
+                .is_some_and(|id| filed.created.iter().any(|one| one.id == id)) =>
+        {
+            json!({"node": filed.created_node(boards, variables["id"].as_str().unwrap_or_default(), true)})
+        }
+        "CREATE_ISSUE" => json!({"createIssue": filed.create_issue(&variables["input"], now)}),
+        // One issue's title or body rewritten, as a copy records a project's members on it.
+        "UPDATE_ISSUE" => {
             let input = &variables["input"];
-            let repository = input["repositoryId"]
-                .as_str()
-                .and_then(|id| id.strip_prefix("R_"))
-                .unwrap_or_default()
-                .to_owned();
-            let project = input["projectV2Ids"][0]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let number = 100_000 + filed.created.len() as u64 + 1;
-            let id = format!("I_created_{number}");
-            filed.created.push(Created {
-                id: id.clone(),
-                project,
-            });
+            let id = input["id"].as_str().unwrap_or_default().to_owned();
+            for key in ["title", "body"] {
+                if let Some(text) = input[key].as_str() {
+                    filed
+                        .issues
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(key.to_owned(), text.to_owned());
+                }
+            }
             filed.changed.insert(id.clone(), now.to_owned());
-            json!({"createIssue": {"issue": {
-                "id": id,
-                "number": number,
-                "url": format!("https://github.com/{repository}/issues/{number}"),
-            }}})
+            json!({"updateIssue": {"issue": {"id": id}}})
+        }
+        // Up to eleven issues in one request, each created as `CREATE_ISSUE` creates one.
+        "CREATE_ISSUES" => {
+            let mut result = serde_json::Map::new();
+            for (alias, input) in sent("create", "send", 11) {
+                result.insert(alias, filed.create_issue(&input, now));
+            }
+            Value::Object(result)
         }
         "CREATED_BOARD_ITEMS" => {
             let mut result = serde_json::Map::new();
@@ -1181,30 +1416,11 @@ pub fn answer_filing(
             }
             Value::Object(result)
         }
+        "ADD_COMMENT" => json!({"addComment": filed.add_comment(&variables["input"], now)}),
         "ADD_COMMENTS" => {
             let mut result = serde_json::Map::new();
             for (alias, input) in sent("comment", "send", 11) {
-                let subject = input["subjectId"].as_str().unwrap_or_default().to_owned();
-                filed.comments_added += 1;
-                *filed.comments.entry(subject.clone()).or_default() += 1;
-                filed.changed.insert(subject.clone(), now.to_owned());
-                let number = filed.comments_added;
-                result.insert(
-                    alias,
-                    json!({
-                        "subject": {"id": subject},
-                        "commentEdge": {"node": {
-                            "id": format!("IC_filed_{number}"),
-                            "databaseId": number,
-                            "url": format!("https://github.com/{}#issuecomment-{number}", subject),
-                            "author": {"__typename": "User", "login": "follow-up-bot"},
-                            "body": input["body"],
-                            "createdAt": now,
-                            "updatedAt": now,
-                            "lastEditedAt": null,
-                        }},
-                    }),
-                );
+                result.insert(alias, filed.add_comment(&input, now));
             }
             Value::Object(result)
         }
@@ -1228,6 +1444,12 @@ pub fn answer_filing(
 pub fn writes(document: &str) -> bool {
     matches!(
         document,
-        "CREATE_ISSUE" | "WRITE_FIELD_VALUES" | "WRITE_TASKS" | "ADD_COMMENTS"
+        "CREATE_ISSUE"
+            | "CREATE_ISSUES"
+            | "UPDATE_ISSUE"
+            | "WRITE_FIELD_VALUES"
+            | "WRITE_TASKS"
+            | "ADD_COMMENT"
+            | "ADD_COMMENTS"
     )
 }

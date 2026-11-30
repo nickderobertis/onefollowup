@@ -263,13 +263,25 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     let mut unchecked: Vec<usize> = Vec::new();
     let mut rendered: BTreeMap<usize, String> = BTreeMap::new();
     for one in &resumed {
-        // A write staged again supersedes the recorded one: a comment re-staged on the same
-        // item for the same root cause is sent as staged, and its recorded body never.
-        if writes
-            .iter()
-            .any(|staged| screen::supersedes(staged, &one.write))
-        {
+        if writes.contains(&one.write) {
             continue;
+        }
+        // A comment rewritten on the same item for the same root cause supersedes the recorded
+        // one the boundary refuses: the rewrite is sent, and the refused body never.
+        if staged
+            .writes
+            .iter()
+            .any(|again| screen::rewrites(again, &one.write))
+        {
+            if opened.is_none() {
+                opened = Some(batch.store()?);
+            }
+            if opened
+                .as_ref()
+                .is_some_and(|store| screen::refuses_comment(store, &one.write))
+            {
+                continue;
+            }
         }
         let index = writes.len();
         writes.push(one.write.clone());

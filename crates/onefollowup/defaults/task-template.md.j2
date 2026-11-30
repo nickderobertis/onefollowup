@@ -383,7 +383,7 @@ as verification does, then staging it again with `onefollowup ticket copy`; a co
 rewritten by staging it again with `onefollowup ticket comment` on the same item for the same
 root cause, carrying the rewritten body, which replaces the refused one.
 {% for one in rewrites %}
-- {{ one.write }}: lands on `{{ one.lands_on or "nowhere declared private" }}`{% if one.surface %}, refused at its {{ one.surface }}{% endif %}{% if one.terms %}, for {% for term in one.terms %}`{{ term }}`{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}. {{ one.rewrite }}.
+- {{ one.write }}: lands on `{{ one.lands_on or "nowhere declared private" }}`{% if one.surface %}, refused at its {{ one.surface }}{% endif %}{% if one.terms %}, for {% for term in one.terms %}`{{ term }}`{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}: {{ one.rewrite }}.
 {%- endfor %}
 {% endif %}
 

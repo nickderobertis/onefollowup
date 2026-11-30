@@ -399,6 +399,18 @@ pub fn recorded(
             });
         }
     }
+    // A copy a later record sent again — resent, or its ticket rewritten — is read back as that
+    // record sent it, since the latest receipt answering it is that send's.
+    for at in 0..open.len() {
+        let later = open[at + 1..]
+            .iter()
+            .rev()
+            .find(|one| one.write == open[at].write && one.digest.is_some())
+            .and_then(|one| one.digest.clone());
+        if let (StagedWrite::Copy { .. }, Some(digest)) = (&open[at].write, later) {
+            open[at].digest = Some(digest);
+        }
+    }
     open
 }
 

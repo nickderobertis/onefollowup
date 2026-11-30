@@ -5,7 +5,8 @@
 //! What the next `publish` sends is the outbox's copies and comments, beside each earlier write
 //! it resends — one its store refused as a whole call — and each write a screen refused, which
 //! awaits a rewrite: a copy whose ticket is staged again with `ticket copy`, or a comment staged
-//! again with `ticket comment` on the same item for the same root cause, supersedes it. A copy
+//! again with `ticket comment` on the same item for the same root cause, supersedes it. A
+//! comment staged beside an earlier one the boundary admits is sent beside it. A copy
 //! is screened as the ticket its file now holds, written to the local drafts source under the
 //! batch's project as `publish` writes it, so a screen places it by its repositories as the
 //! copy will. Nothing is sent to a destination: a body holding no reference to rewrite reads no
@@ -41,6 +42,9 @@ pub struct Target {
     pub write: StagedWrite,
     /// For a recorded write the boundary refused, what its record says of the refusal.
     pub awaiting: Option<Awaiting>,
+    /// Whether the outbox stages a rewrite of this recorded comment, which supersedes it should
+    /// the boundary refuse it.
+    pub rewritten: bool,
 }
 
 /// What a recorded write awaiting rewrite says of its refusal.
@@ -52,29 +56,49 @@ pub struct Awaiting {
     pub message: String,
 }
 
-/// Whether `staged` supersedes the recorded `write`: the same copy, or a comment on the same
-/// item for the same root cause.
+/// Whether `staged` is a rewrite of the recorded comment `write`: a comment on the same item for
+/// the same root cause with another body. It supersedes `write` only where `write`'s own text
+/// is refused — awaiting a rewrite, or refused by a screen — and is sent beside it otherwise.
 #[must_use]
-pub fn supersedes(staged: &StagedWrite, write: &StagedWrite) -> bool {
-    match (staged, write) {
+pub fn rewrites(staged: &StagedWrite, write: &StagedWrite) -> bool {
+    matches!(
+        (staged, write),
         (
-            StagedWrite::Comment {
-                item, root_cause, ..
-            },
-            StagedWrite::Comment {
-                item: other,
-                root_cause: cause,
-                ..
-            },
-        ) => item == other && root_cause == cause,
-        (staged, write) => staged == write,
-    }
+            StagedWrite::Comment { item, root_cause, body },
+            StagedWrite::Comment { item: other, root_cause: cause, body: held },
+        ) if item == other && root_cause == cause && body != held
+    )
+}
+
+/// Whether the public boundary refuses the comment `write` where it lands, by one screen; a
+/// store whose boundary is inactive, or a screen that cannot decide, refuses nothing here — the
+/// publish screens every comment again before it sends one.
+#[must_use]
+pub fn refuses_comment(store: &Store, write: &StagedWrite) -> bool {
+    let StagedWrite::Comment { item, body, .. } = write else {
+        return false;
+    };
+    store.boundary_active()
+        && store
+            .screen(
+                &destination_of(write),
+                &[PlannedScreen::Comment {
+                    on: item.clone(),
+                    body: body.clone(),
+                }],
+            )
+            .is_ok_and(|screened| {
+                screened
+                    .iter()
+                    .any(|one| !matches!(one.verdict, ScreenWord::Admitted))
+            })
 }
 
 /// The writes a screen of the batch holds: the outbox's copies and comments when `staged`, then
 /// each recorded copy or comment the next `publish` resends — refused as a whole call — or that
-/// awaits a rewrite, unless a staged write supersedes it; each recorded write once, as the latest
-/// record holding it records it.
+/// awaits a rewrite, but one the outbox stages again as it stands and a refused comment a staged
+/// rewrite supersedes; each recorded write once, as the latest record holding it records it. A
+/// resent comment a staged rewrite would supersede if refused is held as [`Target::rewritten`].
 ///
 /// # Errors
 ///
@@ -98,6 +122,7 @@ pub fn targets(
                     name: named(index, write),
                     write: write.clone(),
                     awaiting: None,
+                    rewritten: false,
                 });
             }
         }
@@ -107,15 +132,17 @@ pub fn targets(
         if !matches!(
             one.write,
             StagedWrite::Copy { .. } | StagedWrite::Comment { .. }
-        ) || outbox
-            .writes
-            .iter()
-            .any(|staged| supersedes(staged, &one.write))
+        ) || outbox.writes.contains(&one.write)
         {
             continue;
         }
+        let rewritten = outbox
+            .writes
+            .iter()
+            .any(|staged| rewrites(staged, &one.write));
         let awaiting = match landing::standing(&one) {
             Standing::StoreRefused { .. } => None,
+            Standing::AwaitingRewrite { .. } if rewritten => continue,
             Standing::AwaitingRewrite { detail, message } => Some(Awaiting { detail, message }),
             _ => continue,
         };
@@ -123,6 +150,7 @@ pub fn targets(
             name: landing::named(&one),
             write: one.write.clone(),
             awaiting,
+            rewritten,
         };
         match found[staged_count..]
             .iter_mut()
@@ -364,6 +392,8 @@ pub fn screen(
                     let target = &targets[*at];
                     let outcome = match one.verdict {
                         ScreenWord::Admitted => Outcome::Admitted,
+                        // A refused comment a staged rewrite supersedes is never sent.
+                        _ if target.rewritten => Outcome::Admitted,
                         ScreenWord::Refused {
                             surface,
                             terms,

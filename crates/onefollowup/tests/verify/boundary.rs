@@ -556,7 +556,7 @@ fn a_term_the_policy_gains_after_check_withholds_only_those_writes_until_their_r
         .expect("the task");
     let section = task
         .split_once("## Writes awaiting a rewrite")
-        .map(|(_, rest)| rest)
+        .and_then(|(_, rest)| rest.split("\n## ").next())
         .expect("the rewrite section");
     for named in [
         "the copy of drafts:nightly-2026-11-29/tickets/palette-forgets-pins: lands on `followups`",

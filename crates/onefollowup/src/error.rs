@@ -72,6 +72,15 @@ pub enum Error {
         /// The publish's answer: what the read-back confirmed and found.
         answer: Box<crate::api::GroomPublished>,
     },
+    /// `check` found a write the public boundary refuses where it lands, or one awaiting a
+    /// rewrite; the CLI prints `answer` on stdout as the verb's document and exits failed.
+    #[error("{message}")]
+    Screened {
+        /// Each refused write, its destination and its terms, and the rewrite.
+        message: String,
+        /// The check's answer: its problems and its refused writes.
+        answer: Box<crate::api::Checked>,
+    },
     /// `settle` found a recorded write unsent, unconfirmed or refused as a whole call, so it
     /// closed out nothing: no hook ran and no working file was retired; the CLI prints
     /// `answer` on stdout as the verb's document and exits failed.
@@ -103,6 +112,7 @@ impl Error {
             Self::Unpassed { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unpublished { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unresolved { answer, .. } => Some(crate::cli::print(answer)),
+            Self::Screened { answer, .. } => Some(crate::cli::print(answer)),
             _ => None,
         }
     }
@@ -122,7 +132,8 @@ impl Error {
             | Self::Failed(_)
             | Self::Unsettled { .. }
             | Self::Unpublished { .. }
-            | Self::Unresolved { .. } => EXIT_FAILED,
+            | Self::Unresolved { .. }
+            | Self::Screened { .. } => EXIT_FAILED,
         }
     }
 }

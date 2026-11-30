@@ -9,6 +9,7 @@
 //! - [`landing`] — which recorded writes `publish` resumes and `settle` closes out.
 //! - [`relations`] — the batch's edges, held to the configured relations.
 //! - [`candidates`] — each input's duplicate queries and ranked candidates.
+//! - [`screen`] — the public boundary's screen of what the next `publish` would send.
 
 pub mod candidates;
 pub mod check;
@@ -24,6 +25,7 @@ pub mod publish;
 pub mod relations;
 pub mod render;
 pub mod routes;
+pub mod screen;
 pub mod settle;
 pub mod snapshot;
 pub mod template;

@@ -1,8 +1,12 @@
 //! `check`: hold the batch's answers — each ticket-filing one to its input's duplicate
 //! candidates too — tickets, edges and staged writes to the rules before anything is written,
-//! reading nothing of the destination (only, for a route that assigns,
-//! the store's configuration); when they are sound, record what it held so `publish` sends
-//! exactly that.
+//! and every write the next `publish` would send to the public boundary where it lands
+//! (`verify::screen`): one screen per destination, each copy's ticket written to the local
+//! drafts source first. A write whose body holds no reference to rewrite reads nothing of the
+//! destination; one holding one makes only the reads the copy's own rewriting makes. When they
+//! are sound, record what it held so `publish` sends exactly that. A write the boundary refuses
+//! fails it, naming the write, where it lands and the private terms found, which are printed
+//! on this host alone.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -10,7 +14,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use sha2::{Digest as _, Sha256};
 
-use crate::api::{BatchArgs, Checked, Problem, SCHEMA_VERSION};
+use crate::api::{BatchArgs, Checked, Problem, RefusedWrite, SCHEMA_VERSION};
 use crate::config::{Duplicates, Requirement, Settings};
 use crate::error::Error;
 use crate::formats::batch::{BatchState, Input};
@@ -18,6 +22,7 @@ use crate::formats::dispositions::{CarriedDispositions, DispositionEntry, Dispos
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::verify::context::Batch;
 use crate::verify::relations::{Graph, Scope};
+use crate::verify::screen;
 use crate::verify::tools::ticket_problems;
 use crate::work;
 
@@ -93,6 +98,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
         problems.push(problem(subject, message));
     }
     assigning(&batch, &mut problems)?;
+    let refused = screened(&batch, &mut state, &outbox, &mut problems)?;
     let sound = problems.is_empty();
     state.checked = if sound {
         Some(digests(&batch, &outbox)?)
@@ -100,12 +106,80 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
         None
     };
     batch.save_state(&state)?;
-    Ok(Checked {
+    let checked = Checked {
         schema_version: SCHEMA_VERSION,
-        batch: batch.batch,
+        batch: batch.batch.clone(),
         sound,
         problems,
+        refused,
+    };
+    if checked.refused.is_empty() {
+        return Ok(checked);
+    }
+    let named: Vec<String> = checked
+        .problems
+        .iter()
+        .filter(|one| {
+            checked
+                .refused
+                .iter()
+                .any(|refused| refused.write == one.subject)
+        })
+        .map(|one| format!("{}: {}", one.subject, one.message))
+        .collect();
+    Err(Error::Screened {
+        message: format!(
+            "batch `{}` is not sound: {} {} the public boundary refuses where {} — {}; nothing is published until a rewrite of each is staged and `onefollowup check --batch {}` passes",
+            batch.batch,
+            named.len(),
+            if named.len() == 1 {
+                "write is one"
+            } else {
+                "writes are ones"
+            },
+            if named.len() == 1 {
+                "it lands"
+            } else {
+                "they land"
+            },
+            named.join("; "),
+            batch.batch
+        ),
+        answer: Box::new(checked),
     })
+}
+
+/// Screen every write the next `publish` would send, and each awaiting a rewrite, adding a
+/// problem for each the public boundary refuses, or that could not be screened. The store is
+/// opened only when there is a write to screen, and screens nothing while its boundary is
+/// inactive.
+fn screened(
+    batch: &Batch<'_>,
+    state: &mut BatchState,
+    outbox: &Outbox,
+    problems: &mut Vec<Problem>,
+) -> Result<Vec<RefusedWrite>, Error> {
+    let targets = screen::targets(batch, state, outbox, true)?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = batch.store()?;
+    let outcomes = screen::screen(batch, state, outbox, &store, &targets)?;
+    let mut refused = Vec::new();
+    for (target, outcome) in targets.iter().zip(outcomes) {
+        match outcome {
+            screen::Outcome::Admitted => {}
+            screen::Outcome::Unscreened(why) => problems.push(problem(
+                &target.name,
+                format!("the write could not be screened against the public boundary: {why}"),
+            )),
+            screen::Outcome::Refused(one) => {
+                problems.push(problem(&one.write, screen::problem_message(batch, &one)));
+                refused.push(one);
+            }
+        }
+    }
+    Ok(refused)
 }
 
 /// Every staged or published write of the batch.

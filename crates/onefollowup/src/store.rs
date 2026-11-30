@@ -28,8 +28,9 @@ use onetaskgraph_core::{
     BATCH_SCHEMA_VERSION, Body, CommentBatch, CommentBatchItem, CommentsSinceRequest, CopyAction,
     CopyConditions, CopyItems, CopyRequest, CopyScope, Engine, EngineError, Environment, Filters,
     FindIn, FindQuery, FindRequest, GlobalId, LinkBatch, LinkItem, OtherEnd, Paging, ParentBatch,
-    ParentEdge, ProjectCreate, ProjectSelector, Qualified, RELATIONS_SCHEMA_VERSION, SourceState,
-    StatusPolicy, TaskCreate, TaskRequest, UpdateBatch, UpdateBatchItem,
+    ParentEdge, PlannedWrite, ProjectCreate, ProjectSelector, Qualified, RELATIONS_SCHEMA_VERSION,
+    RefusedSurface, ScreenRequest, ScreenVerdict, SourceState, StatusPolicy, TaskCreate,
+    TaskRequest, UpdateBatch, UpdateBatchItem,
 };
 use onetaskgraph_plugin_api::{
     AuthorKind, Classification, CommentBody, GatedRequest, LinkDirection, Location, MetadataKey,
@@ -40,6 +41,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::GovernorSettings;
+use crate::formats::receipts::BoundarySurface;
 use crate::governor::{self, Governor, Kind, Pending, Reading, Readings, Report, Request};
 
 /// The store status categories, in onetaskgraph's spelling, that a status role may map to.
@@ -57,7 +59,7 @@ pub const STATUS_CATEGORIES: &[&str] = &[
 
 /// The store a snapshot records it was gathered through: onetaskgraph at the version this
 /// crate pins. `tests/store.rs` holds it to the workspace's pin.
-pub const STORE_LINE: &str = "onetaskgraph 0.17.3";
+pub const STORE_LINE: &str = "onetaskgraph 0.17.5";
 
 /// The name of the onetaskgraph configuration document a `store` directory holds.
 pub const STORE_DOCUMENT: &str = "onetaskgraph.yaml";
@@ -167,7 +169,7 @@ pub struct Source {
 pub struct StoreOperation {
     /// The call: `list`, `find`, `read`, `copy`, `comment-add-many`, `update-many`, `create-task`,
     /// `update-task`, `create-project`, `relations`, `parent-set-many`, `link-add-many`,
-    /// `comments-since` or `comment-edit`.
+    /// `comments-since`, `comment-edit` or `screen` (which reaches no destination).
     pub op: String,
     /// The source it reached; for a call over several, their names joined by `,`.
     pub source: String,
@@ -600,6 +602,61 @@ pub struct EdgeAnswer {
     pub reason: Option<String>,
 }
 
+/// One write a caller plans, screened before it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannedScreen {
+    /// A task, qualified, copied to the screen's destination.
+    Task(String),
+    /// A comment with `body` written on the item `on`, qualified.
+    Comment {
+        /// The item it is written on.
+        on: String,
+        /// Its text.
+        body: String,
+    },
+}
+
+/// Whether the public boundary would admit one planned write, as onetaskgraph's screen says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenWord {
+    /// Admitted where it lands.
+    Admitted,
+    /// The write policy refuses what it would write: where it stopped, the private terms it
+    /// found there (private output, for this host's eyes alone) and the policy's neutral reason.
+    Refused {
+        /// Where it stopped.
+        surface: BoundarySurface,
+        /// Each private term found.
+        terms: Vec<String>,
+        /// The policy's reason.
+        reason: String,
+    },
+    /// The routes leave a private item nowhere declared private to land.
+    Unplaceable {
+        /// Why, as the copy's own refusal says it.
+        reason: String,
+    },
+}
+
+/// What a screen found of one planned write, in request order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screened {
+    /// The source it lands on; `None` only when it is unplaceable.
+    pub lands_on: Option<String>,
+    /// Whether it would be admitted.
+    pub verdict: ScreenWord,
+}
+
+/// Where onetaskgraph's screen says the policy stopped a write.
+fn surface_of(surface: RefusedSurface) -> BoundarySurface {
+    match surface {
+        RefusedSurface::Text => BoundarySurface::Text,
+        RefusedSurface::Paths => BoundarySurface::Paths,
+        RefusedSurface::Metadata => BoundarySurface::Metadata,
+        RefusedSurface::Locators => BoundarySurface::Locators,
+    }
+}
+
 /// An opened store.
 pub struct Store {
     engine: Arc<Engine>,
@@ -884,6 +941,13 @@ impl Store {
     #[must_use]
     pub fn declared_visibility(&self, name: &str) -> Option<Visibility> {
         self.visibilities.get(name).copied()
+    }
+
+    /// Whether the store's public boundary is active: a `write_policy` it asks before a write
+    /// reaches a source not declared private.
+    #[must_use]
+    pub fn boundary_active(&self) -> bool {
+        self.engine.boundary_active()
     }
 
     /// Whether the store's configuration declares the source `name`.
@@ -1468,6 +1532,67 @@ impl Store {
             id: updated.id,
             item: updated.task,
         }))
+    }
+
+    /// Where each of `writes` would land when copied to — or, for a comment, written on an
+    /// item of — `destination`, and whether the public boundary would admit it, before any is
+    /// made: onetaskgraph's `Engine::screen`, one call. It reads configuration, the tasks named
+    /// in the local drafts source and the host's write-policy commands; a body holding a
+    /// reference to rewrite makes exactly the reads the copy's own rewriting would, each paced
+    /// at the request gate. It is recorded as one operation that reached no destination.
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal: a source it does not take, an empty comment, or a policy that could
+    /// not decide.
+    pub fn screen(
+        &self,
+        destination: &str,
+        writes: &[PlannedScreen],
+    ) -> Result<Vec<Screened>, StoreError> {
+        let request = ScreenRequest {
+            destination: source_name(destination)?,
+            writes: writes
+                .iter()
+                .map(|write| {
+                    Ok(match write {
+                        PlannedScreen::Task(item) => PlannedWrite::Task {
+                            item: global(item)?,
+                        },
+                        PlannedScreen::Comment { on, body } => PlannedWrite::Comment {
+                            on: global(on)?,
+                            body: body.clone(),
+                            author: None,
+                        },
+                    })
+                })
+                .collect::<Result<_, StoreError>>()?,
+        };
+        let report = self.runtime.block_on(self.engine.screen(&request));
+        self.log.borrow_mut().push(StoreOperation {
+            op: "screen".to_owned(),
+            source: destination.to_owned(),
+            destination: false,
+            items: writes.len(),
+            searches: None,
+        });
+        let report = report.map_err(|error| Self::failed("a screen", destination, error))?;
+        Ok(report
+            .writes
+            .into_iter()
+            .map(|one| Screened {
+                lands_on: one.lands_on.map(|source| source.to_string()),
+                verdict: match one.verdict {
+                    ScreenVerdict::Admitted => ScreenWord::Admitted,
+                    ScreenVerdict::Refused(refusal) => ScreenWord::Refused {
+                        surface: surface_of(refusal.surface),
+                        terms: refusal.terms,
+                        reason: refusal.reason,
+                    },
+                    ScreenVerdict::Unplaceable { reason } => ScreenWord::Unplaceable { reason },
+                },
+            })
+            .collect())
     }
 
     /// Copy every task `batch` names into its destination: in one call, or — more items than

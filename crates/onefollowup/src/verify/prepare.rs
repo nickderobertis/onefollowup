@@ -10,7 +10,9 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::api::{DuplicateQuery, DuplicateSearch, PrepareArgs, Prepared, SCHEMA_VERSION};
+use crate::api::{
+    DuplicateQuery, DuplicateSearch, PrepareArgs, Prepared, RefusedWrite, SCHEMA_VERSION,
+};
 use crate::config::{DecidedBy, Duplicates, PriorityModel, Settings};
 use crate::error::Error;
 use crate::formats::Versioned;
@@ -23,6 +25,7 @@ use crate::verify::candidates;
 use crate::verify::context::Batch;
 use crate::verify::hook;
 use crate::verify::relations::{self, Graph, Scope};
+use crate::verify::screen;
 use crate::verify::template;
 use crate::work;
 
@@ -278,7 +281,7 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         "snapshot read",
         &format!("batch {}", batch.batch),
     );
-    let (mut state, _) = input_set(&batch, &store, &args.aliases)?;
+    let (mut state, pass) = input_set(&batch, &store, &args.aliases)?;
     phase.finish();
 
     // The answers: an earlier pass's are carried forward as they stand.
@@ -622,6 +625,18 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
     state.read_at_receipt = crate::verify::journal::read(&batch)?.receipts.len();
     state.searched_values = searched_values;
     state.checked = None;
+    // A continuing pass lists each recorded write the public boundary refuses where it lands,
+    // or that an earlier publish withheld for that, for the verifying agent to rewrite.
+    let rewrites = if pass == Pass::Continuing {
+        // Screened over the state as it now stands; a copy's ticket written to the drafts
+        // source is bound there, which is all the screen changes of it.
+        let mut screened = state.clone();
+        let rewrites = rewrites(&batch, &mut screened, &store)?;
+        state.tickets = screened.tickets;
+        rewrites
+    } else {
+        Vec::new()
+    };
     batch.save_state(&state)?;
     let journal = crate::verify::journal::read(&batch)?;
     let graph = Graph::of(
@@ -685,7 +700,7 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         .iter()
         .map(|search| (search.input.clone(), json!(search.candidates)))
         .collect();
-    let task = render_task(&batch, &drafts, &inputs, &rendered)?;
+    let task = render_task(&batch, &drafts, &inputs, &rendered, &rewrites)?;
     let task_path = batch.work.task(&batch.batch);
     work::write_text(&task_path, &task)?;
     Ok(Prepared {
@@ -698,9 +713,36 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         absent_targets: graph.absent,
         missing_links,
         duplicate_searches,
+        rewrites,
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
     })
+}
+
+/// Each unresolved recorded write of the open pass the public boundary refuses where it lands,
+/// screened as the next `publish` would send it, beside each an earlier publish withheld for
+/// that and which awaits its rewrite.
+///
+/// # Errors
+///
+/// A working file that does not read, or the store's refusal of a drafts-source write.
+fn rewrites(
+    batch: &Batch<'_>,
+    state: &mut BatchState,
+    store: &Store,
+) -> Result<Vec<RefusedWrite>, Error> {
+    let outbox = batch.outbox()?;
+    let targets = screen::targets(batch, state, &outbox, false)?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(screen::screen(batch, state, &outbox, store, &targets)?
+        .into_iter()
+        .filter_map(|outcome| match outcome {
+            screen::Outcome::Refused(refused) => Some(refused),
+            screen::Outcome::Admitted | screen::Outcome::Unscreened(_) => None,
+        })
+        .collect())
 }
 
 /// The verifying agent's task, rendered from the configured task template.
@@ -709,7 +751,26 @@ fn render_task(
     drafts: &[Value],
     inputs: &[Value],
     candidates: &Map<String, Value>,
+    rewrites: &[RefusedWrite],
 ) -> Result<String, Error> {
+    let rewrites: Vec<Value> = rewrites
+        .iter()
+        .map(|one| {
+            json!({
+                "write": one.write,
+                "op": one.op,
+                "ticket": one.ticket,
+                "item": one.item,
+                "root_cause": one.root_cause,
+                "lands_on": one.lands_on,
+                "verdict": one.verdict,
+                "surface": one.surface,
+                "terms": one.terms,
+                "reason": one.reason,
+                "rewrite": screen::rewrite_path(batch, one),
+            })
+        })
+        .collect();
     let config = batch.config;
     let kinds: Vec<Value> = crate::api::kinds(batch.settings, crate::api::NoArgs {})?
         .kinds
@@ -793,6 +854,7 @@ fn render_task(
             "rubric": config.rubric,
             "estimate": config.estimate,
             "ticket_template": example,
+            "rewrites": rewrites,
         }),
     )?)
 }

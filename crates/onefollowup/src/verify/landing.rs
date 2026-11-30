@@ -16,7 +16,10 @@ use crate::formats::Versioned as _;
 use crate::formats::markers;
 use crate::formats::outbox::StagedWrite;
 use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite};
-use crate::formats::receipts::{AssignAction, CopyAction, Outcome, Receipt, ReceiptJournal};
+use crate::formats::receipts::{
+    AssignAction, BOUNDARY_REFUSED, BoundaryDetail, CopyAction, Outcome, Receipt, ReceiptError,
+    ReceiptJournal,
+};
 use crate::formats::ticket::TicketRecord;
 use crate::store::{Search, Store, StoreItem};
 use crate::verify::context::Batch;
@@ -67,6 +70,15 @@ pub enum Standing {
         /// The store's refusal.
         message: String,
     },
+    /// The public boundary refused its text where it lands: nothing of it was written, and it
+    /// awaits a rewrite, sent only once a passing `check` holds the rewritten write staged.
+    AwaitingRewrite {
+        /// Where it was refused, as recorded; `None` for a refusal an earlier release recorded,
+        /// which named nothing more than its message.
+        detail: Option<BoundaryDetail>,
+        /// The refusal's message.
+        message: String,
+    },
     /// Nothing confirmed it: it is read back.
     Unconfirmed,
 }
@@ -92,11 +104,32 @@ fn store_refused(kind: &str) -> bool {
     kind == "store-refused"
 }
 
+/// Whether `message` is onetaskgraph's refusal of a write for a private repository's term at a
+/// destination not declared private — what 0.16.0 recorded, as the write's own error, for a
+/// comment the boundary refused.
+#[must_use]
+pub fn boundary_message(message: &str) -> bool {
+    message.contains("which is not verified private")
+        && message.contains("carries a term of a private repository")
+}
+
+/// Whether `error` records a write the public boundary refused for its own text: this
+/// release's [`BOUNDARY_REFUSED`] record, or an earlier release's per-write error carrying the
+/// boundary's refusal.
+fn boundary_refused(error: &ReceiptError) -> bool {
+    error.kind == BOUNDARY_REFUSED
+        || (!store_refused(&error.kind) && boundary_message(&error.message))
+}
+
 /// How `recorded` stands by its receipt.
 #[must_use]
 pub fn standing(recorded: &Recorded) -> Standing {
     let Some(receipt) = &recorded.receipt else {
         return Standing::Unconfirmed;
+    };
+    let rewrite = |error: &ReceiptError| Standing::AwaitingRewrite {
+        detail: error.boundary.as_deref().cloned(),
+        message: error.message.clone(),
     };
     let refused = |kind: &str, message: &str| {
         if store_refused(kind) {
@@ -113,6 +146,7 @@ pub fn standing(recorded: &Recorded) -> Standing {
     };
     match &receipt.outcome {
         Outcome::Copy(copy) => match (&copy.error, copy.action) {
+            (Some(error), _) if boundary_refused(error) => rewrite(error),
             (Some(error), _) => refused(&error.kind, &error.message),
             (None, CopyAction::SkippedUnchanged) => Standing::Nothing,
             (None, _)
@@ -126,6 +160,7 @@ pub fn standing(recorded: &Recorded) -> Standing {
             (None, _) => Standing::Unconfirmed,
         },
         Outcome::Comment(comment) => match &comment.error {
+            Some(error) if boundary_refused(error) => rewrite(error),
             Some(error) => refused(&error.kind, &error.message),
             None if comment.id.is_some() => Standing::Confirmed,
             None => Standing::Unconfirmed,

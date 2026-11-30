@@ -157,6 +157,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                         capped: vec!["layout".to_owned()],
                     }],
                 }],
+                rewrites: Vec::new(),
                 store_operations: Vec::new(),
                 governed: Governed::default(),
             })),
@@ -291,6 +292,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                     subject: format!("drafts:{BATCH}/drafts/20261101T102500Z-flaky-resize-test"),
                     message: "the input has no disposition; give it exactly one".to_owned(),
                 }],
+                refused: Vec::new(),
             })),
         ),
         (

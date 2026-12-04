@@ -203,9 +203,13 @@ impl<'a> Hosting<'a> {
         Ok(Some(board))
     }
 
-    /// `record` holding the Owning runs field's batches a person left there, or why no write
-    /// may carry them.
+    /// `record` holding the Host field's host and the Owning runs field's batches a person left
+    /// there — so a record read before a takeover ended never writes its old host back — or why
+    /// no write may carry them.
     fn carry(board: &Board, item: &str, record: &mut TicketRecord) -> Result<(), Held> {
+        if let Some(host) = &board.host {
+            record.host.clone_from(host);
+        }
         record.owning_batches = board.carried_runs(&record.owning_batches).map_err(|why| {
             (
                 RUNS_SHORTENED.to_owned(),
@@ -219,8 +223,8 @@ impl<'a> Hosting<'a> {
 }
 
 /// Name in `pending.json` each staged write this publish held to the board, withheld until a
-/// later publish sends it, and drop the entry of each such write it sent now. Whether
-/// `pending` changed.
+/// later publish sends it, and drop the entry of each such write it sent now, whatever the
+/// store answered. Whether `pending` changed.
 fn held_to_board(
     batch: &Batch<'_>,
     outbox: &Outbox,
@@ -235,11 +239,10 @@ fn held_to_board(
         let Some(write) = outbox.writes.get(*index) else {
             continue;
         };
-        let error = receipt_error(receipt);
-        let held = error.filter(|error| HELD_TO_BOARD.contains(&error.kind.as_str()));
-        if error.is_some() && held.is_none() {
-            continue;
-        }
+        // Sent now, or held again: its earlier entry goes either way, the store's own answer
+        // standing in the journal for a write that reached it.
+        let held =
+            receipt_error(receipt).filter(|error| HELD_TO_BOARD.contains(&error.kind.as_str()));
         pending
             .entries
             .retain(|entry| !landing::held_to_board(batch, entry, write));

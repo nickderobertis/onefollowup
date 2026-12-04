@@ -50,13 +50,16 @@ use crate::work;
 
 /// The record keys other batches' and the store's own writes move, which a person's edit is
 /// not read from: the estimate and the priority onefollowup last wrote, the edges and the
-/// assignee.
+/// assignee — and the host and owning runs, which the board's Host and Owning runs fields own:
+/// a person's edit of them is held by the write-time listing and carried into every write.
 const MOVED_BY_ONEFOLLOWUP: &[&str] = &[
     "schema",
     "priority_estimate",
     "board_estimate",
     "edges",
     "board_assignee",
+    ownership::HOST,
+    ownership::OWNING_RUNS,
 ];
 
 /// An item as a person's edit is read from: its title, its content less the estimate line, and
@@ -369,7 +372,21 @@ pub fn settle(
             match plan(&settling, &batch, account, issue) {
                 Ok(Some(write)) => planned.push(write),
                 Ok(None) => {}
-                Err(entry) => {
+                Err(mut entry) => {
+                    // A change to an item the board no longer lets this host write is withheld
+                    // for that, before what a person changed on it: an item reassigned away, or
+                    // one taken over since the gathering, which no write of this settle ends. An
+                    // item the read no longer finds keeps the read's own reason.
+                    if settling.item(&entry.item).is_some()
+                        && !snapshotted
+                            .gathering
+                            .takeovers
+                            .iter()
+                            .any(|task| task.item == entry.item)
+                        && let Some(why) = board_refusal(&settling, &entry.item, &[])
+                    {
+                        entry.error = Some(why);
+                    }
                     launch.pending += 1;
                     pending.push(*entry);
                 }
@@ -633,6 +650,28 @@ fn source_of(item: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Why the board's fields as the write-time listing read them let this host write nothing to
+/// `item` now: its Host field names another host, or it is under takeover and `ending` does
+/// not name it.
+fn board_refusal(settling: &Settling<'_, '_>, item: &str, ending: &[String]) -> Option<String> {
+    let host = &settling.pass.config.host_label;
+    let Some(board) = settling
+        .boards
+        .get(item)
+        .filter(|board| board.hosted_by(host))
+    else {
+        return Some(format!(
+            "{item} is reassigned away: its Host field does not name this host (`{host}`) as settle read it, so this host writes nothing to it"
+        ));
+    };
+    (board.takeover(host) && !ending.iter().any(|one| one == item)).then(|| {
+        format!(
+            "{item} is awaiting the takeover: its Host field names this host while its record names {}, and a person's comment on it is not yet answered by a verified reply, so its write waits until the takeover ends",
+            board.record_host.as_deref().unwrap_or("no host")
+        )
+    })
+}
+
 /// Hold `write` to the board's fields as the write-time listing read them: refused, with the
 /// pending state and why, for an item whose Host field names another host, and for one under
 /// takeover unless `ending` names it; otherwise its record carries the fields' values.
@@ -642,29 +681,13 @@ fn held_to_board(
     ending: &[String],
 ) -> Result<(), (PendingState, String)> {
     let pass = settling.pass;
-    let host = &pass.config.host_label;
     let item = write.update.item.clone();
-    let Some(board) = settling
-        .boards
-        .get(&item)
-        .filter(|board| board.hosted_by(host))
-    else {
-        return Err((
-            PendingState::Withheld,
-            format!(
-                "{item} is reassigned away: its Host field does not name this host (`{host}`) as settle read it, so this host writes nothing to it"
-            ),
-        ));
-    };
-    if board.takeover(host) && !ending.contains(&item) {
-        return Err((
-            PendingState::Withheld,
-            format!(
-                "{item} is awaiting the takeover: its Host field names this host while its record names {}, and a person's comment on it is not yet answered by a verified reply, so its write waits until the takeover ends",
-                board.record_host.as_deref().unwrap_or("no host")
-            ),
-        ));
+    if let Some(why) = board_refusal(settling, &item, ending) {
+        return Err((PendingState::Withheld, why));
     }
+    let Some(board) = settling.boards.get(&item) else {
+        return Ok(());
+    };
     let key = pass.record_key();
     let Some(record) = write.update.metadata.get(&key).cloned() else {
         return Ok(());

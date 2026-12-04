@@ -156,7 +156,7 @@ fn a_reply_confirming_a_symptom_re_estimates_it_with_its_client_symptoms_occurre
     let gathered = world.ok("gather", &["comments", "gather"], "");
     assert_eq!(
         destination_ops(&world),
-        ["comments-since", "relations", "read"],
+        ["list", "comments-since", "relations", "read"],
         "the listing, then one relations read and one read of the related tickets: {gathered}"
     );
     let snapshot = gathered["snapshot"]
@@ -188,7 +188,7 @@ fn a_reply_confirming_a_symptom_re_estimates_it_with_its_client_symptoms_occurre
     );
     assert_eq!(
         destination_ops(&world),
-        ["read", "update-many"],
+        ["read", "list", "update-many"],
         "{settled}"
     );
     assert_eq!(replies_to(&world, &symptom, "20261110T120000Z-1"), 1);

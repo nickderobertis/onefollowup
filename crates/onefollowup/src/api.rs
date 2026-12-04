@@ -100,6 +100,13 @@ fn key_value(text: &str) -> Result<String, String> {
     }
 }
 
+/// An RFC 3339 instant argument, refused at parse time when it is not one.
+fn rfc3339(text: &str) -> Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|_| text.to_owned())
+        .map_err(|_| format!("`{text}` is not an RFC 3339 instant such as 2026-11-01T12:00:00Z"))
+}
+
 /// The status an item holds: the store's category and the destination's own name for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ItemStatus {
@@ -1121,7 +1128,7 @@ pub struct CommentsGatherArgs {
     pub item: Option<String>,
     /// Start an unscoped gathering's listing at this RFC 3339 instant in place of the stored
     /// watermark; refused beside `--item` or `--batch`.
-    #[arg(long, value_name = "RFC3339")]
+    #[arg(long, value_name = "RFC3339", value_parser = rfc3339)]
     pub since: Option<String>,
     /// Gather a snapshot `comments launches` may launch within `snapshot.launchable_for`.
     #[arg(long)]
@@ -1209,7 +1216,7 @@ pub fn comments_settle(
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct CommentsAnswerArgs {
     /// Start the gathering's listing at this RFC 3339 instant in place of the stored watermark.
-    #[arg(long, value_name = "RFC3339")]
+    #[arg(long, value_name = "RFC3339", value_parser = rfc3339)]
     pub since: Option<String>,
     /// Print the selection, the exclusions and the comments the pass would leave unanswered,
     /// writing no file and launching and settling nothing.

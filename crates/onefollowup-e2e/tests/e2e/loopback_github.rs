@@ -24,6 +24,10 @@
 //! the boards (`loopback_boards::Filed`), and dates every response as GitHub does, which is what
 //! lets a read spell an item's version.
 //!
+//! Commenting ([`LoopbackGitHub::commenting`]), it answers one comment pass and its answering
+//! agent from a board whose Host and Owning runs text fields project each ticket record's
+//! owner (`loopback_comments`), every request at its published price.
+//!
 //! Grown from the loopback `crates/onefollowup/tests/governor_loopback.rs` serves in process;
 //! onetaskgraph's own loopback board is not published for other repositories to use.
 
@@ -104,6 +108,8 @@ struct Held {
     period: i64,
     /// What publish wrote, on a filing loopback.
     filed: Option<crate::loopback_boards::Filed>,
+    /// The board a comment pass reads and writes, on a commenting loopback.
+    commenting: Option<crate::loopback_comments::Ledger>,
 }
 
 /// One request the loopback answered, as it charged it.
@@ -284,6 +290,45 @@ impl LoopbackGitHub {
                 ..Held::default()
             },
         )
+    }
+
+    /// A loopback answering what one comment pass and its answering agent ask of `ledger`'s
+    /// board, every GraphQL request priced by [`Pricing::Published`] from a whole window.
+    pub fn commenting(ledger: crate::loopback_comments::Ledger) -> Self {
+        Self::listening(
+            Token::single(Quota {
+                remaining: 5000,
+                reset: chrono::Utc::now().timestamp() + 3600,
+                charge: 0,
+            }),
+            Held {
+                boards: Some((Arc::new(Vec::new()), Pricing::Published)),
+                commenting: Some(ledger),
+                ..Held::default()
+            },
+        )
+    }
+
+    /// The commenting loopback's board as it stands.
+    pub fn ledger(&self) -> crate::loopback_comments::Ledger {
+        self.held
+            .lock()
+            .expect("the log")
+            .commenting
+            .clone()
+            .expect("a commenting loopback")
+    }
+
+    /// Change the commenting loopback's board as a person or the index would.
+    pub fn edit_ledger(&self, change: impl FnOnce(&mut crate::loopback_comments::Ledger)) {
+        change(
+            self.held
+                .lock()
+                .expect("the log")
+                .commenting
+                .as_mut()
+                .expect("a commenting loopback"),
+        );
     }
 
     /// The same loopback, each window after the first lasting `seconds` rather than an hour.
@@ -479,8 +524,10 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             match &boards {
                 Some((boards, pricing)) => {
                     let mut held = held.lock().expect("the log");
-                    let answered = match held.filed.as_mut() {
-                        Some(filed) => {
+                    let held = &mut *held;
+                    let answered = match (held.commenting.as_mut(), held.filed.as_mut()) {
+                        (Some(ledger), _) => ledger.answer(&received, chrono::Utc::now()),
+                        (None, Some(filed)) => {
                             let now = chrono::Utc::now()
                                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                             let mut answered = crate::loopback_boards::answer_filing(
@@ -490,7 +537,7 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                             filed.overlay(&mut answered.answer);
                             answered
                         }
-                        None => crate::loopback_boards::answer(boards, &received),
+                        (None, None) => crate::loopback_boards::answer(boards, &received),
                     };
                     let searching = !answered.searches.is_empty();
                     let (points, seconds) = match pricing {
@@ -595,9 +642,13 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             }
         };
         let text = answer.to_string();
-        // Filing, every response is dated as GitHub dates one: a read spells an item's version
+        // Filing or commenting, every response is dated as GitHub dates one: a read spells an item's version
         // only once its last change is a minute older than the response.
-        let dated = if held.lock().expect("the log").filed.is_some() {
+        let stamped = {
+            let held = held.lock().expect("the log");
+            held.filed.is_some() || held.commenting.is_some()
+        };
+        let dated = if stamped {
             format!(
                 "Date: {}\r\n",
                 chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT")

@@ -672,6 +672,11 @@ pub fn name_of(document: &str) -> String {
         ("ADD_COMMENT", documents::ADD_COMMENT),
         ("WRITE_TASKS", documents::WRITE_TASKS),
         ("BOARD", documents::BOARD),
+        ("FIELD_ITEMS", documents::FIELD_ITEMS),
+        ("ISSUE_COMMENTS", documents::ISSUE_COMMENTS),
+        ("UPDATE_ISSUE_TOKEN", documents::UPDATE_ISSUE_TOKEN),
+        ("UPDATE_FIELD_TOKEN", documents::UPDATE_FIELD_TOKEN),
+        ("CLEAR_FIELD_TOKEN", documents::CLEAR_FIELD_TOKEN),
         ("PROJECT_VISIBILITY", documents::PROJECT_VISIBILITY),
     ] {
         if document == known {

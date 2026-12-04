@@ -39,19 +39,7 @@ use std::time::Instant;
 use onetaskgraph_github_projects::graphql as documents;
 use serde_json::{Value, json};
 
-/// One GraphQL request the loopback answered: its document and variables.
-#[derive(Debug, Clone)]
-pub struct Received {
-    pub document: String,
-    pub variables: Value,
-}
-
-impl Received {
-    /// Whether it adds a comment: a content-creating write.
-    pub fn adds_comment(&self) -> bool {
-        self.document.contains("addComment(")
-    }
-}
+pub use crate::loopback_wire::Received;
 
 /// GitHub's rate-limit state the loopback reports: GraphQL `remaining` of 5,000 until `reset`
 /// (seconds since the epoch), every GraphQL request it answers taking `charge` from it.

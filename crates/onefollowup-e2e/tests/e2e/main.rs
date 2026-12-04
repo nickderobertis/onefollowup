@@ -39,6 +39,7 @@ mod legacy_recovery;
 mod loopback_boards;
 mod loopback_comments;
 mod loopback_github;
+mod loopback_wire;
 mod mixed_visibility;
 mod outstanding;
 mod pending_recovery;

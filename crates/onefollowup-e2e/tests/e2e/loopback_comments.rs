@@ -25,8 +25,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use crate::loopback_boards::{Answered, cursor, name_of, offset_of};
-use crate::loopback_github::Received;
+use crate::loopback_wire::{Answered, Received, cursor, name_of, offset_of};
 
 /// The metadata key every ticket record sits under.
 pub const RECORD_KEY: &str = "orchestrator.follow-up";

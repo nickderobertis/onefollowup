@@ -1332,6 +1332,7 @@ dependencies = [
  "jsonschema",
  "minijinja",
  "onetaskgraph-core",
+ "onetaskgraph-github-projects",
  "onetaskgraph-plugin-api",
  "regex",
  "schemars",

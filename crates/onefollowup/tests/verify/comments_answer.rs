@@ -7,15 +7,21 @@
 //! gather --dry-run` prints and writes nothing; and a configuration without the key is refused
 //! before anything is gathered.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::answering::{DESTINATION, comment, file, pending, replies_to, watermark};
-use crate::world::World;
+use crate::answering::{
+    DESTINATION, comment, file, item_path, item_text, pending, replies_to, watermark,
+};
+use crate::world::{World, filed_body, filed_item};
 
 const A: &str = "nightly-2026-11-01";
 const B: &str = "nightly-2026-11-02";
+const C: &str = "nightly-2026-11-03";
+/// A batch whose only record of its ticket is the board's: no receipt, state or ticket file.
+const LEGACY: &str = "nightly-2026-09-01";
 
 /// The configuration naming the scratch script, each placeholder its own argument.
 pub const CONFIG: &str = "host_label: build-host-1\ncomments:\n  launch_command: [answer-batch, '{batch}', '{feedback}', '{snapshot}']\n";
@@ -33,26 +39,38 @@ struct Call {
 /// A world configured by `config`, with `answer-batch` on its `PATH`, and one ticket each of
 /// `A` and `B` carrying one person's comment: `(world, [(item, comment id)])`.
 pub fn answering_world(config: &str) -> (World, Vec<(String, String)>) {
-    let mut world = World::new(&[DESTINATION], config);
+    filed_and_commented(scripted(config))
+}
+
+/// A world configured by `config`, with `answer-batch` on its `PATH` and nothing filed.
+fn scripted(config: &str) -> World {
+    let world = World::new(&[DESTINATION], config);
     let root = world.shell_root();
     // The answering agent, as a shell script: it records the call, fails where `fail-<batch>`
-    // exists, and otherwise answers the one comment its feedback file quotes as that file says.
+    // exists, and otherwise answers the one comment its feedback file quotes as that file says
+    // — writing the account but posting no reply where `noreply-<batch>` exists.
     world.script(
         "answer-batch",
         &format!(
             r#"present=absent; [ -f "$2" ] && present=present
 printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$present" >> {root}/calls.log
 if [ -f "{root}/fail-$1" ]; then echo "the answering dispatch of $1 failed" >&2; exit 3; fi
+noreply=; [ -f "{root}/noreply-$1" ] && noreply=yes
 issue=$(sed -n 's/^<!-- orchestrator:follow-up-quoted issue="\([^"]*\)".*/\1/p' "$2" | head -n 1)
 id=$(sed -n 's/^<!-- orchestrator:follow-up-quoted issue="[^"]*" comment="\([^"]*\)".*/\1/p' "$2" | head -n 1)
 opening=$(sed -n 's/^- Reply opening: `\(.*\)`$/\1/p' "$2" | head -n 1)
 marker=$(sed -n 's/^- Marker if it does not: `\(.*\)`$/\1/p' "$2" | head -n 1)
 at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-printf '\n<!-- onetaskgraph:comment id="%s-reply" author="follow-up-agent" created_at="%s" updated_at="%s" -->\n### follow-up-agent — %s\n\n%s\n\nThe ticket stands as written.\n\n%s\n\n<!-- /onetaskgraph:comment -->\n' "$id" "$at" "$at" "$at" "$opening" "$marker" >> "{root}/{DESTINATION}-root/tasks/${{issue#*:}}.md"
 stem=$(basename "$2" .md)
-printf '{{"schema": 3, "run": "%s", "feedback": "%s.md", "responses": [{{"comment": "%s", "issue": "%s", "action": "Read the ticket against the comment.", "reply": "%s-reply", "reply_url": null, "reply_fallback": null, "verdict": "does-not-confirm"}}]}}\n' "$1" "$stem" "$id" "$issue" "$id" > "$(dirname "$2")/$stem.responses.json""#
+[ -n "$noreply" ] || printf '\n<!-- onetaskgraph:comment id="%s-reply-%s" author="follow-up-agent" created_at="%s" updated_at="%s" -->\n### follow-up-agent — %s\n\n%s\n\nThe ticket stands as written.\n\n%s\n\n<!-- /onetaskgraph:comment -->\n' "$id" "$stem" "$at" "$at" "$at" "$opening" "$marker" >> "{root}/{DESTINATION}-root/tasks/${{issue#*:}}.md"
+printf '{{"schema": 3, "run": "%s", "feedback": "%s.md", "responses": [{{"comment": "%s", "issue": "%s", "action": "Read the ticket against the comment.", "reply": "%s-reply-%s", "reply_url": null, "reply_fallback": null, "verdict": "does-not-confirm"}}]}}\n' "$1" "$stem" "$id" "$issue" "$id" "$stem" > "$(dirname "$2")/$stem.responses.json""#
         ),
     );
+    world
+}
+
+/// `world` with one ticket each of `A` and `B` filed, each carrying one person's comment.
+fn filed_and_commented(mut world: World) -> (World, Vec<(String, String)>) {
     let a = file(&mut world, A, &["layout-save-reads-size-twice"]);
     let b = file(&mut world, B, &["export-drops-unicode"]);
     let commented = vec![
@@ -407,4 +425,437 @@ fn without_a_launch_command_it_is_refused_before_anything_is_gathered() {
     }
     assert_eq!(snapshots(&world), 0, "no snapshot was taken");
     assert!(calls(&world.root).is_empty());
+}
+
+/// A ticket on the destination whose record names this host and `batch` as its owning run, and
+/// nothing on this host recording it — filed before onefollowup kept local records, or from
+/// another clone: its qualified id.
+fn board_only_ticket(world: &World, id: &str, batch: &str, cause: &str) -> String {
+    world.item(
+        DESTINATION,
+        id,
+        &filed_item(
+            &format!("widgets: the {} fails", cause.replace('-', " ")),
+            batch,
+            cause,
+            &json!({}),
+            "medium",
+        ),
+        &filed_body(cause),
+    );
+    format!("{DESTINATION}:{id}")
+}
+
+/// Every unanswered comment `printed` names, by its id, with its reason.
+fn unanswered(printed: &Value) -> BTreeMap<String, String> {
+    printed["unanswered"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|one| {
+            (
+                one["comment"].as_str().unwrap_or_default().to_owned(),
+                one["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The destination's watermark, as stored.
+fn since(world: &World) -> String {
+    watermark(world, DESTINATION).expect("a watermark")["since"]
+        .as_str()
+        .expect("an instant")
+        .to_owned()
+}
+
+/// Store `since` as the destination's watermark, as an earlier pass left it.
+fn store_watermark(world: &World, since: &str) {
+    let path = world
+        .work()
+        .join(format!("feedback/.watermark-{DESTINATION}.json"));
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+    std::fs::write(
+        path,
+        format!(
+            "{{\n  \"schema\": 1,\n  \"board\": \"{DESTINATION}\",\n  \"since\": \"{since}\",\n  \"queried_at\": \"{since}\"\n}}\n"
+        ),
+    )
+    .expect("the watermark");
+}
+
+/// Every file and directory under `root`, each file with its bytes.
+fn tree(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(directory) = open.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .expect("a directory")
+            .flatten()
+        {
+            let path = entry.path();
+            let name = path.display().to_string();
+            if path.is_dir() {
+                found.insert(name, None);
+                open.push(path);
+            } else {
+                found.insert(name, std::fs::read(&path).ok());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_ticket_only_the_board_records_is_answered_from_its_listed_record() {
+    let mut world = scripted(CONFIG);
+    let item = board_only_ticket(&world, "board-only", LEGACY, "legacy-cause");
+    comment(
+        &world,
+        &item,
+        "20261101T100000Z-1",
+        "alice",
+        "2026-11-01T10:00:00Z",
+        "Does this still fail on 2.3?",
+    );
+    assert!(
+        !world.work().join(format!("tasks/{LEGACY}")).exists()
+            && !world
+                .work()
+                .join(format!("receipts/{LEGACY}.jsonl"))
+                .exists(),
+        "nothing on this host records the batch"
+    );
+
+    let answered = world.ok("answer", &["comments", "answer"], "");
+    assert!(unanswered(&answered).is_empty(), "{answered}");
+    assert_eq!(
+        answered["failed"].as_array().map_or(0, Vec::len),
+        0,
+        "{answered}"
+    );
+    let settled = &answered["settled"]["settled"];
+    assert_eq!(settled[0]["batch"], LEGACY, "{answered}");
+    assert_eq!(
+        settled[0]["verified"], 1,
+        "the reply was verified: {answered}"
+    );
+    assert_eq!(replies_to(&world, &item, "20261101T100000Z-1"), 1);
+    let launched = calls(&world.root);
+    assert_eq!(launched.len(), 1, "the record's owning run answered");
+    assert_eq!(launched[0].batch, LEGACY);
+
+    // The answering agent's ticket file and the snapshot's last-written file hold the listed
+    // ticket: its title and its content.
+    let tickets: Vec<String> =
+        std::fs::read_dir(world.work().join(format!("tasks/{LEGACY}/tickets")))
+            .expect("the batch's tickets")
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).expect("a ticket"))
+            .collect();
+    assert_eq!(tickets.len(), 1, "{tickets:?}");
+    for text in [
+        &tickets[0],
+        &std::fs::read_dir(
+            Path::new(answered["snapshot"].as_str().expect("a snapshot")).join("last-written"),
+        )
+        .expect("last-written")
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).expect("a file"))
+        .collect::<String>(),
+    ] {
+        assert!(text.contains("widgets: the legacy cause fails"), "{text}");
+        assert!(text.contains("## Root cause\n\nlegacy-cause"), "{text}");
+    }
+    assert!(
+        tickets[0].contains("\"root_cause\":\"legacy-cause\""),
+        "{}",
+        tickets[0]
+    );
+}
+
+#[test]
+fn every_comment_no_verified_reply_answers_is_named_and_listed_again() {
+    let (mut world, commented) = answering_world(CONFIG);
+    let c = file(&mut world, C, &["toolbar-flickers"]);
+    comment(
+        &world,
+        &c[0],
+        "20261101T101000Z-1",
+        "erin",
+        "2026-11-01T10:10:00Z",
+        "Which toolbar?",
+    );
+    let unowned = board_only_ticket(&world, "unowned", "not a batch!", "unowned-cause");
+    comment(
+        &world,
+        &unowned,
+        "20261101T100500Z-1",
+        "frank",
+        "2026-11-01T10:05:00Z",
+        "Who owns this?",
+    );
+    // Neither a bot's comment nor one carrying a onefollowup marker is ever reported.
+    let a = &commented[0].0;
+    comment(
+        &world,
+        a,
+        "20261101T103000Z-1",
+        "renovate[bot]",
+        "2026-11-01T10:30:00Z",
+        "Bumped a dependency.",
+    );
+    comment(
+        &world,
+        a,
+        "20261101T104000Z-1",
+        "dave",
+        "2026-11-01T10:40:00Z",
+        "Additional evidence.\n\n<!-- orchestrator:follow-up-comment run=\"nightly-2026-10-01\" root_cause=\"elsewhere\" -->",
+    );
+    std::fs::write(world.root.join(format!("fail-{B}")), "").expect("B fails");
+    std::fs::write(world.root.join(format!("noreply-{C}")), "").expect("C posts no reply");
+
+    let (printed, refused) = world.fails_printing(1, &["comments", "answer"], "");
+    let named = unanswered(&printed);
+    assert_eq!(
+        named.keys().cloned().collect::<Vec<_>>(),
+        [
+            "20261101T100500Z-1",
+            "20261101T101000Z-1",
+            "20261101T102000Z-1"
+        ],
+        "the gathering's exclusion, the failed launch and the unverified reply: {printed}"
+    );
+    assert!(
+        named["20261101T100500Z-1"].contains("batch_id_pattern"),
+        "{named:?}"
+    );
+    assert!(
+        named["20261101T102000Z-1"].contains("answering command failed"),
+        "{named:?}"
+    );
+    assert!(!named["20261101T101000Z-1"].is_empty(), "{named:?}");
+    for id in named.keys() {
+        assert!(
+            refused.contains(&format!("unanswered: comment {id}")),
+            "{refused}"
+        );
+    }
+    assert_eq!(replies_to(&world, a, &commented[0].1), 1, "A answered");
+    assert_eq!(
+        since(&world),
+        "2026-11-01T10:05:00Z",
+        "held at the earliest unanswered"
+    );
+
+    // The next pass lists each again — the one changed at the stored watermark too — and
+    // answers all but the one no batch owns.
+    std::fs::remove_file(world.root.join(format!("fail-{B}"))).expect("B fixed");
+    std::fs::remove_file(world.root.join(format!("noreply-{C}"))).expect("C fixed");
+    let (again, _) = world.fails_printing(1, &["comments", "answer"], "");
+    assert_eq!(
+        unanswered(&again).keys().cloned().collect::<Vec<_>>(),
+        ["20261101T100500Z-1"],
+        "{again}"
+    );
+    assert_eq!(replies_to(&world, &commented[1].0, &commented[1].1), 1);
+    assert_eq!(replies_to(&world, &c[0], "20261101T101000Z-1"), 1);
+    assert_eq!(
+        replies_to(&world, a, &commented[0].1),
+        1,
+        "A is not answered twice"
+    );
+    assert_eq!(since(&world), "2026-11-01T10:05:00Z");
+}
+
+#[test]
+fn an_edited_comment_is_answered_again_and_holds_the_watermark_at_its_whole_second() {
+    let (mut world, commented) = answering_world(CONFIG);
+    world.ok("answer", &["comments", "answer"], "");
+    let first = since(&world);
+    let stored = chrono::DateTime::parse_from_rfc3339(&first).expect("an instant");
+    // A person edits A's answered comment, its last change at a fractional second past the
+    // stored watermark; the next pass runs once that instant is behind the listing.
+    let edited = stored + chrono::TimeDelta::milliseconds(1750);
+    let spelled = edited.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    while chrono::Utc::now() < edited + chrono::TimeDelta::seconds(1) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (a, id) = &commented[0];
+    let path = item_path(&world, a);
+    let text = std::fs::read_to_string(&path).expect("the item");
+    let text = text
+        .replace(
+            &format!("id=\"{id}\" author=\"alice\" created_at=\"2026-11-01T10:00:00Z\" updated_at=\"2026-11-01T10:00:00Z\""),
+            &format!("id=\"{id}\" author=\"alice\" created_at=\"2026-11-01T10:00:00Z\" updated_at=\"{spelled}\""),
+        )
+        .replace(
+            "Is this still happening after the 2.3 release?",
+            "Is this still happening after the 2.4 release?",
+        );
+    std::fs::write(&path, text).expect("edited");
+    std::fs::write(world.root.join(format!("fail-{A}")), "").expect("A fails");
+
+    let (printed, _) = world.fails_printing(1, &["comments", "answer"], "");
+    let named = unanswered(&printed);
+    assert_eq!(named.keys().collect::<Vec<_>>(), [id], "{printed}");
+    let whole = edited.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    assert_eq!(
+        since(&world),
+        whole,
+        "rounded down to its whole second, so it is relisted"
+    );
+    assert!(whole.as_str() > first.as_str(), "{whole} after {first}");
+
+    std::fs::remove_file(world.root.join(format!("fail-{A}"))).expect("A fixed");
+    let answered = world.ok("answer", &["comments", "answer"], "");
+    assert!(unanswered(&answered).is_empty(), "{answered}");
+    assert_eq!(replies_to(&world, a, id), 2, "the edited text was answered");
+    assert!(item_text(&world, a).contains("2.4 release"));
+}
+
+#[test]
+fn since_answers_comments_behind_the_watermark_and_a_failure_moves_it_back() {
+    let (mut world, commented) = answering_world(CONFIG);
+    store_watermark(&world, "2026-11-01T10:30:00Z");
+    for args in [
+        &[
+            "comments",
+            "gather",
+            "--since",
+            "2026-11-01T00:00:00Z",
+            "--item",
+            &commented[0].0,
+        ][..],
+        &[
+            "comments",
+            "gather",
+            "--since",
+            "2026-11-01T00:00:00Z",
+            "--batch",
+            A,
+        ],
+    ] {
+        let refused = world.fails(2, args, "");
+        assert!(
+            refused.contains("give `--since` without `--item` or `--batch`"),
+            "{refused}"
+        );
+    }
+    assert_eq!(snapshots(&world), 0, "nothing was gathered");
+
+    // Both comments sit behind the watermark; `--since` answers them, and the watermark moves
+    // no earlier than it stood.
+    let answered = world.ok(
+        "answer",
+        &["comments", "answer", "--since", "2026-11-01T00:00:00Z"],
+        "",
+    );
+    assert!(unanswered(&answered).is_empty(), "{answered}");
+    for (item, id) in &commented {
+        assert_eq!(replies_to(&world, item, id), 1, "{id}");
+    }
+    assert!(
+        since(&world).as_str() >= "2026-11-01T10:30:00Z",
+        "{}",
+        since(&world)
+    );
+
+    // A later comment behind the watermark whose batch fails moves it back to that comment.
+    let (a, _) = &commented[0];
+    comment(
+        &world,
+        a,
+        "20261101T110000Z-1",
+        "alice",
+        "2026-11-01T11:00:00Z",
+        "And on 2.4?",
+    );
+    std::fs::write(world.root.join(format!("fail-{A}")), "").expect("A fails");
+    let (printed, _) = world.fails_printing(
+        1,
+        &["comments", "answer", "--since", "2026-11-01T10:50:00Z"],
+        "",
+    );
+    assert_eq!(
+        unanswered(&printed).keys().cloned().collect::<Vec<_>>(),
+        ["20261101T110000Z-1"],
+        "{printed}"
+    );
+    assert_eq!(since(&world), "2026-11-01T11:00:00Z");
+
+    // The next ordinary pass lists it again and answers it.
+    std::fs::remove_file(world.root.join(format!("fail-{A}"))).expect("A fixed");
+    let answered = world.ok("answer", &["comments", "answer"], "");
+    assert!(unanswered(&answered).is_empty(), "{answered}");
+    assert_eq!(replies_to(&world, a, "20261101T110000Z-1"), 1);
+}
+
+#[test]
+fn an_answer_dry_run_writes_no_file_and_names_what_a_pass_would_do() {
+    let (mut world, commented) = answering_world(CONFIG);
+    let temporary = world.root.join("tmp");
+    std::fs::create_dir_all(&temporary).expect("a temporary directory");
+    world
+        .variables
+        .push(("TMPDIR".to_owned(), temporary.display().to_string()));
+    comment(
+        &world,
+        &commented[0].0,
+        "20261101T103000Z-1",
+        "renovate[bot]",
+        "2026-11-01T10:30:00Z",
+        "Bumped a dependency.",
+    );
+    let unowned = board_only_ticket(&world, "unowned", "not a batch!", "unowned-cause");
+    comment(
+        &world,
+        &unowned,
+        "20261101T100500Z-1",
+        "frank",
+        "2026-11-01T10:05:00Z",
+        "Who owns this?",
+    );
+
+    let before = tree(&world.root);
+    let printed = world.ok("answer", &["comments", "answer", "--dry-run"], "");
+    assert_eq!(
+        tree(&world.root),
+        before,
+        "no file, directory or temporary file changed"
+    );
+    assert_eq!(printed["snapshot"], Value::Null, "{printed}");
+    assert!(calls(&world.root).is_empty(), "nothing was launched");
+    for (batch, (item, id)) in [A, B].iter().zip(&commented) {
+        let chosen = printed["selection"][batch]
+            .as_array()
+            .expect("a batch's selection");
+        assert_eq!(chosen.len(), 1, "{printed}");
+        assert_eq!(chosen[0]["item"], item.as_str(), "{printed}");
+        assert_eq!(chosen[0]["comment"], id.as_str(), "{printed}");
+    }
+    // Each comment left out, with why: the bot's exempt, the unowned one unanswered too.
+    let excluded: BTreeMap<String, String> = printed["excluded"]
+        .as_array()
+        .expect("excluded")
+        .iter()
+        .map(|one| {
+            (
+                one["comment"].as_str().unwrap_or_default().to_owned(),
+                one["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(excluded.len(), 2, "{printed}");
+    assert_eq!(excluded["20261101T103000Z-1"], "bot author renovate[bot]");
+    assert!(
+        excluded["20261101T100500Z-1"].contains("batch_id_pattern"),
+        "{printed}"
+    );
+    assert_eq!(
+        unanswered(&printed).keys().cloned().collect::<Vec<_>>(),
+        ["20261101T100500Z-1"],
+        "{printed}"
+    );
 }

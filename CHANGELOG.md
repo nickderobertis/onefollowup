@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/nickderobertis/onefollowup/compare/v0.17.0...v0.18.0) - 2026-12-04
+
+### Added
+
+- *(comments)* [**breaking**] own each ticket by its board Host and Owning runs fields, and name every unanswered person's comment ([#119](https://github.com/nickderobertis/onefollowup/pull/119))
+
 ## [0.17.0](https://github.com/nickderobertis/onefollowup/compare/v0.16.0...v0.17.0) - 2026-11-30
 
 ### Added

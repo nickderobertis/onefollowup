@@ -62,6 +62,7 @@ mod snapshot;
 mod snapshots;
 mod stuck_batches;
 mod takeover_lag;
+mod takeover_writes;
 mod telemetry;
 mod template_data;
 mod template_refusals;

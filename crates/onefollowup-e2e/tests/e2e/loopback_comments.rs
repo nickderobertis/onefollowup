@@ -57,9 +57,9 @@ pub struct Item {
     /// Its whole body: visible text and the onetaskgraph metadata slot.
     pub body: String,
     pub open: bool,
-    /// Its Status option.
+    /// Its Status option, empty while it holds none.
     pub status: String,
-    /// Its Priority option.
+    /// Its Priority option, empty while it holds none.
     pub priority: String,
     /// The Host field's text, `None` when it holds nothing.
     pub host: Option<String>,
@@ -68,6 +68,10 @@ pub struct Item {
     /// What the board's field index holds for the Host field, where it lags the field: the
     /// filter answers this rather than [`Self::host`] until it catches up.
     pub indexed_host: Option<Option<String>>,
+    /// The `onetaskgraph.origin` field's text: the drafts-source item a copy created it from.
+    pub origin: Option<String>,
+    /// The issue it is a sub-issue of: a ticket a copy filed, its batch's project issue.
+    pub parent: Option<String>,
     pub comments: Vec<Comment>,
     pub updated_at: DateTime<Utc>,
 }
@@ -94,6 +98,19 @@ impl Item {
             None => self.host.as_deref(),
         }
     }
+}
+
+/// Lower-case words joined by single spaces, wrapped in spaces: what a word-start match reads.
+fn normalized(text: &str) -> String {
+    let mut out = String::from(" ");
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+    {
+        out.push_str(&word.to_lowercase());
+        out.push(' ');
+    }
+    out
 }
 
 /// The metadata in `body`'s slot, or `null`.
@@ -147,6 +164,7 @@ const HOST_FIELD: &str = "F_host";
 const RUNS_FIELD: &str = "F_runs";
 const ORIGIN_FIELD: &str = "F_origin";
 const PRIORITY_FIELD: &str = "F_priority";
+const STATUS_FIELD: &str = "F_status";
 
 /// The board's `Priority` field, the options a source's `priority_mapping` lands on by default.
 fn priority_field() -> Value {
@@ -159,7 +177,7 @@ fn priority_field() -> Value {
 }
 
 fn status_field() -> Value {
-    json!({"__typename": "ProjectV2SingleSelectField", "id": "F_status", "name": "Status", "options": [
+    json!({"__typename": "ProjectV2SingleSelectField", "id": STATUS_FIELD, "name": "Status", "options": [
         {"id": "O_backlog", "name": "Backlog"},
         {"id": "O_todo", "name": "Todo"},
         {"id": "O_progress", "name": "In Progress"},
@@ -253,16 +271,20 @@ impl Ledger {
 
     /// The field values of `item`, as `board_item_values!` selects them.
     fn values(item: &Item) -> Value {
-        let mut values = vec![
-            json!({
+        let mut values = Vec::new();
+        if !item.status.is_empty() {
+            values.push(json!({
                 "name": item.status,
                 "field": {"id": "F_status", "name": "Status", "options": status_field()["options"].clone()},
-            }),
-            json!({"name": item.priority, "field": priority_field()}),
-        ];
+            }));
+        }
+        if !item.priority.is_empty() {
+            values.push(json!({"name": item.priority, "field": priority_field()}));
+        }
         for (id, name, text) in [
             (HOST_FIELD, "Host", &item.host),
             (RUNS_FIELD, "Owning runs", &item.runs),
+            (ORIGIN_FIELD, "onetaskgraph.origin", &item.origin),
         ] {
             if let Some(text) = text {
                 values.push(json!({"text": text, "field": {"id": id, "name": name}}));
@@ -308,8 +330,8 @@ impl Ledger {
             "state": if item.open { "OPEN" } else { "CLOSED" },
             "stateReason": if item.open { Value::Null } else { json!("COMPLETED") },
             "repository": {"nameWithOwner": self.repository},
-            "parent": null,
-            "subIssuesSummary": {"total": 0},
+            "parent": item.parent.as_ref().map(|id| json!({"id": id})),
+            "subIssuesSummary": {"total": self.items.iter().filter(|one| one.parent.as_ref() == Some(&item.id)).count()},
             "commentCount": {"totalCount": item.comments.len()},
             "relationshipEvents": {"totalCount": 0},
             "labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
@@ -394,6 +416,55 @@ impl Ledger {
         found
     }
 
+    /// The issues one batched search slot's `search` finds, newest first: each quoted phrase or
+    /// bare word in the fields `in:` names (title and visible body by default), matched at a
+    /// word start, case-insensitively, as GitHub's index matches one.
+    fn matched(&self, search: &str) -> Vec<&Item> {
+        let (mut title, mut body, mut open_only) = (true, true, false);
+        let mut phrases: Vec<String> = Vec::new();
+        let mut rest = search;
+        while let Some(at) = rest.find('"') {
+            let end = rest[at + 1..]
+                .find('"')
+                .map_or(rest.len(), |end| at + 1 + end);
+            phrases.push(normalized(&rest[at + 1..end]).trim_end().to_owned());
+            rest = if end < rest.len() {
+                &rest[end + 1..]
+            } else {
+                ""
+            };
+        }
+        let bare = search
+            .split('"')
+            .step_by(2)
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>();
+        for word in bare {
+            if let Some(fields) = word.strip_prefix("in:") {
+                title = fields.split(',').any(|field| field == "title");
+                body = fields.split(',').any(|field| field == "body");
+            } else if word == "is:open" || word == "state:open" {
+                open_only = true;
+            } else if !(word.starts_with("project:") || word == "is:issue") {
+                phrases.push(normalized(word).trim_end().to_owned());
+            }
+        }
+        let mut found: Vec<&Item> = self
+            .items
+            .iter()
+            .filter(|item| !open_only || item.open)
+            .filter(|item| {
+                let (in_title, in_body) = (normalized(&item.title), normalized(item.visible()));
+                phrases.iter().all(|phrase| {
+                    (title && in_title.contains(phrase.as_str()))
+                        || (body && in_body.contains(phrase.as_str()))
+                })
+            })
+            .collect();
+        found.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        found
+    }
+
     fn find(&self, id: &str) -> Option<&Item> {
         self.items.iter().find(|item| item.id == id)
     }
@@ -433,9 +504,14 @@ impl Ledger {
         let item_id = input["itemId"].as_str().unwrap_or_default().to_owned();
         let issue = item_id.strip_prefix("PVTI_").unwrap_or(&item_id).to_owned();
         let field = input["fieldId"].as_str().unwrap_or_default();
-        if field == PRIORITY_FIELD {
+        if field == PRIORITY_FIELD || field == STATUS_FIELD {
+            let (options, what) = if field == PRIORITY_FIELD {
+                (priority_field(), "Priority")
+            } else {
+                (status_field(), "Status")
+            };
             let option = input["value"]["singleSelectOptionId"].as_str();
-            let name = priority_field()["options"]
+            let name = options["options"]
                 .as_array()
                 .and_then(|options| {
                     options
@@ -443,14 +519,18 @@ impl Ledger {
                         .find(|one| one["id"].as_str() == option)
                         .and_then(|one| one["name"].as_str())
                 })
-                .unwrap_or_else(|| panic!("a Priority option: {input}"))
+                .unwrap_or_else(|| panic!("a {what} option: {input}"))
                 .to_owned();
             let item = self.item_mut(&issue);
-            item.priority.clone_from(&name);
+            if field == PRIORITY_FIELD {
+                item.priority.clone_from(&name);
+            } else {
+                item.status.clone_from(&name);
+            }
             item.updated_at = now;
             self.writes.push(Write {
                 issue,
-                what: "Priority".to_owned(),
+                what: what.to_owned(),
                 text: name,
             });
             return json!({"projectV2Item": {"id": item_id}});
@@ -478,7 +558,7 @@ impl Ledger {
                 item.indexed_host = None;
             }
             RUNS_FIELD => item.runs.clone_from(&text),
-            _ => {}
+            _ => item.origin.clone_from(&text),
         }
         item.updated_at = now;
         self.writes.push(Write {
@@ -487,6 +567,50 @@ impl Ledger {
             text: text.unwrap_or_default(),
         });
         json!({"projectV2Item": {"id": item_id}})
+    }
+
+    /// Create the issue one `CreateIssueInput` gives, on the board, `now`: answers its
+    /// `createIssue` payload. It holds no field value until a write gives it one.
+    fn create_issue(&mut self, input: &Value, now: DateTime<Utc>) -> Value {
+        assert_eq!(
+            input["repositoryId"].as_str(),
+            Some(format!("R_{}", self.repository).as_str()),
+            "an issue created in another repository: {input}"
+        );
+        assert_eq!(
+            input["projectV2Ids"],
+            json!([self.project_id()]),
+            "an issue created off the board: {input}"
+        );
+        let number = self.items.iter().map(|item| item.number).max().unwrap_or(0) + 1;
+        let item = Item {
+            id: format!("I_{number}"),
+            number,
+            title: input["title"].as_str().unwrap_or_default().to_owned(),
+            body: input["body"].as_str().unwrap_or_default().to_owned(),
+            open: true,
+            status: String::new(),
+            priority: String::new(),
+            host: None,
+            runs: None,
+            indexed_host: None,
+            origin: None,
+            parent: input["parentIssueId"].as_str().map(str::to_owned),
+            comments: Vec::new(),
+            updated_at: now,
+        };
+        self.writes.push(Write {
+            issue: item.id.clone(),
+            what: "created".to_owned(),
+            text: item.body.clone(),
+        });
+        let answer = json!({"issue": {
+            "id": item.id,
+            "number": number,
+            "url": format!("https://github.com/{}/issues/{number}", self.repository),
+        }});
+        self.items.push(item);
+        answer
     }
 
     /// Rewrite the title and body one `UpdateIssueInput` gives.
@@ -564,6 +688,91 @@ impl Ledger {
                     .map_or(0, Vec::len) as u64;
                 json!({"fieldItems": answer})
             }
+            // What a create reads first: the board's fields and the repository's node id.
+            "CREATION_CONTEXT" => {
+                assert_eq!(
+                    format!(
+                        "{}/{}",
+                        variables["repositoryOwner"].as_str().unwrap_or_default(),
+                        variables["repositoryName"].as_str().unwrap_or_default()
+                    ),
+                    self.repository,
+                    "a create in another repository"
+                );
+                json!({
+                    "boardFields": {"projectV2": {"id": self.project_id(), "fields": fields()}},
+                    "repository": {"id": format!("R_{}", self.repository), "nameWithOwner": self.repository},
+                })
+            }
+            // Where a batch's earlier copies landed: the board's items whose origin field holds
+            // the origin, by the board's own field filter; the body search adds none.
+            "ORIGIN_LOOKUP" => {
+                let filter = variables["filter"].as_str().unwrap_or_default();
+                let origin = filter
+                    .strip_prefix("onetaskgraph.origin:\"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .unwrap_or_else(|| panic!("an origin filter: {filter}"));
+                let items: Vec<Value> = self
+                    .items
+                    .iter()
+                    .filter(|item| item.origin.as_deref() == Some(origin))
+                    .map(|item| self.board_item(item))
+                    .collect();
+                rows = items.len() as u64;
+                json!({
+                    "originItems": {"projectV2": {"items": {
+                        "nodes": items,
+                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    }}},
+                    "search": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
+                })
+            }
+            "REPOSITORY" => {
+                json!({"repository": {"id": format!("R_{}", self.repository), "nameWithOwner": self.repository}})
+            }
+            "CREATE_ISSUE" => json!({"createIssue": self.create_issue(&variables["input"], now)}),
+            "CREATE_ISSUES" => {
+                let mut result = serde_json::Map::new();
+                for (alias, input) in sent(
+                    "create",
+                    "send",
+                    onetaskgraph_github_projects::MUTATION_BATCH,
+                ) {
+                    result.insert(alias, self.create_issue(&input, now));
+                }
+                Value::Object(result)
+            }
+            // The board items each created issue is on, with each one's Status.
+            "CREATED_BOARD_ITEMS" => {
+                let mut result = serde_json::Map::new();
+                for slot in 0..onetaskgraph_github_projects::COPY_DETAIL_BATCH {
+                    if variables[format!("read{slot}")] != true {
+                        continue;
+                    }
+                    let id = variables[format!("id{slot}")].as_str().unwrap_or_default();
+                    let node = self.find(id).map(|item| {
+                        let status =
+                            (!item.status.is_empty()).then(|| json!({"name": item.status}));
+                        json!({"id": item.id, "projectItems": {"nodes": [{
+                            "id": format!("PVTI_{}", item.id),
+                            "project": {"id": self.project_id()},
+                            "status": status,
+                        }]}})
+                    });
+                    rows += u64::from(node.is_some());
+                    result.insert(format!("i{slot}"), node.unwrap_or(Value::Null));
+                }
+                Value::Object(result)
+            }
+            "WRITE_FIELD_VALUES" => {
+                let mut result = serde_json::Map::new();
+                for (alias, input) in
+                    sent("field", "send", onetaskgraph_github_projects::WRITE_BATCH)
+                {
+                    result.insert(alias, self.write_field(&input, now, false));
+                }
+                Value::Object(result)
+            }
             "BOARD_FIELDS" => {
                 json!({"boardFields": {"projectV2": {"id": self.project_id(), "fields": fields()}}})
             }
@@ -578,6 +787,84 @@ impl Ledger {
                 let page = paged(found, &variables["first"], &variables["after"]);
                 rows = page["nodes"].as_array().map_or(0, Vec::len) as u64;
                 json!({"search": page})
+            }
+            // A prepare's batched find: each asked slot's page of rows, scalar fields alone.
+            "SEARCH_BATCH" => {
+                let mut result = serde_json::Map::new();
+                for slot in 0..onetaskgraph_github_projects::SEARCH_BATCH {
+                    if variables[format!("ask{slot}")] != true {
+                        continue;
+                    }
+                    let search = variables[format!("search{slot}")]
+                        .as_str()
+                        .unwrap_or_default();
+                    searches.push(search.to_owned());
+                    let found: Vec<Value> = self
+                        .matched(search)
+                        .into_iter()
+                        .map(|item| {
+                            json!({
+                                "__typename": "Issue",
+                                "id": item.id,
+                                "number": item.number,
+                                "title": item.title,
+                                "state": if item.open { "OPEN" } else { "CLOSED" },
+                                "updatedAt": spelled(&item.updated_at),
+                                "repository": {"nameWithOwner": self.repository},
+                            })
+                        })
+                        .collect();
+                    let page = paged(
+                        found,
+                        &variables[format!("first{slot}")],
+                        &variables[format!("after{slot}")],
+                    );
+                    rows += page["nodes"].as_array().map_or(0, Vec::len) as u64;
+                    result.insert(format!("s{slot}"), page);
+                }
+                // Each origin lookup's board half: the items whose origin field holds it.
+                for slot in 0..onetaskgraph_github_projects::SEARCH_BATCH_ORIGINS {
+                    if variables[format!("origin{slot}")] != true {
+                        continue;
+                    }
+                    let filter = variables[format!("filter{slot}")]
+                        .as_str()
+                        .unwrap_or_default();
+                    let origin = filter
+                        .strip_prefix("onetaskgraph.origin:\"")
+                        .and_then(|rest| rest.strip_suffix('"'))
+                        .unwrap_or_else(|| panic!("an origin filter: {filter}"));
+                    let nodes: Vec<Value> = self
+                        .items
+                        .iter()
+                        .filter(|item| item.origin.as_deref() == Some(origin))
+                        .map(|item| json!({"id": format!("PVTI_{}", item.id), "content": {"__typename": "Issue", "id": item.id}}))
+                        .collect();
+                    rows += nodes.len() as u64;
+                    result.insert(
+                        format!("o{slot}"),
+                        json!({"projectV2": {"items": {
+                            "nodes": nodes,
+                            "pageInfo": {"hasNextPage": false, "endCursor": null},
+                        }}}),
+                    );
+                }
+                Value::Object(result)
+            }
+            // Each issue's relations: no sub-issues.
+            "ISSUE_RELATIONS" => {
+                let mut result = serde_json::Map::new();
+                for slot in 0..onetaskgraph_github_projects::DETAIL_BATCH {
+                    let id = variables[format!("id{slot}")].as_str().unwrap_or_default();
+                    let node = self.find(id).map(|item| {
+                        let mut node = self.node(item);
+                        node["subIssues"] =
+                            json!({"nodes": [], "pageInfo": {"hasNextPage": false}});
+                        node
+                    });
+                    result.insert(format!("i{slot}"), node.unwrap_or(Value::Null));
+                }
+                Value::Object(result)
             }
             "ISSUE_COMMENTS" => {
                 let id = variables["id"].as_str().unwrap_or_default();
@@ -670,6 +957,58 @@ impl Ledger {
             "UPDATE_ISSUE_TOKEN" => {
                 let id = self.update_issue(&variables["input"], now);
                 json!({"updateIssue": {"issue": self.node(self.item(&id))}})
+            }
+            // Up to six field values and three clears of one item in one mutation, each sent
+            // where its `write…` flag is set.
+            "UPDATE_FIELDS" => {
+                let mut result = serde_json::Map::new();
+                for (input, flag, alias, clear) in [
+                    (
+                        "input",
+                        "writeFirst",
+                        "updateProjectV2ItemFieldValue",
+                        false,
+                    ),
+                    ("second", "writeSecond", "second", false),
+                    ("third", "writeThird", "third", false),
+                    ("fourth", "writeFourth", "fourth", false),
+                    ("fifth", "writeFifth", "fifth", false),
+                    ("sixth", "writeSixth", "sixth", false),
+                    ("clear", "writeClear", "cleared", true),
+                    ("clearSecond", "writeClearSecond", "clearedSecond", true),
+                    ("clearThird", "writeClearThird", "clearedThird", true),
+                ] {
+                    if variables[flag] == true {
+                        let item = self.write_field(&variables[input].clone(), now, clear);
+                        result.insert(
+                            alias.to_owned(),
+                            json!({"projectV2Item": {"id": item["projectV2Item"]["id"].clone()}}),
+                        );
+                    }
+                }
+                Value::Object(result)
+            }
+            // One field written on its own — a priority the batched write could not carry —
+            // answered as the item it wrote, its Priority read back when asked.
+            "UPDATE_FIELD" | "CLEAR_FIELD" => {
+                let clear = document == "CLEAR_FIELD";
+                let input = &variables["input"];
+                let mut item = self.write_field(input, now, clear);
+                if variables["readPriority"] == true {
+                    let issue = input["itemId"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("PVTI_"))
+                        .unwrap_or_default()
+                        .to_owned();
+                    item["projectV2Item"]["fieldValueByName"] =
+                        json!({"name": self.item(&issue).priority, "field": priority_field()});
+                }
+                let root = if clear {
+                    "clearProjectV2ItemFieldValue"
+                } else {
+                    "updateProjectV2ItemFieldValue"
+                };
+                json!({ root: item })
             }
             "UPDATE_FIELD_TOKEN" | "CLEAR_FIELD_TOKEN" => {
                 let clear = document == "CLEAR_FIELD_TOKEN";

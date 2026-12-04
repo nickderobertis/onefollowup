@@ -55,6 +55,8 @@ pub fn filed(root_cause: &str, host: &str, runs: &[&str]) -> (String, Value, Str
             .expect("a record"),
     )
     .expect("JSON");
+    // A filed ticket's record carries the estimate its board priority was written from.
+    record["priority_estimate"] = json!("medium");
     record["host"] = json!(host);
     record["owning_runs"] = json!(runs);
     (title, record, visible.trim_end().to_owned())
@@ -77,6 +79,8 @@ pub fn ticket(number: u64, root_cause: &str, host: &str, runs: &[&str], at: Date
         host: Some(host.to_owned()),
         runs: Some(lines(&runs_owned)),
         indexed_host: None,
+        origin: None,
+        parent: None,
         comments: Vec::new(),
         updated_at: at,
     }

@@ -322,8 +322,12 @@ impl LoopbackGitHub {
             .expect("a commenting loopback")
     }
 
-    /// Change the commenting loopback's board as a person or the index would.
-    pub fn edit_ledger(&self, change: impl FnOnce(&mut crate::loopback_comments::Ledger)) {
+    /// Change the commenting loopback's board as a person or the index would, answering what
+    /// `change` answers.
+    pub fn edit_ledger<R>(
+        &self,
+        change: impl FnOnce(&mut crate::loopback_comments::Ledger) -> R,
+    ) -> R {
         change(
             self.held
                 .lock()
@@ -331,7 +335,7 @@ impl LoopbackGitHub {
                 .commenting
                 .as_mut()
                 .expect("a commenting loopback"),
-        );
+        )
     }
 
     /// The same loopback, each window after the first lasting `seconds` rather than an hour.

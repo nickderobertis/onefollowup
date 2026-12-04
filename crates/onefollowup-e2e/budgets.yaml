@@ -74,7 +74,13 @@ budgets:
   # gathering listing, one settle read verifying the reply and one held update carrying the
   # ticket change and the withdrawal — 6, against 9 in the loop this replaces. 6 was approved
   # over a target of about 5, keeping both safeguards: reaching 5 would drop the search before
-  # filing or the reply's verification. About 60 seconds to report, as above.
+  # filing or the reply's verification. Re-based to 9 by the manager's ruling a3: board-field
+  # ownership adds three field-narrowed task listings, one operation per destination each —
+  # gather's discovery list, the only way to find a ticket reassigned here whose comments sit
+  # behind the watermark, and publish's and settle's write-time lists holding each write to the
+  # host its Host field names (ruling a2). None can fold into an existing read until
+  # onetaskgraph answers projected fields on task details; the follow-up drafted against
+  # onetaskgraph for that is what brings this back to 6. About 60 seconds to report, as above.
   # llmlint: ignore[budgets_track_product_owner_outcomes] The user set a target for store operations per ticket's life, held at a workload of its own: one ticket's life does not grow with the comments a pass gathers, so no pass's breakdown can stand in for it.
   - id: ticket-lifecycle-store-operations
     description: >-
@@ -90,7 +96,7 @@ budgets:
     command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
     unit: operations
     direction: max
-    threshold: 6
+    threshold: 9
   # One empty batch's snapshot, counted by tests/e2e/snapshot.rs. Basis, by arithmetic over
   # `snapshot`'s contract: on a batch with no drafts and no hook inputs it makes one drafts
   # search covering the batch and its aliases together, no destination read and no write — 1.

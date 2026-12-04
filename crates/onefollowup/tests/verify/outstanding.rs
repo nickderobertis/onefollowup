@@ -103,10 +103,24 @@ fn a_reply_settle_cannot_verify_is_pending_and_the_next_pass_answers_its_comment
         "",
     );
     assert_eq!(settled["needs_attention"], true, "{settled}");
-    assert_eq!(settled["watermark"], serde_json::Value::Null, "{settled}");
-    assert!(
-        watermark(&world, DESTINATION).is_none(),
-        "the watermark holds"
+    let unanswered: Vec<&str> = settled["unanswered"]
+        .as_array()
+        .expect("unanswered")
+        .iter()
+        .map(|one| one["comment"].as_str().expect("a comment"))
+        .collect();
+    assert_eq!(
+        unanswered,
+        ["20261101T101000Z-1", "20261101T102000Z-1"],
+        "each unverified reply's comment is named unanswered: {settled}"
+    );
+    assert_eq!(
+        settled["watermark"], "2026-11-01T10:10:00Z",
+        "the watermark holds at the earliest unanswered comment: {settled}"
+    );
+    assert_eq!(
+        watermark(&world, DESTINATION).expect("a watermark")["since"],
+        "2026-11-01T10:10:00Z"
     );
     let outstanding = pending(&world);
     let answered: Vec<&str> = outstanding
@@ -220,9 +234,10 @@ fn an_item_deleted_before_settle_is_pending_and_its_reply_outstanding() {
         "its reply is outstanding: {held:?}"
     );
     assert_eq!(replies_to(&world, &a[0], "20261101T100000Z-1"), 1);
-    assert!(
-        watermark(&world, DESTINATION).is_none(),
-        "the watermark holds"
+    assert_eq!(
+        watermark(&world, DESTINATION).expect("a watermark")["since"],
+        "2026-11-01T10:10:00Z",
+        "the watermark holds at the unanswered comment on the deleted item"
     );
     // The next pass keeps both entries: the item is still gone.
     let next = world.ok("gather", &["comments", "gather"], "");

@@ -23,8 +23,12 @@ use chrono::Utc;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
-use crate::api::{CommentsSettleArgs, CommentsSettled, SCHEMA_VERSION, SettledLaunch};
+use chrono::{DateTime, Timelike as _};
+
+use crate::api::{COMMENTS_SCHEMA_VERSION, CommentsSettleArgs, CommentsSettled, SettledLaunch};
 use crate::comments::check::{self, Account};
+use crate::comments::gather;
+use crate::comments::ownership::{self, Board};
 use crate::comments::{Pass, Snapshotted, instant, spelled};
 use crate::config::{PriorityModel, RelationStore, Rollup, Settings, StatusRole};
 use crate::error::Error;
@@ -33,10 +37,11 @@ use crate::formats::gathering::LastWritten;
 use crate::formats::markers;
 use crate::formats::outbox::Outbox;
 use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite, WritePart};
+use crate::formats::snapshot::Unanswered;
 use crate::formats::ticket::TicketRecord;
 use crate::formats::watermark::Watermark;
 use crate::formats::{Level, Versioned as _};
-use crate::store::{BatchAnswer, HeldUpdate, ReadItem, StoreItem};
+use crate::store::{BatchAnswer, HeldUpdate, Narrowing, ReadItem, StoreItem};
 use crate::verify::context::Batch;
 use crate::verify::decide::{self, priority_of};
 use crate::verify::ticket::{self, Estimated, level_word};
@@ -109,6 +114,8 @@ struct Planned {
 struct Settling<'a, 'b> {
     pass: &'a Pass<'b>,
     reads: BTreeMap<String, ReadItem>,
+    /// Each item whose Host field names this host, as the write-time listing read its fields.
+    boards: BTreeMap<String, Board>,
     now: String,
 }
 
@@ -146,11 +153,29 @@ impl Settling<'_, '_> {
 ///
 /// A snapshot never launched, a `--launched` naming another snapshot's feedback, the store's
 /// refusal of the read, or a working file that cannot be read or written.
+pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSettled, Error> {
+    settle(settings, args, &[])
+}
+
+/// Each batch, and the reason, whose comments a settle names unanswered because it settles no
+/// account of the batch: what `comments answer` passes for each batch whose command failed.
+pub type NotSettled = (String, String);
+
+/// Settle as [`run`] does, naming each comment of each batch of `failed` unanswered for its
+/// reason, and settling no account of it.
+///
+/// # Errors
+///
+/// As [`run`].
 #[allow(
     clippy::too_many_lines,
     reason = "one pass: hold the accounts, read once, verify, plan, write once, record"
 )]
-pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSettled, Error> {
+pub fn settle(
+    settings: &Settings,
+    args: CommentsSettleArgs,
+    failed: &[NotSettled],
+) -> Result<CommentsSettled, Error> {
     let pass = Pass::new(settings)?;
     let directory = pass.given(&args.snapshot);
     let snapshotted = Snapshotted::read(&directory)?;
@@ -164,6 +189,9 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
     let mut named: Vec<(String, PathBuf)> = Vec::new();
     if args.launched.is_empty() {
         for batch in snapshotted.snapshot.selection.keys() {
+            if failed.iter().any(|(one, _)| one == batch) {
+                continue;
+            }
             named.push((
                 batch.clone(),
                 pass.work.feedback_file(batch, &snapshotted.stamp),
@@ -193,7 +221,8 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
     let had_pending = held.is_some();
     let held = held.map(|pending| pending.entries).unwrap_or_default();
 
-    // The one read: every item a sound account quotes, and every item pending names.
+    // The one read: every item a sound account quotes, every item pending names, and every
+    // item under takeover.
     let mut ids: Vec<String> = Vec::new();
     for account in accounts.iter().filter(|account| account.sound()) {
         for one in &account.quoted {
@@ -207,21 +236,71 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
             ids.push(entry.item.clone());
         }
     }
+    for task in &snapshotted.gathering.takeovers {
+        if !ids.contains(&task.item) {
+            ids.push(task.item.clone());
+        }
+    }
     let store = pass.store()?;
     let reads: BTreeMap<String, ReadItem> = if ids.is_empty() {
         BTreeMap::new()
     } else {
         ids.iter().cloned().zip(store.read(&ids, true)?).collect()
     };
+    // Each destination's items whose Host field names this host, read now, before any write:
+    // no write goes to an item this listing does not hold as this host's.
+    let mut boards: BTreeMap<String, Board> = BTreeMap::new();
+    let mut written_sources: Vec<String> = ids.iter().map(|id| source_of(id)).collect();
+    written_sources.sort();
+    written_sources.dedup();
+    for source in written_sources
+        .iter()
+        .filter(|source| **source != pass.config.drafts_source)
+    {
+        for task in store.list_narrowed(source, &hosted(&pass))? {
+            boards.insert(task.item.clone(), Board::of(&task, &pass.record_key()));
+        }
+    }
     let settling = Settling {
         pass: &pass,
         reads,
+        boards,
         now: spelled(&Utc::now()),
     };
 
+    // Every comment no verified reply answers: the gathering's exclusions, each comment of a
+    // batch this settle settles no account of, and each of an unsound account's.
+    let mut unanswered: Vec<Unanswered> = snapshotted.snapshot.unanswered.clone();
+    let listed = |item: &str, comment: &str| snapshotted.listed(item, comment);
+    let mut name = |item: &str, comment: &str, reason: String| {
+        if let Some(listed) = listed(item, comment) {
+            unanswered.push(gather::unanswered(listed, reason));
+        }
+    };
+    for (batch, chosen) in &snapshotted.snapshot.selection {
+        let reason = if let Some((_, why)) = failed.iter().find(|(one, _)| one == batch) {
+            Some(why.clone())
+        } else if let Some(account) = accounts.iter().find(|account| &account.batch == batch) {
+            (!account.sound()).then(|| {
+                format!(
+                    "batch `{batch}`'s account is unsound, so nothing of it was settled: {}",
+                    account.problems.join("; ")
+                )
+            })
+        } else {
+            Some(format!(
+                "batch `{batch}`'s answers were not settled: it is not among the batches this settle was given"
+            ))
+        };
+        if let Some(reason) = reason {
+            for one in chosen {
+                name(&one.issue, &one.comment, reason.clone());
+            }
+        }
+    }
+
     let mut pending: Vec<PendingEntry> = Vec::new();
     let mut planned: Vec<Planned> = Vec::new();
-    let mut outstanding_total = 0;
     let mut results: Vec<SettledLaunch> = Vec::new();
     for account in &accounts {
         let mut launch = SettledLaunch {
@@ -255,6 +334,11 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
             }
             launch.outstanding += 1;
             launch.pending += 1;
+            let error = format!(
+                "no reply {} answering comment {} under batch `{}`'s marker is on {}: the comment is answered again by the next unscoped pass",
+                response.reply, response.comment, account.batch, response.issue
+            );
+            name(&response.issue, &response.comment, error.clone());
             pending.push(PendingEntry {
                 snapshot: directory.display().to_string(),
                 batch: account.batch.clone(),
@@ -262,20 +346,18 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
                 write: PendingWrite::Comment,
                 state: PendingState::Unknown,
                 snapshot_version: None,
-                seen_version: settling.item(&response.issue).and_then(|item| item.version.clone()),
+                seen_version: settling
+                    .item(&response.issue)
+                    .and_then(|item| item.version.clone()),
                 intended: IndexMap::from([
                     ("answers".to_owned(), Value::from(response.comment.clone())),
                     ("reply".to_owned(), Value::from(response.reply.clone())),
                 ]),
                 parts: Vec::new(),
-                error: Some(format!(
-                    "no reply {} answering comment {} under batch `{}`'s marker is on {}: the comment is answered again by the next unscoped pass",
-                    response.reply, response.comment, account.batch, response.issue
-                )),
+                error: Some(error),
                 recorded_at: settling.now.clone(),
             });
         }
-        outstanding_total += launch.outstanding;
         let mut issues: Vec<&str> = Vec::new();
         for one in &account.quoted {
             if !issues.contains(&one.issue.as_str()) {
@@ -293,6 +375,25 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
             }
         }
         results.push(launch);
+    }
+
+    // Each takeover this settle ends: an item reassigned here, every non-exempt comment on it
+    // answered by a verified reply. Its write carries the board fields into its record — the
+    // ticket change the answers asked for, or the record alone.
+    let mut ending: Vec<String> = Vec::new();
+    for task in &snapshotted.gathering.takeovers {
+        if unanswered.iter().any(|one| one.item == task.item) {
+            continue;
+        }
+        ending.push(task.item.clone());
+        if planned.iter().any(|one| one.update.item == task.item)
+            || pending.iter().any(|one| one.item == task.item)
+        {
+            continue;
+        }
+        if let Some(write) = record_only(&settling, &snapshotted, task) {
+            planned.push(write);
+        }
     }
 
     // What pending.json already held: cleared once landed, retried where the item again holds
@@ -328,16 +429,30 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
         }
     }
 
+    // Every write held to the board's fields as read now: none to an item whose Host field
+    // names another host, none but its takeover-ending write to an item under takeover, and
+    // each carrying a person's edit of the Host and Owning runs fields into its record.
+    let mut sendable: Vec<Planned> = Vec::new();
+    for mut write in planned {
+        match held_to_board(&settling, &mut write, &ending) {
+            Ok(()) => sendable.push(write),
+            Err((state, error)) => {
+                let seen = settling
+                    .item(&write.update.item)
+                    .and_then(|item| item.version.clone());
+                pending.push(settling.entry(&write, state, seen, error));
+            }
+        }
+    }
+    let planned = sendable;
+
     // The one `update-many` per destination.
     let mut by_source: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (at, write) in planned.iter().enumerate() {
-        let source = write
-            .update
-            .item
-            .split_once(':')
-            .map(|(source, _)| source.to_owned())
-            .unwrap_or_default();
-        by_source.entry(source).or_default().push(at);
+        by_source
+            .entry(source_of(&write.update.item))
+            .or_default()
+            .push(at);
     }
     let mut landed: Vec<usize> = Vec::new();
     for (source, members) in &by_source {
@@ -364,10 +479,15 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
     }
 
     // What onefollowup last wrote, kept in step: each landed write's ticket in the drafts
-    // source, so the next pass reads the item as it now stands.
+    // source, where the drafts source holds a copy, so the next pass reads the item as it now
+    // stands.
     let mut drafts: Vec<HeldUpdate> = Vec::new();
+    let mut taken_over: Vec<String> = Vec::new();
     for at in &landed {
         let write = &planned[*at];
+        if ending.contains(&write.update.item) && !taken_over.contains(&write.update.item) {
+            taken_over.push(write.update.item.clone());
+        }
         if let Some(stored_as) = &write.stored_as {
             drafts.push(HeldUpdate {
                 item: stored_as.clone(),
@@ -408,42 +528,42 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
         }
     }
 
-    // The watermark: moved only by an unscoped snapshot whose every selected batch settled a
-    // sound account and whose every reply was verified.
-    let every_batch = snapshotted
-        .snapshot
-        .selection
-        .keys()
-        .all(|batch| accounts.iter().any(|account| &account.batch == batch));
-    let moves = !snapshotted.scoped()
-        && every_batch
-        && accounts.iter().all(Account::sound)
-        && outstanding_total == 0;
+    // The watermark, for an unscoped snapshot: the earlier of where it stands — moved to the
+    // listing's own watermark when that is later — and the last change of every unanswered
+    // comment the listing holds, rounded down to the record's whole seconds.
     let mut watermark = None;
-    if moves {
+    if !snapshotted.scoped() {
         for (board, listing) in &snapshotted.gathering.listings {
             let path = pass.work.watermark(board);
-            let held = work::read::<Watermark>(&path)?;
-            let newer = match (&held, instant(&listing.watermark)) {
-                (Some(held), Some(next)) => instant(&held.since).is_none_or(|since| next > since),
-                (None, Some(_)) => true,
-                (_, None) => false,
+            let stored = work::read::<Watermark>(&path)?;
+            let next = moved_watermark(
+                stored.as_ref().and_then(|held| instant(&held.since)),
+                instant(&listing.watermark),
+                unanswered
+                    .iter()
+                    .filter(|one| {
+                        listing
+                            .comments
+                            .iter()
+                            .any(|listed| listed.item == one.item && listed.id == one.comment)
+                    })
+                    .filter_map(|one| instant(&one.last_changed)),
+            );
+            let Some(next) = next else {
+                continue;
             };
-            if newer {
+            let since = spelled(&next);
+            if stored.as_ref().is_none_or(|held| held.since != since) {
                 work::write(
                     &path,
                     &Watermark {
                         board: board.clone(),
-                        since: listing.watermark.clone(),
+                        since: since.clone(),
                         queried_at: snapshotted.snapshot.queried_at.clone(),
                     },
                 )?;
             }
-            watermark = Some(if newer {
-                listing.watermark.clone()
-            } else {
-                held.map(|held| held.since).unwrap_or_default()
-            });
+            watermark = Some(since);
         }
     }
 
@@ -452,14 +572,133 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
         work::write(&pass.work.pending(), &Pending { entries: pending })?;
     }
     Ok(CommentsSettled {
-        schema_version: SCHEMA_VERSION,
+        schema_version: COMMENTS_SCHEMA_VERSION,
         snapshot: directory,
         settled: results,
+        needs_attention: count > 0
+            || !unanswered.is_empty()
+            || accounts.iter().any(|account| !account.sound()),
+        unanswered,
+        taken_over,
         pending: count,
-        needs_attention: count > 0 || accounts.iter().any(|account| !account.sound()),
         watermark,
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
+    })
+}
+
+/// Where a destination's watermark moves: `stored`, moved forward to the listing's own
+/// watermark `listed` when that is later, then back to the earliest `unanswered` comment's last
+/// change where one is earlier — each rounded down to whole seconds, so the next listing,
+/// inclusive of its start, lists that comment again. `None` when nothing is known.
+fn moved_watermark(
+    stored: Option<DateTime<Utc>>,
+    listed: Option<DateTime<Utc>>,
+    unanswered: impl Iterator<Item = DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let base = match (stored, listed) {
+        (Some(stored), Some(listed)) => Some(stored.max(listed)),
+        (one, other) => one.or(other),
+    }?;
+    let next = unanswered.fold(base, DateTime::min);
+    next.with_nanosecond(0)
+}
+
+/// The narrowing of a write-time listing: every item whose Host field names this host.
+fn hosted(pass: &Pass<'_>) -> Narrowing {
+    Narrowing {
+        projected: vec![(
+            format!("{}/{}", pass.record_key(), ownership::HOST),
+            pass.config.host_label.clone(),
+        )],
+        ..Narrowing::default()
+    }
+}
+
+/// The source an item is of.
+fn source_of(item: &str) -> String {
+    item.split_once(':')
+        .map(|(source, _)| source.to_owned())
+        .unwrap_or_default()
+}
+
+/// Hold `write` to the board's fields as the write-time listing read them: refused, with the
+/// pending state and why, for an item whose Host field names another host, and for one under
+/// takeover unless `ending` names it; otherwise its record carries the fields' values.
+fn held_to_board(
+    settling: &Settling<'_, '_>,
+    write: &mut Planned,
+    ending: &[String],
+) -> Result<(), (PendingState, String)> {
+    let pass = settling.pass;
+    let host = &pass.config.host_label;
+    let item = write.update.item.clone();
+    let Some(board) = settling
+        .boards
+        .get(&item)
+        .filter(|board| board.hosted_by(host))
+    else {
+        return Err((
+            PendingState::Withheld,
+            format!(
+                "{item} is reassigned away: its Host field does not name this host (`{host}`) as settle read it, so this host writes nothing to it"
+            ),
+        ));
+    };
+    if board.takeover(host) && !ending.contains(&item) {
+        return Err((
+            PendingState::Withheld,
+            format!(
+                "{item} is awaiting the takeover: its Host field names this host while its record names {}, and a person's comment on it is not yet answered by a verified reply, so its write waits until the takeover ends",
+                board.record_host.as_deref().unwrap_or("no host")
+            ),
+        ));
+    }
+    let key = pass.record_key();
+    let Some(record) = write.update.metadata.get(&key).cloned() else {
+        return Ok(());
+    };
+    let carried = board.carried(&record).map_err(|why| {
+        (
+            PendingState::Withheld,
+            format!(
+                "{item}: {why}, so no write may carry it or send the record's own value over it"
+            ),
+        )
+    })?;
+    if carried != record {
+        write.update.metadata.insert(key, carried.clone());
+        write.intended.insert("record".to_owned(), carried);
+    }
+    Ok(())
+}
+
+/// The record-only write ending the takeover of `task`, which no answer changed: its record
+/// as the item holds it, the board's fields carried in by [`held_to_board`]. Withheld, as the
+/// content guard withholds a ticket change, where the item differs from what the listing read.
+fn record_only(
+    settling: &Settling<'_, '_>,
+    snapshotted: &Snapshotted,
+    task: &crate::store::ListedTask,
+) -> Option<Planned> {
+    let pass = settling.pass;
+    let item = settling.item(&task.item)?;
+    let key = pass.record_key();
+    let record = item.metadata.get(&key).cloned()?;
+    let owner = snapshotted.owner(&task.item).unwrap_or_default().to_owned();
+    Some(Planned {
+        batch: owner,
+        write: PendingWrite::TicketCopy,
+        update: HeldUpdate {
+            item: task.item.clone(),
+            if_version: item.version.clone(),
+            metadata: BTreeMap::from([(key, record.clone())]),
+            ..HeldUpdate::default()
+        },
+        intended: IndexMap::from([("record".to_owned(), record)]),
+        snapshot: snapshotted.directory.clone(),
+        snapshot_version: task.task.version.clone(),
+        stored_as: None,
     })
 }
 
@@ -750,7 +989,7 @@ fn plan(
         intended,
         snapshot: snapshotted.directory.clone(),
         snapshot_version: written.version.clone(),
-        stored_as: Some(written.stored_as.clone()),
+        stored_as: written.stored_as.clone(),
     };
     if let Some(what) = departure(pass, &item, written) {
         let mut entry = settling.entry(
@@ -1031,7 +1270,7 @@ fn recover(settling: &Settling<'_, '_>, mut entry: PendingEntry) -> Recovered {
         intended: entry.intended.clone(),
         snapshot: PathBuf::from(&entry.snapshot),
         snapshot_version: entry.snapshot_version.clone(),
-        stored_as: Some(baseline.stored_as),
+        stored_as: baseline.stored_as,
     }))
 }
 

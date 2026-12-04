@@ -262,8 +262,8 @@ fn a_persons_edit_stands_over_the_write_it_conflicts_with_and_the_next_pass_retr
     );
     assert_eq!(
         destination_ops(&world),
-        ["read", "update-many"],
-        "the retry rides in settle's one read and one update-many"
+        ["read", "list", "update-many"],
+        "the retry rides in settle's one read, its write-time listing and one update-many"
     );
 
     // A person's edit made before the gathering withholds the write too: the item differs from
@@ -381,7 +381,10 @@ fn a_pass_scoped_to_an_item_or_a_batch_answers_its_own_and_leaves_the_watermark(
         ],
         "",
     );
-    assert!(refused.contains("no batch of this host filed"), "{refused}");
+    assert!(
+        refused.contains("is not one of this host's items"),
+        "{refused}"
+    );
 
     let unscoped = world.ok("gather", &["comments", "gather"], "");
     assert_eq!(

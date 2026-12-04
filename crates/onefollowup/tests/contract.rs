@@ -15,10 +15,10 @@ use indexmap::IndexMap;
 use onefollowup::api::{
     AnsweredLaunch, AnsweredPass, BoardComment, BoardStatus, Checked, CommentsAnswered,
     CommentsChecked, CommentsSettled, Drafted, DuplicateCandidate, DuplicateQuery, DuplicateSearch,
-    Gathered, Governed, GroomChecked, GroomPrepared, GroomProblem, GroomPublished, GroomShard,
-    HookRun, ItemStatus, Launch, Launches, Prepared, Problem, PublishOutcome, Published, QueryKind,
-    RoleStatus, SearchHit, SearchResults, Settled, SettledLaunch, Snapshotted, Staged, StagedOp,
-    StatusesShown, TicketValidated,
+    Excluded, Gathered, Governed, GroomChecked, GroomPrepared, GroomProblem, GroomPublished,
+    GroomShard, HookRun, ItemStatus, Launch, Launches, Prepared, Problem, PublishOutcome,
+    Published, QueryKind, RoleStatus, SearchHit, SearchResults, SelectedComment, Settled,
+    SettledLaunch, Snapshotted, Staged, StagedOp, StatusesShown, TicketValidated, Unanswered,
 };
 use onefollowup::cli::Cli;
 use onefollowup::config::StatusRole;
@@ -345,12 +345,56 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "comments gather",
             json(to_value(Gathered {
-                schema_version: 1,
+                schema_version: 2,
                 snapshot: Some(snapshot.clone()),
                 dry_run: false,
                 items: 3,
                 selected: IndexMap::from([(BATCH.to_owned(), 2)]),
-                left: 1,
+                left: 2,
+                selection: IndexMap::from([(
+                    BATCH.to_owned(),
+                    vec![
+                        SelectedComment {
+                            item: "followups:item-42".to_owned(),
+                            comment: "IC_kwDOA1001".to_owned(),
+                            url: Some(
+                                "https://github.com/example/widgets/issues/42#issuecomment-1001"
+                                    .to_owned(),
+                            ),
+                        },
+                        SelectedComment {
+                            item: "followups:item-43".to_owned(),
+                            comment: "IC_kwDOA1002".to_owned(),
+                            url: Some(
+                                "https://github.com/example/widgets/issues/43#issuecomment-1002"
+                                    .to_owned(),
+                            ),
+                        },
+                    ],
+                )]),
+                excluded: vec![
+                    Excluded {
+                        item: "followups:item-42".to_owned(),
+                        comment: "IC_kwDOA0999".to_owned(),
+                        reason: format!("marked by batch {BATCH}"),
+                    },
+                    Excluded {
+                        item: "followups:item-44".to_owned(),
+                        comment: "IC_kwDOA1003".to_owned(),
+                        reason: "Owning runs field shortened and disagrees with the record"
+                            .to_owned(),
+                    },
+                ],
+                unanswered: vec![Unanswered {
+                    item: "followups:item-44".to_owned(),
+                    comment: "IC_kwDOA1003".to_owned(),
+                    url: Some(
+                        "https://github.com/example/widgets/issues/44#issuecomment-1003".to_owned(),
+                    ),
+                    last_changed: "2026-11-01T11:10:00Z".to_owned(),
+                    reason: "Owning runs field shortened and disagrees with the record".to_owned(),
+                }],
+                takeovers: vec!["followups:item-43".to_owned()],
                 launch_command: None,
                 store_operations: Vec::new(),
                 governed: Governed::default(),
@@ -370,7 +414,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "comments answer",
             json(to_value(CommentsAnswered::Pass(AnsweredPass {
-                schema_version: 1,
+                schema_version: 2,
                 snapshot: snapshot.clone(),
                 launches: vec![AnsweredLaunch {
                     batch: BATCH.to_owned(),
@@ -380,7 +424,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 }],
                 failed: Vec::new(),
                 settled: Some(CommentsSettled {
-                    schema_version: 1,
+                    schema_version: 2,
                     snapshot: snapshot.clone(),
                     settled: vec![SettledLaunch {
                         batch: BATCH.to_owned(),
@@ -391,12 +435,15 @@ fn examples() -> BTreeMap<&'static str, Value> {
                         outstanding: 0,
                         problems: Vec::new(),
                     }],
+                    unanswered: Vec::new(),
+                    taken_over: Vec::new(),
                     pending: 0,
                     needs_attention: false,
                     watermark: Some("2026-11-01T12:00:00Z".to_owned()),
                     store_operations: Vec::new(),
                     governed: Governed::default(),
                 }),
+                unanswered: Vec::new(),
                 store_operations: Vec::new(),
                 governed: Governed::default(),
             }))),
@@ -413,20 +460,32 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "comments settle",
             json(to_value(CommentsSettled {
-                schema_version: 1,
+                schema_version: 2,
                 snapshot,
                 settled: vec![SettledLaunch {
                     batch: BATCH.to_owned(),
                     feedback,
                     writes: 2,
                     pending: 0,
-                    verified: 2,
-                    outstanding: 0,
+                    verified: 1,
+                    outstanding: 1,
                     problems: Vec::new(),
                 }],
-                pending: 0,
-                needs_attention: false,
-                watermark: Some("2026-11-01T12:00:00Z".to_owned()),
+                unanswered: vec![Unanswered {
+                    item: "followups:item-43".to_owned(),
+                    comment: "IC_kwDOA1002".to_owned(),
+                    url: Some(
+                        "https://github.com/example/widgets/issues/43#issuecomment-1002".to_owned(),
+                    ),
+                    last_changed: "2026-11-01T11:05:00.250Z".to_owned(),
+                    reason: format!(
+                        "no reply IC_kwDOA2002 answering comment IC_kwDOA1002 under batch `{BATCH}`'s marker is on followups:item-43: the comment is answered again by the next unscoped pass"
+                    ),
+                }],
+                taken_over: vec!["followups:item-43".to_owned()],
+                pending: 1,
+                needs_attention: true,
+                watermark: Some("2026-11-01T11:05:00Z".to_owned()),
                 store_operations: Vec::new(),
                 governed: Governed::default(),
             })),

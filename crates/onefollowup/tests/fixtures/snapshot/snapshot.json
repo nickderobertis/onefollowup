@@ -1,5 +1,5 @@
 {
-  "schema": 2,
+  "schema": 3,
   "queried_at": "2026-11-01T12:00:00Z",
   "board": "followups",
   "boards": [
@@ -38,7 +38,8 @@
       "title": "gadgets: export keeps unicode titles",
       "owner": "nightly-2026-11-01",
       "host": "build-host-1",
-      "url": "https://github.com/example/gadgets/issues/43"
+      "url": "https://github.com/example/gadgets/issues/43",
+      "takeover": true
     },
     {
       "id": "tracker:WID-9",
@@ -94,6 +95,21 @@
       "comment": null,
       "reason": "not at Proposal or Deferred: the snapshot's copy read only its status, no comment: status is todo",
       "outcome": "not-answered"
+    },
+    {
+      "issue": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "reason": "Owning runs field shortened and disagrees with the record \u2014 caf\u00e9",
+      "outcome": "comment"
+    }
+  ],
+  "unanswered": [
+    {
+      "item": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "url": "https://github.com/example/widgets/issues/44#issuecomment-1003",
+      "last_changed": "2026-11-01T11:10:00.5Z",
+      "reason": "Owning runs field shortened and disagrees with the record \u2014 caf\u00e9"
     }
   ]
 }

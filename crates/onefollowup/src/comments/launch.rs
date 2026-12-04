@@ -107,6 +107,17 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
     let mut launches = Vec::new();
     for (batch_id, chosen) in &snapshotted.snapshot.selection {
         let batch = pass.batch(batch_id)?;
+        // Each quoted item's ticket file, built from what onefollowup last wrote to it where
+        // this checkout holds none — a batch filed before onefollowup, or from another clone.
+        for one in chosen {
+            let Some(written) = snapshotted.last_written(&one.issue) else {
+                continue;
+            };
+            let path = batch.work.ticket(batch_id, &written.ticket);
+            if work::read_text(&path)?.is_none() {
+                work::write_text(&path, &ticket_text(&pass.record_key(), written))?;
+            }
+        }
         // Every ticket of the batch as it stands at the launch, so `comments check` and settle
         // see which the answering agent changed.
         for ticket in batch.tickets()? {
@@ -127,6 +138,18 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
         snapshot: directory,
         launches,
     })
+}
+
+/// A ticket file holding `written`: its title, its record under `key`, and its content.
+fn ticket_text(key: &str, written: &crate::formats::gathering::LastWritten) -> String {
+    let mut metadata = Map::new();
+    metadata.insert(key.to_owned(), written.record.clone());
+    format!(
+        "---\ntitle: {}\nmetadata: {}\n---\n{}\n",
+        serde_json::to_string(&written.title).unwrap_or_default(),
+        Value::Object(metadata),
+        written.content.trim_end()
+    )
 }
 
 /// A comment both snapshots selected, if any.

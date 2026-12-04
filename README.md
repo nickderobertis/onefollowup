@@ -155,7 +155,7 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "launches": [
     {
@@ -165,7 +165,7 @@ and `settled` is `null`, since nothing was settled.
     }
   ],
   "settled": {
-    "schema_version": 1,
+    "schema_version": 2,
     "snapshot": "feedback/.snapshots/20261101T120000Z",
     "settled": [
       {
@@ -176,8 +176,10 @@ and `settled` is `null`, since nothing was settled.
         "verified": 2
       }
     ],
+    "unanswered": [],
     "watermark": "2026-11-01T12:00:00Z"
-  }
+  },
+  "unanswered": []
 }
 ```
 
@@ -196,14 +198,52 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "dry_run": false,
   "items": 3,
   "selected": {
     "nightly-2026-11-01": 2
   },
-  "left": 1
+  "left": 2,
+  "selection": {
+    "nightly-2026-11-01": [
+      {
+        "item": "followups:item-42",
+        "comment": "IC_kwDOA1001",
+        "url": "https://github.com/example/widgets/issues/42#issuecomment-1001"
+      },
+      {
+        "item": "followups:item-43",
+        "comment": "IC_kwDOA1002",
+        "url": "https://github.com/example/widgets/issues/43#issuecomment-1002"
+      }
+    ]
+  },
+  "excluded": [
+    {
+      "item": "followups:item-42",
+      "comment": "IC_kwDOA0999",
+      "reason": "marked by batch nightly-2026-11-01"
+    },
+    {
+      "item": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "reason": "Owning runs field shortened and disagrees with the record"
+    }
+  ],
+  "unanswered": [
+    {
+      "item": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "url": "https://github.com/example/widgets/issues/44#issuecomment-1003",
+      "last_changed": "2026-11-01T11:10:00Z",
+      "reason": "Owning runs field shortened and disagrees with the record"
+    }
+  ],
+  "takeovers": [
+    "followups:item-43"
+  ]
 }
 ```
 
@@ -226,7 +266,7 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "settled": [
     {
@@ -234,10 +274,25 @@ and `settled` is `null`, since nothing was settled.
       "feedback": "feedback/nightly-2026-11-01/20261101T120000Z.md",
       "writes": 2,
       "pending": 0,
-      "verified": 2
+      "verified": 1,
+      "outstanding": 1
     }
   ],
-  "watermark": "2026-11-01T12:00:00Z"
+  "unanswered": [
+    {
+      "item": "followups:item-43",
+      "comment": "IC_kwDOA1002",
+      "url": "https://github.com/example/widgets/issues/43#issuecomment-1002",
+      "last_changed": "2026-11-01T11:05:00.250Z",
+      "reason": "no reply IC_kwDOA2002 answering comment IC_kwDOA1002 under batch `nightly-2026-11-01`'s marker is on followups:item-43: the comment is answered again by the next unscoped pass"
+    }
+  ],
+  "taken_over": [
+    "followups:item-43"
+  ],
+  "pending": 1,
+  "needs_attention": true,
+  "watermark": "2026-11-01T11:05:00Z"
 }
 ```
 

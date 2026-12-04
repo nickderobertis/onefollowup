@@ -2,10 +2,10 @@
 //! comment each; `comments.launch_command` is a scratch `answer-batch` script that records its
 //! arguments and, playing the answering agent, posts the reply its batch's feedback file shapes
 //! and writes the account. Both batches succeeding settle as `comments settle` does; one
-//! failing settles nothing, its answer naming every batch's exit, and a re-run gathers afresh
-//! and settles; `--dry-run` is
-//! `comments gather --dry-run`; and a configuration without the key is refused before anything
-//! is gathered.
+//! failing is not settled while the other is, its comment named unanswered and the watermark
+//! held at it, and a re-run lists it again and settles; `--dry-run` prints what `comments
+//! gather --dry-run` prints and writes nothing; and a configuration without the key is refused
+//! before anything is gathered.
 
 use std::path::Path;
 
@@ -206,8 +206,8 @@ fn every_batch_answering_settles_the_pass_as_comments_settle_does() {
         .collect();
     assert_eq!(
         operations.first(),
-        Some(&"comments-since"),
-        "the gathering's listing, then the settle's: {answered}"
+        Some(&"list"),
+        "the gathering's listings, then the settle's: {answered}"
     );
     assert!(operations.contains(&"read"), "{answered}");
 
@@ -255,27 +255,49 @@ fn a_failed_batch_settles_nothing_and_a_re_run_gathers_afresh() {
         "every batch's exit status, in launch order: {printed}"
     );
     assert_eq!(printed["failed"], serde_json::json!([B]), "{printed}");
+    let settled = &printed["settled"]["settled"];
+    assert_eq!(
+        settled[0]["batch"], A,
+        "the batch that answered is settled: {printed}"
+    );
+    assert_eq!(settled[0]["verified"], 1, "{printed}");
+    assert_eq!(
+        settled.as_array().map(Vec::len),
+        Some(1),
+        "the failed batch is not: {printed}"
+    );
+    let unanswered = printed["unanswered"].as_array().expect("unanswered");
+    assert_eq!(unanswered.len(), 1, "{printed}");
+    assert_eq!(
+        unanswered[0]["comment"],
+        commented[1].1.as_str(),
+        "{printed}"
+    );
+    assert_eq!(unanswered[0]["last_changed"], "2026-11-01T10:20:00Z");
     assert!(
-        printed.get("settled").is_some_and(Value::is_null),
-        "the answer says nothing was settled: {printed}"
+        unanswered[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&format!(
+                "batch `{B}`'s answering command failed (exit 3: the answering dispatch of {B} failed)"
+            ))),
+        "{printed}"
     );
     assert!(
-        refused.contains(&format!(
-            "failed for batch `{B}` (exit 3: the answering dispatch of {B} failed)"
-        )),
+        refused.contains(&format!("unanswered: comment {}", commented[1].1)),
         "{refused}"
     );
     assert!(
         !refused.contains(&format!("`{A}`")),
         "only the failed batch is named: {refused}"
     );
-    assert!(
-        watermark(&world, DESTINATION).is_none(),
-        "nothing was settled, so the watermark is unmoved"
+    assert_eq!(
+        watermark(&world, DESTINATION).expect("a watermark")["since"],
+        "2026-11-01T10:20:00Z",
+        "the watermark holds at the unanswered comment"
     );
-    assert!(pending(&world).is_empty(), "nothing was settled");
+    assert!(pending(&world).is_empty(), "nothing was pended");
 
-    // The re-run gathers afresh: A's posted reply answers its comment, so only B is launched.
+    // The re-run lists B's comment again and answers it; A's is behind the watermark.
     std::fs::remove_file(world.root.join(format!("fail-{B}"))).expect("the fix");
     let answered = world.ok("answer", &["comments", "answer"], "");
     let relaunched: Vec<String> = calls(&world.root)[2..]
@@ -299,7 +321,7 @@ fn a_failed_batch_settles_nothing_and_a_re_run_gathers_afresh() {
 }
 
 #[test]
-fn a_command_that_cannot_start_fails_its_batch_with_no_exit_and_settles_nothing() {
+fn a_command_that_cannot_start_fails_its_batch_with_no_exit_and_names_its_comments() {
     let (world, _) = answering_world(
         "host_label: build-host-1\ncomments:\n  launch_command: [/nonexistent/answer-batch, '{batch}']\n",
     );
@@ -316,40 +338,53 @@ fn a_command_that_cannot_start_fails_its_batch_with_no_exit_and_settles_nothing(
         );
     }
     assert_eq!(printed["failed"], serde_json::json!([A, B]), "{printed}");
-    assert_eq!(printed["settled"], Value::Null, "{printed}");
+    assert_eq!(
+        printed["settled"]["settled"],
+        serde_json::json!([]),
+        "{printed}"
+    );
+    assert_eq!(
+        printed["unanswered"].as_array().map(Vec::len),
+        Some(2),
+        "{printed}"
+    );
     assert!(refused.contains(&format!("`{A}`")) && refused.contains(&format!("`{B}`")));
-    assert!(
-        watermark(&world, DESTINATION).is_none(),
-        "nothing was settled"
+    assert_eq!(
+        watermark(&world, DESTINATION).expect("a watermark")["since"],
+        "2026-11-01T10:00:00Z",
+        "the watermark holds at the earliest unanswered comment"
     );
 }
 
 #[test]
-fn a_dry_run_prints_what_comments_gather_dry_run_prints_and_launches_nothing() {
+fn a_dry_run_prints_what_comments_gather_dry_run_prints_and_writes_nothing() {
     let (mut world, _) = answering_world(CONFIG);
-    let gathered = world.ok("gather", &["comments", "gather", "--dry-run"], "");
     let answered = world.ok("answer", &["comments", "answer", "--dry-run"], "");
-    // Each dry run writes its own snapshot, named by the instant it was taken.
+    assert_eq!(snapshots(&world), 0, "the dry run wrote no snapshot");
+    assert_eq!(answered["snapshot"], Value::Null, "{answered}");
+    let gathered = world.ok("gather", &["comments", "gather", "--dry-run"], "");
+    // The gathering's dry run writes its launchable snapshot; the answer's prints the same.
     let theirs = gathered["snapshot"].as_str().expect("a snapshot");
-    let ours = answered["snapshot"].as_str().expect("a snapshot");
-    // The path as it appears inside a JSON string, escaped: a Windows path's backslashes are
-    // doubled there, so the bare path would match nothing.
-    let normalized = |value: &Value, snapshot: &str| -> Value {
-        let quoted = Value::from(snapshot).to_string();
-        let escaped = &quoted[1..quoted.len() - 1];
-        serde_json::from_str(&value.to_string().replace(escaped, "<snapshot>")).expect("JSON")
+    assert!(Path::new(theirs).join("snapshot.json").is_file());
+    // Each document but where it was written and what it spent.
+    let compared = |document: &Value| {
+        let mut document = document.clone();
+        if let Some(object) = document.as_object_mut() {
+            for key in [
+                "snapshot",
+                "launch_command",
+                "store_operations",
+                "quota_reads",
+                "governor",
+            ] {
+                object.remove(key);
+            }
+        }
+        document
     };
-    assert_eq!(
-        normalized(&answered, ours),
-        normalized(&gathered, theirs),
-        "{answered}"
-    );
+    assert_eq!(compared(&answered), compared(&gathered), "{answered}");
     assert_eq!(answered["dry_run"], true, "{answered}");
     assert!(calls(&world.root).is_empty(), "nothing was launched");
-    assert!(
-        !Path::new(ours).join("launched.json").exists(),
-        "the snapshot was not claimed"
-    );
     assert!(
         watermark(&world, DESTINATION).is_none(),
         "nothing was settled"

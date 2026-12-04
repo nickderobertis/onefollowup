@@ -133,8 +133,8 @@ fn every_persons_unanswered_comment_is_answered_once_by_its_batch_and_the_waterm
     );
     assert_eq!(
         destination_ops(&world),
-        ["comments-since"],
-        "gathering is one listing, and under no rollup neither relation read: {gathered}"
+        ["list", "comments-since"],
+        "gathering is one field-narrowed task listing and one comments listing, and under no rollup neither relation read: {gathered}"
     );
     let snapshot = gathered["snapshot"]
         .as_str()
@@ -241,7 +241,7 @@ fn every_persons_unanswered_comment_is_answered_once_by_its_batch_and_the_waterm
     );
     assert_eq!(
         destination_ops(&world),
-        ["read", "update-many"],
+        ["read", "list", "update-many"],
         "one batched read and one update-many: {settled}"
     );
     assert_eq!(settled["needs_attention"], Value::Null, "{settled}");

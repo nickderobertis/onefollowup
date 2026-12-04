@@ -7,7 +7,10 @@
 //! `pending.json`, "awaiting the takeover", and the record keeps the other host. The next
 //! ordinary pass lists it as taken over and answers the comment; once a verified reply does,
 //! the record carries the Host field's host and the Owning runs field's lines, and the withheld
-//! publish writes go out on the next `publish` and land.
+//! publish writes go out on the next `publish` and land. Where the takeover's comment is an
+//! older one behind the watermark and its batch's launch fails on the first pass, it is named
+//! unanswered, the three writes still wait, and the next ordinary pass, with no `--since`,
+//! considers it again and answers it before the takeover ends.
 //!
 //! A ticket of this host whose Owning runs field a person edited carries the field's lines into
 //! its record on each of the three paths, and the field keeps the person's text: none of them
@@ -303,6 +306,213 @@ fn every_write_to_a_ticket_under_takeover_waits_until_its_comments_are_answered(
             "{batch}: nothing awaits the takeover"
         );
     }
+    let ledger = github.ledger();
+    assert!(
+        ledger.item(ISSUE).visible().contains(AGAIN),
+        "the re-copy landed"
+    );
+    assert!(
+        ledger
+            .item(ISSUE)
+            .comments
+            .iter()
+            .any(|comment| comment.body.contains("read one window size again")),
+        "Q's evidence comment landed"
+    );
+    assert_eq!(record_host(&ledger), THIS_HOST);
+}
+
+/// The gathering's, launches' and dispatches' half of a comment pass, its settle left for
+/// later: answers the snapshot.
+fn answered_unsettled(world: &mut World, github: &LoopbackGitHub, changes: &[String]) -> String {
+    let gathered = world.ok("gather", &["comments", "gather"], "");
+    let snapshot = gathered["snapshot"]
+        .as_str()
+        .expect("a snapshot")
+        .to_owned();
+    let launched = crate::answering::launches(&world.ok(
+        "launches",
+        &["comments", "launches", "--snapshot", &snapshot],
+        "",
+    ));
+    for (batch, feedback) in &launched {
+        crate::comment_boards::dispatch(github, batch, feedback, "confirms", changes);
+        world.ok(
+            "check",
+            &[
+                "comments",
+                "check",
+                "--feedback",
+                &feedback.display().to_string(),
+            ],
+            "",
+        );
+    }
+    snapshot
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one takeover, from the failed launch to the withheld writes landing"
+)]
+fn a_takeover_whose_older_comment_a_failed_launch_left_unanswered_holds_every_write_until_it_is_answered()
+ {
+    let (github, mut world, _state, draft) = filed();
+    // An earlier snapshot answers a person's comment and changes the ticket; its settle waits.
+    let earlier = github.edit_ledger(|ledger| {
+        commented(
+            ledger.item_mut(ISSUE),
+            "alice",
+            ago(60),
+            "Does every layout lose its size?",
+        )
+    });
+    let snapshot = answered_unsettled(&mut world, &github, &[ITEM.to_owned()]);
+
+    // build-host-2 had taken the ticket (its record names that host); a person reassigns its
+    // Host field here. A comment of theirs from before this host's watermark is on it.
+    let older = github.edit_ledger(|ledger| {
+        let item = ledger.item_mut(ISSUE);
+        let mut record = item.record();
+        record["host"] = json!(OTHER_HOST);
+        item.body = body(item.visible(), &record);
+        commented(item, "bob", ago(200), "Is this still happening after 2.4?")
+    });
+    let from = github.ledger().writes.len();
+
+    // The first pass lists the ticket as taken over and selects the older comment for `P`,
+    // whose answering command fails: the comment is named unanswered and the takeover stands.
+    world.script(
+        "answer-fails",
+        "echo \"the answering dispatch of $1 failed\" >&2; exit 3",
+    );
+    std::fs::write(
+        world.root.join("onefollowup.yaml"),
+        format!("{CONFIG}comments:\n  launch_command: [answer-fails, '{{batch}}']\n"),
+    )
+    .expect("the configuration");
+    let (printed, refused) = world.fails_printing(1, &["comments", "answer"], "");
+    assert_eq!(printed["failed"], json!([P]), "{printed}");
+    let named: Vec<(String, String)> = printed["unanswered"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|one| {
+            (
+                one["comment"].as_str().unwrap_or_default().to_owned(),
+                one["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        named
+            .iter()
+            .any(|(id, reason)| id == &older && reason.contains("answering command failed")),
+        "the older comment is named unanswered: {printed}"
+    );
+    assert!(
+        refused.contains(&format!("unanswered: comment {older}")),
+        "{refused}"
+    );
+    assert_eq!(record_host(&github.ledger()), OTHER_HOST);
+    std::fs::write(world.root.join("onefollowup.yaml"), CONFIG).expect("the configuration");
+
+    // Before the next pass, three writes to the ticket: the earlier snapshot's settle, `P`'s
+    // re-copy and `Q`'s re-estimate. Each waits for the takeover.
+    let settled = world.ok(
+        "settle",
+        &["comments", "settle", "--snapshot", &snapshot],
+        "",
+    );
+    assert_eq!(settled["settled"][0]["writes"], 0, "{settled}");
+    assert!(
+        withheld(&world, P).iter().any(|entry| entry["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is awaiting the takeover"))),
+        "the earlier snapshot's settle withholds its change: {:?} {settled}",
+        pending(&world)
+    );
+    recopied(&mut world, &draft);
+    let copied = world.ok("publish", &["publish", "--batch", P], "");
+    assert_eq!(
+        outcomes(&copied),
+        [("copy".to_owned(), "awaiting-takeover".to_owned())],
+        "{copied}"
+    );
+    recurred(&mut world);
+    let estimated = world.ok("publish", &["publish", "--batch", Q], "");
+    assert!(
+        outcomes(&estimated).contains(&("re-estimate".to_owned(), "awaiting-takeover".to_owned())),
+        "{estimated}"
+    );
+    for batch in [P, Q] {
+        assert!(
+            withheld(&world, batch).iter().any(|entry| entry["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("is awaiting the takeover"))),
+            "{batch}'s write is named in pending.json: {:?}",
+            pending(&world)
+        );
+    }
+    let ledger = github.ledger();
+    assert_eq!(
+        record_host(&ledger),
+        OTHER_HOST,
+        "the record keeps its host"
+    );
+    assert_eq!(
+        written_since(&ledger, from),
+        Vec::<String>::new(),
+        "nothing is written to a ticket under takeover"
+    );
+
+    // The next ordinary pass, with no `--since`, still considers the older comment and answers
+    // it; once its reply is verified the record carries the board's fields.
+    let (gathered, settled, _) = pass(&mut world, &github, &[], |_| {});
+    assert_eq!(gathered["takeovers"], json!([ITEM]), "{gathered}");
+    assert!(
+        selected(&gathered, P).contains(&older),
+        "the older comment is considered again: {gathered}"
+    );
+    assert!(
+        !selected(&gathered, P).contains(&earlier),
+        "the earlier snapshot's answer stands: {gathered}"
+    );
+    assert_eq!(
+        settled["unanswered"].as_array().map_or(0, Vec::len),
+        0,
+        "{settled}"
+    );
+    let ledger = github.ledger();
+    assert_eq!(
+        crate::comment_boards::replies(&ledger, ISSUE, &older),
+        1,
+        "answered once"
+    );
+    assert_eq!(record_host(&ledger), THIS_HOST);
+    assert_eq!(record_runs(&ledger), json!([P]));
+
+    // The withheld publish writes are sent by their own paths, and land.
+    for batch in [Q, P] {
+        let published = world.ok("publish", &["publish", "--batch", batch], "");
+        assert!(
+            outcomes(&published)
+                .iter()
+                .all(|(_, outcome)| outcome != "awaiting-takeover"),
+            "{published}"
+        );
+        world.ok("settle", &["settle", "--batch", batch], "");
+    }
+    let still: Vec<Value> = pending(&world)
+        .into_iter()
+        .filter(|entry| {
+            entry["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("awaiting"))
+        })
+        .collect();
+    assert_eq!(still, Vec::<Value>::new(), "nothing awaits the takeover");
     let ledger = github.ledger();
     assert!(
         ledger.item(ISSUE).visible().contains(AGAIN),

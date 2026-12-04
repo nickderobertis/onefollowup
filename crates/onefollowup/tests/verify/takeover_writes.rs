@@ -248,10 +248,22 @@ pub fn dispatch(
 /// One comment pass as a host runs it, phase by phase: gather, launch each batch's dispatch
 /// (`dispatch`, the issues in `changes` getting a ticket change), check each account, and
 /// settle — `between` run after the dispatches and before the settle. Answers the gathering's
-/// and the settle's printed results, and each launch's `(batch, feedback file)`.
+/// and the settle's printed results, and each launch's `(batch, feedback file)`. Every reply
+/// confirms the comment.
 pub fn pass(
     world: &mut World,
     github: &BoardGitHub,
+    changes: &[String],
+    between: impl FnOnce(&BoardGitHub),
+) -> (Value, Value, Vec<(String, std::path::PathBuf)>) {
+    pass_replying(world, github, "confirms", changes, between)
+}
+
+/// [`pass`], every reply carrying `verdict`.
+pub fn pass_replying(
+    world: &mut World,
+    github: &BoardGitHub,
+    verdict: &str,
     changes: &[String],
     between: impl FnOnce(&BoardGitHub),
 ) -> (Value, Value, Vec<(String, std::path::PathBuf)>) {
@@ -266,7 +278,7 @@ pub fn pass(
         "",
     ));
     for (batch, feedback) in &launched {
-        dispatch(github, batch, feedback, "confirms", changes);
+        dispatch(github, batch, feedback, verdict, changes);
         let checked = world.ok(
             "check",
             &[
@@ -849,5 +861,153 @@ fn a_person_editing_the_listed_rendering_before_the_settle_keeps_their_edit_and_
             .is_some_and(|error| error.contains("differs from what onefollowup last wrote"))),
         "the change is withheld against the listed baseline: {:?}",
         pending(&clone)
+    );
+}
+
+#[test]
+fn a_takeover_whose_answers_change_nothing_ends_with_a_record_only_write() {
+    let (github, mut world, _state, _) = filed();
+    // build-host-2 had taken the ticket (its record names that host); a person reassigns its
+    // Host field here and comments on it.
+    let comment = github.edit_ledger(|ledger| {
+        let item = ledger.item_mut(ISSUE);
+        let mut record = item.record();
+        record["host"] = json!(OTHER_HOST);
+        item.body = body(item.visible(), &record);
+        commented(item, "bob", ago(1), "Is this still happening after 2.4?")
+    });
+    let visible = github.ledger().item(ISSUE).visible().to_owned();
+    let from = github.ledger().writes.len();
+
+    // A reply that does not confirm the comment leaves the ticket's estimate as it stood.
+    let (gathered, settled, _) =
+        pass_replying(&mut world, &github, "does-not-confirm", &[], |_| {});
+    assert_eq!(gathered["takeovers"], json!([ITEM]), "{gathered}");
+    assert_eq!(selected(&gathered, P), [comment.as_str()], "{gathered}");
+    assert_eq!(settled["settled"][0]["verified"], 1, "{settled}");
+    assert_eq!(settled["unanswered"], json!([]), "{settled}");
+    let ledger = github.ledger();
+    assert_eq!(
+        record_host(&ledger),
+        THIS_HOST,
+        "the record carries the Host field's host"
+    );
+    assert_eq!(record_runs(&ledger), json!([P]));
+    assert_eq!(
+        ledger.item(ISSUE).visible(),
+        visible,
+        "the write changes the record alone"
+    );
+    assert!(
+        !written_since(&ledger, from).is_empty(),
+        "the takeover ends with a write"
+    );
+    assert_eq!(pending(&world), Vec::<Value>::new(), "nothing waits");
+
+    // Its record and field now agree: the next pass takes nothing over.
+    let gathered = world.ok("gather", &["comments", "gather"], "");
+    assert!(
+        gathered["takeovers"].as_array().is_none_or(Vec::is_empty),
+        "{gathered}"
+    );
+}
+
+#[test]
+fn a_ticket_reassigned_away_between_gathering_and_settle_gets_no_write_from_the_settle() {
+    let (github, mut world, _state, _) = filed();
+    let comment = github.edit_ledger(|ledger| {
+        commented(
+            ledger.item_mut(ISSUE),
+            "alice",
+            ago(1),
+            "Does every layout lose its size?",
+        )
+    });
+    let from = github.ledger().writes.len();
+
+    let (gathered, settled, _) = pass(&mut world, &github, &[ITEM.to_owned()], |github| {
+        github.edit_ledger(|ledger| ledger.item_mut(ISSUE).host = Some(OTHER_HOST.to_owned()));
+    });
+    assert_eq!(selected(&gathered, P), [comment.as_str()], "{gathered}");
+    assert_eq!(settled["settled"][0]["writes"], 0, "{settled}");
+    assert_eq!(
+        written_since(&github.ledger(), from),
+        Vec::<String>::new(),
+        "this host writes nothing to a ticket another host owns"
+    );
+    assert!(
+        withheld(&world, P).iter().any(|entry| entry["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is reassigned away"))),
+        "the change is withheld, named as reassigned away: {:?}",
+        pending(&world)
+    );
+}
+
+#[test]
+fn a_settle_change_waits_while_the_owning_runs_field_reads_shortened_and_disagrees() {
+    let (github, mut world, _state, _) = filed();
+    let comment = github.edit_ledger(|ledger| {
+        commented(
+            ledger.item_mut(ISSUE),
+            "alice",
+            ago(1),
+            "Does every layout lose its size?",
+        )
+    });
+    let from = github.ledger().writes.len();
+
+    let (gathered, settled, _) = pass(&mut world, &github, &[ITEM.to_owned()], |github| {
+        github.edit_ledger(|ledger| {
+            ledger.item_mut(ISSUE).runs =
+                Some(format!("{B}\n… 2 more lines in this item's metadata"));
+        });
+    });
+    assert_eq!(selected(&gathered, P), [comment.as_str()], "{gathered}");
+    assert_eq!(settled["settled"][0]["writes"], 0, "{settled}");
+    let ledger = github.ledger();
+    assert_eq!(
+        written_since(&ledger, from),
+        Vec::<String>::new(),
+        "nothing is written while the field disagrees"
+    );
+    assert_eq!(
+        record_runs(&ledger),
+        json!([P]),
+        "the record keeps its runs"
+    );
+    assert!(
+        withheld(&world, P).iter().any(|entry| entry["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("so no write may carry it"))),
+        "the change is withheld, named: {:?}",
+        pending(&world)
+    );
+}
+
+#[test]
+fn a_re_estimate_waits_while_the_owning_runs_field_reads_shortened_and_disagrees() {
+    let (github, mut world, _state, _) = filed();
+    github.edit_ledger(|ledger| {
+        ledger.item_mut(ISSUE).runs = Some(format!("{B}\n… 2 more lines in this item's metadata"));
+    });
+    let from = github.ledger().writes.len();
+    recurred(&mut world);
+    let estimated = world.ok("publish", &["publish", "--batch", Q], "");
+    assert!(
+        outcomes(&estimated)
+            .contains(&("re-estimate".to_owned(), "owning-runs-shortened".to_owned())),
+        "{estimated}"
+    );
+    let ledger = github.ledger();
+    assert_eq!(
+        written_since(&ledger, from),
+        Vec::<String>::new(),
+        "nothing is written while the field disagrees"
+    );
+    assert_eq!(
+        record_runs(&ledger),
+        json!([P]),
+        "the record keeps its runs"
     );
 }

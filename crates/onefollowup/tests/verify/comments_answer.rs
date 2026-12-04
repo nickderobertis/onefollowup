@@ -743,6 +743,16 @@ fn since_answers_comments_behind_the_watermark_and_a_failure_moves_it_back() {
             "{refused}"
         );
     }
+    let refused = world.fails(2, &["comments", "gather", "--since", "yesterday"], "");
+    assert!(
+        refused.contains("`yesterday` is not an RFC 3339 instant"),
+        "{refused}"
+    );
+    let refused = world.fails(2, &["comments", "gather", "--item", "elsewhere:7"], "");
+    assert!(
+        refused.contains("`elsewhere:7` is on no destination this host's configuration names"),
+        "{refused}"
+    );
     assert_eq!(snapshots(&world), 0, "nothing was gathered");
 
     // Both comments sit behind the watermark; `--since` answers them, and the watermark moves

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::answering::pending;
 use crate::comment_boards::{
-    CONFIG, OTHER_HOST, THIS_HOST, ago, board, commented, mark, pass, selected, ticket, world,
+    CONFIG, FIX, OTHER_HOST, THIS_HOST, ago, board, commented, mark, pass, selected, ticket, world,
 };
 use crate::loopback_comments::{Item, Ledger, body, lines};
 use crate::loopback_github::LoopbackGitHub;
@@ -421,5 +421,92 @@ fn each_write_path_carries_a_persons_owning_runs_edit_and_keeps_their_text() {
         !written_since(&ledger, from).contains(&"Owning runs".to_owned()),
         "{:?}",
         written_since(&ledger, from)
+    );
+}
+
+/// The ticket `P` filed, answered from another checkout of this host: one holding no batch's
+/// receipts, state or authored ticket, its watermark two hours back. The person adds `B` to
+/// the ticket's Owning runs field, last, and comments; `B` owns it. Answers that checkout and
+/// its state home, the comment, and how many collapsed blocks the board's rendering shows.
+fn answered_elsewhere(github: &LoopbackGitHub) -> (World, tempfile::TempDir, String, usize) {
+    let (clone, state) = world(github, CONFIG);
+    mark(&clone, ago(120));
+    let comment = github.edit_ledger(|ledger| {
+        let item = ledger.item_mut(ISSUE);
+        item.runs = Some(lines(&[P.to_owned(), B.to_owned()]));
+        commented(item, "alice", ago(1), "Does every layout lose its size?")
+    });
+    let rendered = github.ledger().item(ISSUE).visible().to_owned();
+    let collapsed = rendered.matches("<details>").count();
+    assert!(
+        collapsed > 0 && rendered.contains(FIX),
+        "the board shows the ticket as the renderer wrote it: {rendered}"
+    );
+    (clone, state, comment, collapsed)
+}
+
+#[test]
+fn a_batch_added_to_the_owning_runs_field_answers_from_the_listed_rendering_and_settles_it_rendered_once()
+ {
+    let (github, _filer, _filer_state, _) = filed();
+    let (mut clone, _state, comment, collapsed) = answered_elsewhere(&github);
+    let from = github.ledger().writes.len();
+
+    let (gathered, settled, _) = pass(&mut clone, &github, &[ITEM.to_owned()], |_| {});
+    assert_eq!(selected(&gathered, B), [comment.as_str()], "{gathered}");
+    assert_eq!(settled["settled"][0]["verified"], 1, "{settled}");
+    assert_eq!(settled["settled"][0]["writes"], 1, "{settled}");
+    let ledger = github.ledger();
+    let visible = ledger.item(ISSUE).visible();
+    assert!(
+        visible.contains("once per save, before the indicator shows") && !visible.contains(FIX),
+        "the settle wrote B's change: {visible}"
+    );
+    assert_eq!(
+        visible.matches("<details>").count(),
+        collapsed,
+        "the ticket is rendered once, never its rendering again: {visible}"
+    );
+    assert_eq!(
+        record_runs(&ledger),
+        json!([P, B]),
+        "the settle carries the field"
+    );
+    assert_eq!(record_host(&ledger), THIS_HOST);
+    assert!(
+        !written_since(&ledger, from).contains(&"Owning runs".to_owned()),
+        "{:?}",
+        written_since(&ledger, from)
+    );
+    assert_eq!(pending(&clone), Vec::<Value>::new(), "nothing waits");
+}
+
+#[test]
+fn a_person_editing_the_listed_rendering_before_the_settle_keeps_their_edit_and_withholds_the_change()
+ {
+    let (github, _filer, _filer_state, _) = filed();
+    let (mut clone, _state, comment, _) = answered_elsewhere(&github);
+    const EDIT: &str = "A person's note, added after the gathering.";
+
+    let (gathered, settled, _) = pass(&mut clone, &github, &[ITEM.to_owned()], |github| {
+        github.edit_ledger(|ledger| {
+            let item = ledger.item_mut(ISSUE);
+            let visible = format!("{}\n\n{EDIT}", item.visible());
+            item.body = body(&visible, &item.record());
+        });
+    });
+    assert_eq!(selected(&gathered, B), [comment.as_str()], "{gathered}");
+    assert_eq!(settled["settled"][0]["writes"], 0, "{settled}");
+    let visible = github.ledger().item(ISSUE).visible().to_owned();
+    assert!(
+        visible.contains(EDIT) && visible.contains(FIX),
+        "the person's edit stands: {visible}"
+    );
+    assert!(
+        withheld(&clone, B).iter().any(|entry| entry["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("differs from what onefollowup last wrote"))),
+        "the change is withheld against the listed baseline: {:?}",
+        pending(&clone)
     );
 }

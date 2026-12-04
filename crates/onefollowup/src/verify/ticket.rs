@@ -195,7 +195,7 @@ pub fn headings(body: &str) -> Vec<(String, usize)> {
 }
 
 /// Split `text` into its front matter and body.
-fn front_matter(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn front_matter(text: &str) -> Option<(&str, &str)> {
     let rest = text
         .strip_prefix("---\n")
         .or_else(|| text.strip_prefix("---\r\n"))?;

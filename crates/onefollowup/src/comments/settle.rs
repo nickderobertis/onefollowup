@@ -899,7 +899,18 @@ fn plan(
     } else {
         owned_estimate(pass, &item)
     };
+    let rendered = changed.is_some_and(|ticket| account.rendered.contains(&ticket.slug));
     let body = match changed {
+        // A changed ticket that stood at the launch as the destination's rendering of it is
+        // that rendering, changed: written as it stands, its estimate line kept current, never
+        // rendered again.
+        Some(ticket) if rendered => estimated.line.as_ref().map_or_else(
+            || ticket.body.clone(),
+            |line| {
+                ticket::replace_estimate_line(&ticket.body, line, &batch.config.estimate.line_label)
+                    .unwrap_or_else(|| ticket.body.clone())
+            },
+        ),
         // A changed ticket is rendered as `publish` renders one: its drafts' sources kept from
         // what the item records, its projections and body from its kind's templates.
         Some(ticket) => {

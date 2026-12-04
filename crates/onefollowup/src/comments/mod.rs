@@ -339,6 +339,27 @@ impl Snapshotted {
             .join(batch)
             .join(format!("{slug}.md"))
     }
+
+    /// Whether `batch`'s ticket `slug` stood at the launch as what onefollowup last wrote to
+    /// its item, as the gathering read it — the destination's rendering of the ticket, since
+    /// this checkout held no ticket the batch authored — rather than as an authored ticket.
+    ///
+    /// # Errors
+    ///
+    /// The ticket as it stood at the launch cannot be read.
+    pub fn rendered_at_launch(&self, batch: &str, slug: &str) -> Result<bool, Error> {
+        let Some(text) = work::read_text(&self.ticket_at_launch(batch, slug))? else {
+            return Ok(false);
+        };
+        let Some((_, body)) = crate::verify::ticket::front_matter(&text) else {
+            return Ok(false);
+        };
+        Ok(self.gathering.last_written.iter().any(|written| {
+            written.batch == batch
+                && written.ticket == slug
+                && written.content.trim_end() == body.trim_end()
+        }))
+    }
 }
 
 /// Every snapshot directory under `feedback/.snapshots/`, by name.

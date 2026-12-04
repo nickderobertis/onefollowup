@@ -111,7 +111,8 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
         // Each quoted item's ticket file, where the batch holds none: the authored ticket of the
         // batch of this checkout that filed the item, for a batch a person added to its Owning
         // runs field; otherwise built from what onefollowup last wrote to it — a batch filed
-        // before onefollowup, or from another clone.
+        // before onefollowup, or from another clone — which `comments check` and settle then
+        // hold as the destination's rendering (`Snapshotted::rendered_at_launch`).
         for one in chosen {
             let Some(written) = snapshotted.last_written(&one.issue) else {
                 continue;
@@ -167,15 +168,7 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
 
 /// The body of the authored ticket file `text`, after its front matter.
 fn authored_body(text: &str) -> Option<String> {
-    let rest = text.strip_prefix("---\n")?;
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            return Some(rest[offset + line.len()..].to_owned());
-        }
-        offset += line.len();
-    }
-    None
+    crate::verify::ticket::front_matter(text).map(|(_, body)| body.to_owned())
 }
 
 /// A ticket file holding `written`: its title, its record under `key`, and its content —

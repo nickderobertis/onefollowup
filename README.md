@@ -1469,8 +1469,11 @@ verbs, its destination work three store calls:
    anchor with the reply opening and markers its reply carries. Where the batch holds no ticket
    file for a quoted issue — a batch a person added to its Owning runs field, a ticket filed
    before this release, or from another clone — launching writes one: the ticket a batch of this
-   checkout authored for the item where it holds one, otherwise what onefollowup last wrote,
-   each carrying the record as the board's fields read it. The answering agent changes the
+   checkout authored for the item where it holds one, otherwise what onefollowup last wrote —
+   the destination's rendering of the ticket — each carrying the record as the board's fields
+   read it. A ticket that stood at the launch as that rendering is held by `comments check`
+   only to what the agent's change adds, and settle writes its body as it stands, never
+   rendering it again, against the same last-written baseline. The answering agent changes the
    quoted issues' tickets in the batch's tickets directory — `status: cancelled` withdraws one —
    posts one reply per comment through the store, and writes its account,
    `feedback/<batch>/<stamp>.responses.json`. Each batch's tickets are kept as they stood at the

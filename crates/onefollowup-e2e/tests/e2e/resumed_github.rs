@@ -75,8 +75,6 @@ fn staged(github: &LoopbackGitHub, items: &[&str], state_home: &Path) -> World {
     world.answer(BATCH, &answers);
     let checked = world.ok("check", &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], true, "{checked}");
-    // The board this host filed the tickets on holds them.
-    github.hold("resume-org", items);
     std::fs::write(
         world.root.join("onetaskgraph.yaml"),
         format!(

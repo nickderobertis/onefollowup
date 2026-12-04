@@ -443,8 +443,7 @@ fn a_batch_is_prepared_verified_checked_published_and_settled_in_a_handful_of_st
     assert_eq!(summary[0]["writes"], 6);
 
     // The store operations, each attributed to its phase: nothing reached the destination
-    // before publish but prepare's two reads and the agent's one search; publish lists this
-    // host's items once before writing a bound one.
+    // before publish but prepare's two reads and the agent's one search.
     let operations = world.destination_operations();
     let named: Vec<(&str, &str)> = operations
         .iter()
@@ -456,7 +455,6 @@ fn a_batch_is_prepared_verified_checked_published_and_settled_in_a_handful_of_st
             ("prepare", "find"),
             ("prepare", "read"),
             ("agent", "find"),
-            ("publish", "list"),
             ("publish", "copy"),
             ("publish", "copy"),
             ("publish", "update-many"),

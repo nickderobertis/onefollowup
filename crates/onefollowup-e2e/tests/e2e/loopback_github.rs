@@ -110,9 +110,6 @@ struct Held {
     filed: Option<crate::loopback_boards::Filed>,
     /// The board a comment pass reads and writes, on a commenting loopback.
     commenting: Option<crate::loopback_comments::Ledger>,
-    /// The issues each owner's board holds, on the single-issue loopback: what a listing of
-    /// the board answers.
-    holding: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// One request the loopback answered, as it charged it.
@@ -358,18 +355,6 @@ impl LoopbackGitHub {
             }
         });
         Self { port, held, token }
-    }
-
-    /// Hold `issues` on `owner`'s board, on the single-issue loopback: a listing of that board
-    /// answers them, each filed by this host as [`issue`] reads it.
-    pub fn hold(&self, owner: &str, issues: &[&str]) {
-        self.held
-            .lock()
-            .expect("the log")
-            .holding
-            .entry(owner.to_owned())
-            .or_default()
-            .extend(issues.iter().map(|issue| (*issue).to_owned()));
     }
 
     /// Go wrong as `faults` says from now on: the single-issue loopback alone.
@@ -763,9 +748,6 @@ fn graphql(received: &Received, held: &mut Held) -> Value {
         }
         _ => {}
     }
-    if let Some(answer) = listing(received, held) {
-        return answer;
-    }
     if received.adds_comment() {
         let input = variables["input"].clone();
         return json!({"data": {"addComment": add_comment(&input, held)}});
@@ -775,56 +757,6 @@ fn graphql(received: &Received, held: &mut Held) -> Value {
         return json!({"data": {"node": issue(id)}});
     }
     json!({"data": null, "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to a node"}]})
-}
-
-/// The answer to a read of the board's items — the whole board, its open items, one field
-/// filter's, or the board-scoped issue search a whole-board read completes itself with — on the
-/// single-issue loopback: every issue the owner's board holds ([`LoopbackGitHub::hold`]), each
-/// as [`issue`] reads it; `None` for any other document.
-fn listing(received: &Received, held: &Held) -> Option<Value> {
-    let name = crate::loopback_boards::name_of(&received.document);
-    let holding =
-        |owner: &str| -> Vec<String> { held.holding.get(owner).cloned().unwrap_or_default() };
-    if name == "SEARCH_ISSUES" {
-        let search = received.variables["search"].as_str().unwrap_or_default();
-        let owner = search
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("project:"))
-            .and_then(|project| project.split_once('/'))
-            .map_or("", |(owner, _)| owner);
-        let nodes: Vec<Value> = holding(owner).iter().map(|id| issue(id)).collect();
-        return Some(json!({"data": {"search": {
-            "nodes": nodes,
-            "pageInfo": {"hasNextPage": false, "endCursor": null},
-        }}}));
-    }
-    let root = match name.as_str() {
-        "BOARD" => "owner",
-        "OPEN_ITEMS" => "openItems",
-        "FIELD_ITEMS" => "fieldItems",
-        _ => return None,
-    };
-    let owner = received.variables["owner"].as_str().unwrap_or_default();
-    let nodes: Vec<Value> = holding(owner)
-        .iter()
-        .map(|id| {
-            let mut content = issue(id);
-            let mut item = content["projectItems"]["nodes"][0].clone();
-            if let Some(object) = content.as_object_mut() {
-                for key in ["projectItems", "boards", "blockedBy"] {
-                    object.remove(key);
-                }
-            }
-            item["content"] = content;
-            item
-        })
-        .collect();
-    Some(json!({"data": {root: {"projectV2": {
-        "id": "PVT_board",
-        "title": "followups",
-        "fields": {"nodes": [status_field()], "pageInfo": {"hasNextPage": false}},
-        "items": {"nodes": nodes, "pageInfo": {"hasNextPage": false, "endCursor": null}},
-    }}}}))
 }
 
 /// The board every issue of the loopback is on: project 7, with a Status field.
@@ -848,10 +780,7 @@ fn issue(id: &str) -> Value {
         "id": id,
         "number": 1,
         "title": "widgets: the export dialog drops unicode titles",
-        "body": format!(
-            "The export dialog drops unicode titles.\n\n<!-- onetaskgraph.metadata\n{}\n-->",
-            json!({"orchestrator.follow-up": {"host": crate::world::HOST}})
-        ),
+        "body": "The export dialog drops unicode titles.",
         "url": "https://github.com/example/widgets/issues/1",
         "createdAt": "2026-10-01T00:00:00Z",
         "updatedAt": "2026-10-01T00:00:00Z",

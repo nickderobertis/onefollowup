@@ -54,6 +54,9 @@ pub struct BoardIssue {
     pub status: String,
     /// How many labels it carries: each answered as one of the board's labels.
     pub labels: usize,
+    /// Each text field it holds a value of, by the field's name: on a filing board, its Host
+    /// and Owning runs.
+    pub texts: Vec<(String, String)>,
     /// Normalized title and body, for search.
     title_words: String,
     body_words: String,
@@ -86,6 +89,7 @@ impl BoardIssue {
             state_reason: state_reason.map(str::to_owned),
             status: status.to_owned(),
             labels: 0,
+            texts: Vec::new(),
             title_words,
             body_words,
         }
@@ -98,6 +102,14 @@ impl BoardIssue {
     pub fn with_body(mut self, body: String) -> Self {
         self.body_words = normalized(visible(&body));
         self.body = body;
+        self
+    }
+
+    /// The same issue, its text field `field` holding `text`.
+    #[must_use]
+    pub fn with_text(mut self, field: &str, text: &str) -> Self {
+        self.texts.retain(|(name, _)| name != field);
+        self.texts.push((field.to_owned(), text.to_owned()));
         self
     }
 
@@ -449,10 +461,15 @@ fn node(board: &Board, issue: &BoardIssue) -> Value {
                 "id": format!("PVTI_{}", issue.id),
                 "updatedAt": "2026-10-01T00:00:00Z",
                 "project": {"id": board.project_id(), "number": board.number},
-                "fieldValues": {"nodes": [{
+                "fieldValues": {"nodes": std::iter::once(json!({
                     "name": issue.status,
                     "field": {"id": "F_status", "name": "Status", "options": status_field()["options"].clone()},
-                }], "pageInfo": {"hasNextPage": false}},
+                }))
+                .chain(issue.texts.iter().map(|(name, text)| json!({
+                    "text": text,
+                    "field": {"id": text_field_id(name), "name": name},
+                })))
+                .collect::<Vec<_>>(), "pageInfo": {"hasNextPage": false}},
             }],
             "pageInfo": {"hasNextPage": false, "endCursor": null},
         },
@@ -816,6 +833,18 @@ fn priority_field() -> Value {
     ]})
 }
 
+/// The id of the filing board's text field `name`.
+fn text_field_id(name: &str) -> String {
+    format!("F_{}", name.to_lowercase().replace(' ', "_"))
+}
+
+/// The filing board's text fields projecting each ticket record's host and owning runs.
+fn owner_fields() -> [Value; 2] {
+    ["Host", "Owning runs"].map(|name| {
+        json!({"__typename": "ProjectV2Field", "id": text_field_id(name), "name": name, "dataType": "TEXT"})
+    })
+}
+
 /// The board's text field onetaskgraph writes a copied item's origin to.
 fn origin_field() -> Value {
     json!({"__typename": "ProjectV2Field", "id": "F_origin", "name": "onetaskgraph.origin", "dataType": "TEXT"})
@@ -1012,6 +1041,11 @@ impl Filed {
                 "onetaskgraph.origin",
                 input["value"]["text"].as_str().map(str::to_owned),
             ),
+            "F_host" => ("Host", input["value"]["text"].as_str().map(str::to_owned)),
+            "F_owning_runs" => (
+                "Owning runs",
+                input["value"]["text"].as_str().map(str::to_owned),
+            ),
             other => panic!("a filing board has no field {other}"),
         };
         let value = value.unwrap_or_else(|| panic!("no option of {name} in {input}"));
@@ -1031,6 +1065,8 @@ impl Filed {
         let name = match input["fieldId"].as_str().unwrap_or_default() {
             "F_priority" => "Priority",
             "F_origin" => "onetaskgraph.origin",
+            "F_host" => "Host",
+            "F_owning_runs" => "Owning runs",
             other => panic!("a filing board clears no field {other}"),
         };
         self.fields
@@ -1089,6 +1125,7 @@ impl Filed {
                 {
                     nodes.push(priority_field());
                     nodes.push(origin_field());
+                    nodes.extend(owner_fields());
                 }
             }
         }
@@ -1128,6 +1165,17 @@ impl Filed {
             {
                 values.push(json!({"text": origin, "field": origin_field()}));
             }
+            for name in ["Host", "Owning runs"] {
+                let Some(text) = written.and_then(|fields| fields.get(name)) else {
+                    continue;
+                };
+                values.retain(|value| value["field"]["name"] != name);
+                if !text.is_empty() {
+                    values.push(
+                        json!({"text": text, "field": {"id": text_field_id(name), "name": name}}),
+                    );
+                }
+            }
         }
     }
 }
@@ -1143,7 +1191,10 @@ pub fn answer_filing(
 ) -> Option<Answered> {
     let variables = &received.variables;
     let document = name_of(&received.document);
-    let fields = || json!({"nodes": [status_field(), priority_field(), origin_field()], "pageInfo": {"hasNextPage": false}});
+    let fields = || {
+        let [host, runs] = owner_fields();
+        json!({"nodes": [status_field(), priority_field(), origin_field(), host, runs], "pageInfo": {"hasNextPage": false}})
+    };
     let board_of = |owner: &Value, number: &Value| {
         boards
             .iter()
@@ -1294,6 +1345,61 @@ pub fn answer_filing(
                 "title": format!("{} board {}", board.owner, board.number),
                 "fields": fields(),
                 "items": {"nodes": items, "pageInfo": {"hasNextPage": false, "endCursor": null}},
+            }}))})
+        }
+        // The board's items one Host field filter answers — `host:"<value>"`, matching the
+        // whole value case-insensitively, or the `no:host` bucket — a page at a time.
+        "FIELD_ITEMS" => {
+            let filter = variables["filter"].as_str().unwrap_or_default();
+            let wanted = filter
+                .strip_prefix("host:\"")
+                .and_then(|rest| rest.strip_suffix('"'));
+            assert!(
+                wanted.is_some() || filter == "no:host",
+                "the filing boards filter by no {filter}; grow loopback_boards.rs"
+            );
+            let board = boards.iter().find(|board| {
+                board.owner == variables["owner"].as_str().unwrap_or_default()
+                    && Some(board.number) == variables["number"].as_u64()
+            });
+            let items: Vec<Value> = board
+                .map(|board| {
+                    board
+                        .issues
+                        .iter()
+                        .map(|issue| {
+                            let mut content = node(board, issue);
+                            filed.overlay(&mut content);
+                            let mut item = content["projectItems"]["nodes"][0].clone();
+                            if let Some(held) = content.as_object_mut() {
+                                held.remove("projectItems");
+                            }
+                            item["content"] = content;
+                            item
+                        })
+                        .filter(|item| {
+                            let host = item["fieldValues"]["nodes"]
+                                .as_array()
+                                .and_then(|values| {
+                                    values.iter().find(|value| value["field"]["name"] == "Host")
+                                })
+                                .and_then(|value| value["text"].as_str())
+                                .filter(|text| !text.is_empty());
+                            match wanted {
+                                Some(value) => {
+                                    host.is_some_and(|host| host.eq_ignore_ascii_case(value))
+                                }
+                                None => host.is_none(),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"fieldItems": board.map(|board| json!({"projectV2": {
+                "id": board.project_id(),
+                "title": format!("{} board {}", board.owner, board.number),
+                "fields": fields(),
+                "items": crate::loopback_comments::paged(items, &variables["first"], &variables["after"]),
             }}))})
         }
         // Whether the board's Project is public: the private board's is not.

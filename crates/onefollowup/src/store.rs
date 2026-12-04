@@ -986,6 +986,30 @@ impl Store {
         self.settings.get(name)?.get(key).cloned()
     }
 
+    /// Whether the store's configuration has the source `name` project the metadata location
+    /// `key`/`path` onto a board field a person can edit — an entry of its `metadata_fields`
+    /// naming that key and path. A source projecting nothing there answers a projected match
+    /// from each task's stored metadata alone.
+    #[must_use]
+    pub fn projects(&self, name: &str, key: &str, path: &[&str]) -> bool {
+        self.source_setting(name, "metadata_fields")
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    field.get("key").and_then(Value::as_str) == Some(key)
+                        && field
+                            .get("path")
+                            .and_then(Value::as_array)
+                            .is_some_and(|at| {
+                                at.iter()
+                                    .map(Value::as_str)
+                                    .eq(path.iter().map(|one| Some(*one)))
+                            })
+                })
+            })
+    }
+
     /// Who the store's configuration declares can read the source `name`, as declared, asking
     /// the source nothing. `None` for a source it does not declare.
     #[must_use]

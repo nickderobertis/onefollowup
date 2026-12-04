@@ -203,7 +203,7 @@ fn spelled(at: &DateTime<Utc>) -> String {
 }
 
 /// One page of `rows` after the cursor `after`, `first` long.
-fn paged(rows: Vec<Value>, first: &Value, after: &Value) -> Value {
+pub fn paged(rows: Vec<Value>, first: &Value, after: &Value) -> Value {
     let offset = offset_of(after);
     let first = usize::try_from(first.as_u64().unwrap_or(100)).unwrap_or(100);
     let end = (offset + first).min(rows.len());

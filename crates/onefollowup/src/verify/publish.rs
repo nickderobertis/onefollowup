@@ -95,8 +95,8 @@ struct Publishing<'a, 'b> {
 type Held = (String, String);
 
 /// The board's Host and Owning runs fields of each existing item this publish writes, read
-/// by one field-narrowed `task list` per destination — the items whose Host field names this
-/// host — the first time a write there needs them. Only the host an item's Host field names
+/// by one field-narrowed `task list` per destination projecting a Host field — the items whose
+/// Host field names this host — the first time a write there needs them. Only the host an item's Host field names
 /// writes it, and none but the comment pass's takeover-ending write reaches an item under
 /// takeover.
 struct Hosting<'a> {
@@ -137,7 +137,14 @@ impl<'a> Hosting<'a> {
             .split_once(':')
             .map(|(source, _)| source.to_owned())
             .unwrap_or_default();
-        if source == self.drafts || self.created.borrow().contains(item) {
+        // A destination projecting no Host field has no Host but the record's, which prepare
+        // read and the version hold keeps: there is nothing a person reassigns, and no listing.
+        if source == self.drafts
+            || self.created.borrow().contains(item)
+            || !self
+                .store
+                .projects(&source, &self.key, &[crate::comments::ownership::HOST])
+        {
             return Ok(None);
         }
         if !self.listed.borrow().contains_key(&source) {

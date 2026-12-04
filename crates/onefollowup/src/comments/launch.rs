@@ -115,7 +115,15 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
             };
             let path = batch.work.ticket(batch_id, &written.ticket);
             if work::read_text(&path)?.is_none() {
-                work::write_text(&path, &ticket_text(&pass.record_key(), written))?;
+                let board = snapshotted
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|item| item.id == one.issue);
+                work::write_text(
+                    &path,
+                    &ticket_text(&pass.record_key(), written, batch_id, board),
+                )?;
             }
         }
         // Every ticket of the batch as it stands at the launch, so `comments check` and settle
@@ -140,10 +148,36 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
     })
 }
 
-/// A ticket file holding `written`: its title, its record under `key`, and its content.
-fn ticket_text(key: &str, written: &crate::formats::gathering::LastWritten) -> String {
+/// A ticket file holding `written`: its title, its record under `key`, and its content — the
+/// record as the board's fields read it at the gathering (`board`): the host its Host field
+/// names, and `batch`, which its Owning runs field names last, among its owning runs. So the
+/// batch a person's field edit made the owner may change the ticket, and the record it writes
+/// is the one the fields show.
+fn ticket_text(
+    key: &str,
+    written: &crate::formats::gathering::LastWritten,
+    batch: &str,
+    board: Option<&crate::formats::snapshot::SnapshotItem>,
+) -> String {
+    let mut record = written.record.clone();
+    if let Value::Object(map) = &mut record {
+        if let Some(host) = board.and_then(|item| item.host.as_ref()) {
+            map.insert(
+                crate::comments::ownership::HOST.to_owned(),
+                Value::from(host.clone()),
+            );
+        }
+        let runs = map
+            .entry(crate::comments::ownership::OWNING_RUNS)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(runs) = runs
+            && !runs.iter().any(|run| run.as_str() == Some(batch))
+        {
+            runs.push(Value::from(batch));
+        }
+    }
     let mut metadata = Map::new();
-    metadata.insert(key.to_owned(), written.record.clone());
+    metadata.insert(key.to_owned(), record);
     format!(
         "---\ntitle: {}\nmetadata: {}\n---\n{}\n",
         serde_json::to_string(&written.title).unwrap_or_default(),

@@ -8,9 +8,9 @@
 //!   200 open ones this host's by their Host field, every ticket's Host and Owning runs fields
 //!   projecting its record. On it, 40 people's comments on 20 of this host's tickets owned by 6
 //!   batches — 2 of them filed before this clone answered comments, none with a local record — 2
-//!   of those tickets' Owning runs fields edited by a person, 2 tickets reassigned here from a
-//!   second host each carrying 3 comments from before the watermark, and 20 of the second host's
-//!   tickets commented on since it. Gathered once at a page size of 100, answered by one
+//!   of those tickets' Owning runs fields edited by a person, 2 others reassigned here from a
+//!   second host by their Host field, each carrying 3 of the comments from before the watermark,
+//!   and 20 of the second host's tickets commented on since it. Gathered once at a page size of 100, answered by one
 //!   dispatch per owning batch, 10 tickets changed by the answers, settled once: every request
 //!   from `comments gather` to `comments settle`, the detail giving each store operation's
 //!   items, requests and points.
@@ -64,7 +64,9 @@ fn detail(world: &World) -> String {
 }
 
 /// The pass's board: `(board, this host's commented issues with the batch owning each, the
-/// reassigned issues)`.
+/// reassigned issues)`. This host's 200 open tickets by their Host field are every third of the
+/// first 600; the first 20 carry 40 comments: 16 carry 2 each, the 2 whose Owning runs field a
+/// person extended 1 each, and the 2 reassigned here 3 each from before the watermark.
 fn pass_board() -> (Vec<Item>, Vec<(String, String)>, Vec<String>) {
     let hosts = [THIS_HOST, OTHER_HOST, THIRD_HOST];
     let mut items = Vec::new();
@@ -72,7 +74,7 @@ fn pass_board() -> (Vec<Item>, Vec<(String, String)>, Vec<String>) {
     let mut theirs_commented = 0;
     let mut commented_ours: Vec<(String, String)> = Vec::new();
     let mut reassigned: Vec<String> = Vec::new();
-    // Which of this host's first 20 open tickets each batch owns: 4, 4, 3, 3, 3, 3.
+    // Which batch owns each of this host's first 20 open tickets: 4, 4, 3, 3, 3, 3.
     let owner_of = |at: usize| match at {
         0..4 => 0,
         4..8 => 1,
@@ -91,18 +93,45 @@ fn pass_board() -> (Vec<Item>, Vec<(String, String)>, Vec<String>) {
             let mut item = ticket(number, &cause, host, &[batch], ago(2000));
             if ours < 20 {
                 let mut owner = batch.to_owned();
-                // Two Owning runs fields a person extended with another batch of this host.
-                if ours == 18 || ours == 19 {
-                    owner = BATCHES[ours - 18].to_owned();
-                    item.runs = Some(format!("{batch}\n{owner}"));
-                }
-                for one in 0..2 {
-                    commented(
-                        &mut item,
-                        &format!("person-{ours}-{one}"),
-                        ago(100 - i64::try_from(ours * 2 + one).unwrap_or(0)),
-                        "Is this still seen after the last release?",
-                    );
+                match ours {
+                    // Two Owning runs fields a person extended with another batch of this host.
+                    16 | 17 => {
+                        owner = BATCHES[ours - 16].to_owned();
+                        item.runs = Some(format!("{batch}\n{owner}"));
+                        commented(
+                            &mut item,
+                            &format!("person-{ours}-0"),
+                            ago(100 - i64::try_from(ours * 2).unwrap_or(0)),
+                            "Is this still seen after the last release?",
+                        );
+                    }
+                    // Two the second host had taken, reassigned here by a person who named
+                    // this host's batch to own them; three comments from before the watermark.
+                    18 | 19 => {
+                        let earlier = format!("nightly-2026-09-{:02}", at % 28 + 1);
+                        item = ticket(number, &cause, OTHER_HOST, &[&earlier], ago(2000));
+                        item.host = Some(THIS_HOST.to_owned());
+                        item.runs = Some(format!("{earlier}\n{owner}"));
+                        for one in 0..3 {
+                            commented(
+                                &mut item,
+                                &format!("reporter-{number}-{one}"),
+                                ago(600 - one),
+                                "This keeps happening on the build farm.",
+                            );
+                        }
+                        reassigned.push(item.id.clone());
+                    }
+                    _ => {
+                        for one in 0..2 {
+                            commented(
+                                &mut item,
+                                &format!("person-{ours}-{one}"),
+                                ago(100 - i64::try_from(ours * 2 + one).unwrap_or(0)),
+                                "Is this still seen after the last release?",
+                            );
+                        }
+                    }
                 }
                 commented_ours.push((item.id.clone(), owner));
             }
@@ -116,30 +145,14 @@ fn pass_board() -> (Vec<Item>, Vec<(String, String)>, Vec<String>) {
             item.open = false;
             item.status = "Done".to_owned();
         }
-        if host == OTHER_HOST && open {
-            if reassigned.len() < 2 {
-                // Reassigned here by a person, who named this host's batch to own it; three
-                // comments from before the watermark.
-                item.host = Some(THIS_HOST.to_owned());
-                item.runs = Some(format!("{batch}\n{}", BATCHES[2]));
-                for one in 0..3 {
-                    commented(
-                        &mut item,
-                        &format!("reporter-{number}-{one}"),
-                        ago(600 - one),
-                        "This keeps happening on the build farm.",
-                    );
-                }
-                reassigned.push(item.id.clone());
-            } else if theirs_commented < 20 {
-                commented(
-                    &mut item,
-                    &format!("watcher-{number}"),
-                    ago(90),
-                    "Seen on the second host's run too.",
-                );
-                theirs_commented += 1;
-            }
+        if host == OTHER_HOST && open && theirs_commented < 20 {
+            commented(
+                &mut item,
+                &format!("watcher-{number}"),
+                ago(90),
+                "Seen on the second host's run too.",
+            );
+            theirs_commented += 1;
         }
         items.push(item);
     }
@@ -215,8 +228,8 @@ fn a_realistic_comment_pass_records_the_graphql_points_it_spends() {
         .map(|count| count.as_u64().unwrap_or_default())
         .sum();
     assert_eq!(
-        selected, 46,
-        "40 comments and the 6 behind the watermark: {gathered}"
+        selected, 40,
+        "34 comments since the watermark and the 6 behind it: {gathered}"
     );
     assert_eq!(
         gathered["takeovers"].as_array().map(Vec::len),
@@ -265,7 +278,7 @@ fn a_realistic_comment_pass_records_the_graphql_points_it_spends() {
         .iter()
         .map(|launch| launch["verified"].as_u64().unwrap_or_default())
         .sum();
-    assert_eq!(verified, 46, "{settled}");
+    assert_eq!(verified, 40, "{settled}");
     assert!(settled.get("needs_attention").is_none(), "{settled}");
     let ledger = github.ledger();
     let written: std::collections::BTreeSet<&str> = ledger

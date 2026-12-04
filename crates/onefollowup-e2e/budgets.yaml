@@ -38,11 +38,12 @@ budgets:
   # `actualCost`. Basis, by arithmetic over the board-field design at the workload's shape (667
   # items carry this host's Host field, at 100 a page, 2 points a page): the gathering's
   # field-narrowed task list, 7 filter pages and the `no:host` bucket, 16; its comments since the
-  # watermark, a 20-row issue search naming the 40 candidates in 2 pages and one detail batch for
-  # each, 4; the 2 reassigned tickets' whole history, read by their own ids, about 2; the settle's
-  # verifying read of 22 tickets in one batch, 1; its write-time field-narrowed task list, 16; and
-  # its update-many of 12 tickets — the 10 changed and the 2 takeovers ended — in batches of 11,
-  # about 3: about 42, held at 60 for the paging a busier board adds. The reporter runs after this
+  # watermark, an issue search naming the 18 tickets of this host's commented since it in 2 pages
+  # and one detail batch for each, 4; the 2 reassigned tickets' whole history, read by their own
+  # ids, 1; the settle's verifying read of the 20 commented tickets in one batch, 1; its
+  # write-time field-narrowed task list, 16; and its update-many of the 18 tickets it writes —
+  # the 10 changed and the 2 takeovers ended among them — in 3 batches, 3: 41, held at 60 for
+  # the paging a busier board adds. The reporter runs after this
   # crate's `test` target built its test binary, so cargo only checks freshness and one test reads
   # one telemetry file: about 60 seconds on a loaded shared host.
   - id: comment-pass-graphql-points
@@ -52,8 +53,9 @@ budgets:
       source, each at its published price — a 2,000-ticket board of 3 hosts, 600 open and 200 of
       those this host's by their Host field; 40 people's comments on 20 of this host's tickets
       owned by 6 batches, 2 of them filed before this clone answered comments and none with a
-      local record; 2 Owning runs fields a person edited; 2 tickets reassigned here from a second
-      host, each with 3 comments from before the watermark; 20 of the second host's tickets
+      local record; 2 of those tickets' Owning runs fields a person edited; 2 others reassigned
+      here from a second host by their Host field, each with 3 of the comments from before the
+      watermark; 20 of the second host's tickets
       commented on since it; read at a page size of 100, gathered once, answered by one dispatch
       per owning batch, 10 tickets changed, settled once. The detail gives each destination store
       operation — the field-narrowed task list, the comments-since listing, the whole-history

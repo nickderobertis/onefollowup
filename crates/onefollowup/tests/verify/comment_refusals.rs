@@ -42,7 +42,7 @@ fn each_comment_verb_refuses_what_breaks_its_rules_and_names_what_to_do() {
         "",
     );
     assert!(
-        refused.contains("has filed no ticket on this host"),
+        refused.contains("naming batch `nightly-2026-12-31` last"),
         "{refused}"
     );
 
@@ -78,7 +78,8 @@ fn each_comment_verb_refuses_what_breaks_its_rules_and_names_what_to_do() {
     )
     .expect("deferred");
 
-    // An item of this host that no batch here filed: its comment is left, naming why.
+    // An item of this host whose batch left no record here: its comment is selected for the
+    // batch its record's `owning_runs` names last, as the board says.
     world.item(
         "followups",
         "filed-elsewhere",
@@ -108,13 +109,8 @@ fn each_comment_verb_refuses_what_breaks_its_rules_and_names_what_to_do() {
         .expect("the record"),
     )
     .expect("JSON");
-    assert!(
-        elsewhere_record["left"]
-            .as_array()
-            .expect("left")
-            .iter()
-            .any(|left| left["comment"] == "20261101T090000Z-1"
-                && left["reason"] == "no batch of this host filed the item, so none answers it"),
+    assert_eq!(
+        elsewhere_record["selection"]["nightly-2026-10-01"][0]["comment"], "20261101T090000Z-1",
         "{elsewhere_record}"
     );
     // A watermark that is no instant is refused, naming its file.
@@ -143,6 +139,11 @@ fn each_comment_verb_refuses_what_breaks_its_rules_and_names_what_to_do() {
         "",
     );
     assert_eq!(unadmitted["selected"], json!({}), "{unadmitted}");
+    assert_eq!(
+        unadmitted["unanswered"].as_array().map(Vec::len),
+        Some(4),
+        "a comment no admitted batch owns is named unanswered, not dropped: {unadmitted}"
+    );
     let record: Value = serde_json::from_str(
         &std::fs::read_to_string(format!(
             "{}/snapshot.json",
@@ -156,11 +157,10 @@ fn each_comment_verb_refuses_what_breaks_its_rules_and_names_what_to_do() {
             .as_array()
             .expect("left")
             .iter()
-            .filter(|left| left["issue"] != "followups:filed-elsewhere")
             .all(|left| left["reason"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("is not a batch id `batch_id_pattern` admits")),
+                .contains("which is no batch id `batch_id_pattern` admits")),
         "{record}"
     );
     let dry = world.ok("gather", &["comments", "gather", "--dry-run"], "");

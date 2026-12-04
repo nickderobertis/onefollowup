@@ -732,14 +732,21 @@ fn responses_round_trip() {
 
 #[test]
 fn snapshots_and_their_launch_round_trip() {
-    round_trips::<Snapshot>("snapshot/snapshot.json");
-    refused::<Snapshot>("snapshot/snapshot-schema1.json", "snapshot", "1", 2);
-    refused::<Snapshot>("snapshot/snapshot-schema3.json", "snapshot", "3", 2);
+    let snapshot = round_trips::<Snapshot>("snapshot/snapshot.json");
+    assert!(snapshot.items[1].takeover && !snapshot.items[0].takeover);
+    assert_eq!(snapshot.unanswered[0].comment, "IC_kwDOA1003");
+    refused::<Snapshot>("snapshot/snapshot-schema1.json", "snapshot", "1", 3);
+    refused::<Snapshot>("snapshot/snapshot-schema2.json", "snapshot", "2", 3);
+    refused::<Snapshot>("snapshot/snapshot-schema4.json", "snapshot", "4", 3);
     round_trips::<Launched>("snapshot/launched.json");
     let gathering = round_trips::<Gathering>("gathering/gathering.json");
     assert_eq!(gathering.listings["followups"].comments.len(), 2);
+    assert_eq!(gathering.listings["followups"].tasks[0].projected.len(), 2);
+    assert_eq!(gathering.takeovers[0].item, "followups:item-43");
     assert_eq!(gathering.last_written[0].item, "followups:item-42");
-    refused::<Gathering>("gathering/gathering-schema2.json", "gathering", "2", 1);
+    assert_eq!(gathering.last_written[1].stored_as, None);
+    refused::<Gathering>("gathering/gathering-schema1.json", "gathering", "1", 2);
+    refused::<Gathering>("gathering/gathering-schema3.json", "gathering", "3", 2);
     refused::<Launched>("snapshot/launched-schema2.json", "launched record", "2", 1);
 }
 

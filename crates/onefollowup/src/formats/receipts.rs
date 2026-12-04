@@ -11,6 +11,11 @@
 //! refuse its text where it lands, carrying that refusal's [`BoundaryDetail`]. It is written
 //! only when a screen refused a write, so every journal an earlier release wrote reads as it
 //! stands, and it stays in the journal under `.onefollowup/`: nothing of it is sent anywhere.
+//!
+//! Three error kinds are added within schema 3 for a write `publish` withheld because the
+//! board's fields do not let this host write the item now — [`REASSIGNED_AWAY`],
+//! [`AWAITING_TAKEOVER`] and [`RUNS_SHORTENED`] ([`HELD_TO_BOARD`] lists them). Each is
+//! written only when the write-time listing withheld a write, and a later publish resends it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -222,6 +227,18 @@ pub struct Condition {
 /// The error kind of a write withheld because the public boundary would refuse it where it
 /// lands: it awaits a rewrite of its text, and nothing resends it as it stands.
 pub const BOUNDARY_REFUSED: &str = "boundary-refused";
+
+/// The error kind of a write withheld because its item's Host field names another host, or the
+/// write-time listing did not list it.
+pub const REASSIGNED_AWAY: &str = "reassigned-away";
+/// The error kind of a write withheld because its item is under takeover: its Host field names
+/// this host while its record names another, until the comment pass ends the takeover.
+pub const AWAITING_TAKEOVER: &str = "awaiting-takeover";
+/// The error kind of a write withheld because its item's Owning runs field is shortened and
+/// disagrees with its record, so no write may carry it.
+pub const RUNS_SHORTENED: &str = "owning-runs-shortened";
+/// Every error kind of a write held to the board's fields, which a later publish resends.
+pub const HELD_TO_BOARD: [&str; 3] = [REASSIGNED_AWAY, AWAITING_TAKEOVER, RUNS_SHORTENED];
 
 /// Why a write failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,9 @@
-//! A comment snapshot's record (schema 2), `feedback/.snapshots/<stamp>/snapshot.json`, and
+//! A comment snapshot's record (schema 3), `feedback/.snapshots/<stamp>/snapshot.json`, and
 //! its `launched.json` (schema 1), written once when the snapshot's dispatches launch.
+//!
+//! Schema 3 adds each item's `takeover` — reassigned to this host by its Host field, its record
+//! naming another — and `unanswered`, each person's comment the gathering excluded for a reason
+//! that does not exempt it.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -37,6 +41,26 @@ pub struct Snapshot {
     pub selection: IndexMap<String, Vec<Chosen>>,
     /// What was left out, and why.
     pub left: Vec<LeftOut>,
+    /// Each person's comment the gathering excluded for a reason that does not exempt it: no
+    /// batch owns its ticket by the board's fields. Each is unanswered.
+    pub unanswered: Vec<Unanswered>,
+}
+
+/// A person's comment a pass lists and no verified reply answers: excluded at gathering, its
+/// batch's launch failed, its batch's account unsound, or its reply not verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unanswered {
+    /// The item it is on, qualified.
+    pub item: String,
+    /// Its id.
+    pub comment: String,
+    /// Where a person opens it.
+    pub url: Option<String>,
+    /// When it last changed, at the backend's precision.
+    pub last_changed: String,
+    /// Why it is unanswered.
+    pub reason: String,
 }
 
 /// From when a board was read.
@@ -67,6 +91,10 @@ pub struct SnapshotItem {
     pub host: Option<String>,
     /// Its URL.
     pub url: Option<String>,
+    /// Whether it is under takeover: its Host field names this host while its record names
+    /// another, so its whole comment history was listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover: bool,
 }
 
 /// A batch's boundary.
@@ -121,7 +149,7 @@ pub enum LeftOutcome {
 
 impl Versioned for Snapshot {
     const FORMAT: &'static str = "snapshot";
-    const SCHEMA: u64 = 2;
+    const SCHEMA: u64 = 3;
     const STYLE: Style = Style::INDENTED;
 }
 

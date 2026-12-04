@@ -14,7 +14,7 @@ use crate::error::Error;
 use crate::formats::markers::FeedbackSnapshot;
 use crate::formats::responses::Responses;
 use crate::formats::snapshot::Chosen;
-use crate::verify::ticket::TicketFile;
+use crate::verify::ticket::{self, TicketFile};
 use crate::verify::tools;
 use crate::work;
 
@@ -32,6 +32,10 @@ pub struct Account {
     pub responses: Option<Responses>,
     /// The batch's tickets the agent changed since the launch, each of a quoted issue.
     pub changed: Vec<TicketFile>,
+    /// The slug of each changed ticket that stood at the launch as the destination's rendering
+    /// of it (`Snapshotted::rendered_at_launch`): settle writes its body as it stands, never
+    /// rendering it again.
+    pub rendered: Vec<String>,
     /// Each rule the account or the tickets break.
     pub problems: Vec<String>,
 }
@@ -193,6 +197,7 @@ pub fn hold(pass: &Pass<'_>, feedback: &Path) -> Result<Account, Error> {
         .map(|written| written.ticket.clone())
         .collect();
     let mut changed = Vec::new();
+    let mut rendered = Vec::new();
     for ticket in batch.tickets()? {
         let at_launch = snapshotted.ticket_at_launch(&batch_id, &ticket.slug);
         let before = work::read_text(&at_launch)?;
@@ -216,7 +221,23 @@ pub fn hold(pass: &Pass<'_>, feedback: &Path) -> Result<Account, Error> {
             ));
             continue;
         }
-        for problem in tools::filed_ticket_problems(&batch, &ticket) {
+        let mut found = tools::filed_ticket_problems(&batch, &ticket);
+        // A ticket that stood at the launch as the destination's rendering of it carries the
+        // rendering's shape — its collapsed blocks, its sections as the template laid them out
+        // — which no agent wrote: only what the agent's change adds is held against it.
+        if snapshotted.rendered_at_launch(&batch_id, &ticket.slug)? {
+            if let Some(text) = before.as_deref() {
+                let launched =
+                    ticket::parse(&ticket.slug, &at_launch, text, &batch.config.namespace);
+                for problem in tools::filed_ticket_problems(&batch, &launched) {
+                    if let Some(at) = found.iter().position(|one| *one == problem) {
+                        found.remove(at);
+                    }
+                }
+            }
+            rendered.push(ticket.slug.clone());
+        }
+        for problem in found {
             problems.push(format!("ticket `{}`: {problem}", ticket.slug));
         }
         changed.push(ticket);
@@ -228,6 +249,7 @@ pub fn hold(pass: &Pass<'_>, feedback: &Path) -> Result<Account, Error> {
         quoted,
         responses,
         changed,
+        rendered,
         problems,
     })
 }

@@ -141,7 +141,7 @@ pub fn targets(
             .iter()
             .any(|staged| rewrites(staged, &one.write));
         let awaiting = match landing::standing(&one) {
-            Standing::StoreRefused { .. } => None,
+            Standing::StoreRefused { .. } | Standing::HeldToBoard { .. } => None,
             Standing::AwaitingRewrite { .. } if rewritten => continue,
             Standing::AwaitingRewrite { detail, message } => Some(Awaiting { detail, message }),
             _ => continue,

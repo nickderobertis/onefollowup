@@ -224,9 +224,18 @@ fn an_unsound_account_is_refused_by_check_and_settle_writes_nothing_for_it() {
         replies_to(&world, &c[0], "20261101T102500Z-1"),
     ];
     assert_eq!(replies_after, replies_before);
-    assert!(
-        watermark(&world, DESTINATION).is_none(),
-        "the watermark stays where it was"
+    let earliest = settled["unanswered"]
+        .as_array()
+        .expect("unanswered")
+        .iter()
+        .filter_map(|one| one["last_changed"].as_str())
+        .min()
+        .expect("each comment of the unsound account is named unanswered")
+        .to_owned();
+    assert_eq!(
+        watermark(&world, DESTINATION).expect("a watermark")["since"].as_str(),
+        Some(earliest.as_str()),
+        "the watermark holds at the earliest unanswered comment: {settled}"
     );
 }
 

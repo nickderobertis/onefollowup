@@ -7,6 +7,7 @@ mod adoption;
 mod answering;
 mod assignees;
 mod baseline;
+mod board_loopback;
 mod board_record;
 mod boundary;
 mod comment_adoption;
@@ -35,11 +36,24 @@ mod safeguards;
 mod shapes;
 mod snapshot;
 mod snapshots;
+mod takeover_writes;
 mod template_data;
 mod template_edges;
 mod template_refusals;
 mod world;
 
+#[allow(
+    dead_code,
+    reason = "the e2e crate's comment board, of which these journeys use their own part"
+)]
+#[path = "../../../onefollowup-e2e/tests/e2e/loopback_comments.rs"]
+mod loopback_comments;
+#[allow(
+    dead_code,
+    reason = "what the e2e loopback charges a request by, which the in-process board does not"
+)]
+#[path = "../../../onefollowup-e2e/tests/e2e/loopback_wire.rs"]
+mod loopback_wire;
 #[path = "../../../onefollowup-e2e/tests/recorded_burn/mod.rs"]
 mod recorded_burn;
 #[path = "../support/mod.rs"]

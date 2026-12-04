@@ -41,11 +41,11 @@ library is the `onefollowup` crate.
 | `check --batch <ID>` | Hold the batch's dispositions — each that files a ticket to its input's duplicate candidates too — tickets, edges and staged writes to the rules before anything is written, and screen every write the next `publish` would send — the outbox's copies and comments, and each recorded write `publish` resends — against the public boundary where it lands (Private drafts, below): one `Engine::screen` per destination, each copy's ticket written to the local drafts source first, under the batch's project, as `publish` writes it (an update once it is there, so no check writes a second). A write whose body holds no reference to rewrite reads no board; one whose body may hold one — the shipped render's collapsed blocks among them — makes only the reads the copy's own reference rewriting makes, the locations of the sources declared private. Prints `{"schema_version": 1, "batch", "sound", "problems"}`, exiting 0 when no write is refused. A write the boundary refuses or the routes leave nowhere to land, and one awaiting a rewrite, is a problem and an entry of `refused` — `{"write", "op", "ticket" or "item" and "root_cause", "lands_on", "verdict", "surface", "terms", "reason"}`, `verdict` one of `refused`, `unplaceable` and `awaiting-rewrite` — and `check` then exits 1, printing its document and naming each such write, where it lands, its terms and its rewrite on stderr. The terms are printed on this host alone and written into no staged write, ticket or board. |
 | `publish --batch <ID>` | Send the staged writes in batched store calls — under relations, the batch's edges in one `task parent set-many` and one `task link add-many` — and receipt every outcome. It first resumes what an earlier publish of the pass left unresolved: each write no receipt confirms that one batched read-back of the destination does not find, and each the store refused as a whole call (`store-refused`, which also receipts a write the source refused for the request rather than its item: its credential rejected, its rate limit hit, or the source unreachable), sent with the checked outbox's, a write in both once; no `check` is needed when the outbox is empty, since a passing one held them — and so a resumed copy whose ticket file no longer reads as that check held it (as its digest when it was first sent renders, for an earlier release's record) is withheld, receipted `unchecked`, sending none of the change until the ticket is staged again and checked. An earlier copy whose ticket the read-back finds an item for at its destination is not resent, whatever that item's content now reads, and binds the ticket to it, so no copy creates a second; a comment already on its item and a re-estimate already holding its estimate are not resent either. Before each destination's copies and each source's comments it screens them against the public boundary, in one `Engine::screen`, and sends only what the screen admits — the admitted tickets in one copy, as before, and the admitted comments in one `comment add-many`; each write refused, or left nowhere to land, is receipted `boundary-refused` and sent nowhere (Recovering refused writes, below). A screen that fails receipts its writes `store-refused`, which the next publish resends. A comment staged on the item and root cause of a recorded one the boundary refuses supersedes it: the rewrite is sent and the refused body never; beside a recorded comment the boundary admits, both are sent. Exits 1 having written nothing when the read-back cannot tell whether an earlier write landed. It reports each destination call's progress on stderr (Progress, below). |
 | `settle --batch <ID>` | Read back only the writes no answer confirmed, record each refused for its own item in `pending.json`, run the `batch_settled` hook, retire the batch's working files. While a recorded write is unsent, unconfirmed (no answer recorded, and the read-back failed or was incomplete), `store-refused` or awaiting a rewrite (`boundary-refused`, or a comment an earlier release recorded refused for a private repository's term), it closes out nothing: it exits 1, still printing its document with `needs_attention` and each such write in `unresolved`, names each and the next action on stderr — `onefollowup publish --batch <ID>`, or for a write awaiting a rewrite the rewrite path: `onefollowup prepare --batch <ID>`, the verification's rewrite, `onefollowup check` until it passes, `onefollowup publish` — runs no hook, retires nothing and leaves the publish open. |
-| `comments gather [--batch <ID> \| --item <ID>] [--dry-run]` | List each destination's comments since its watermark in one comments-since listing — or every comment of the one item, or every item the batch filed — select each one to answer for the batch owning its item, and write the snapshot every later step reads (The comment pass, below). A dry run's result carries the `launch_command` that launches exactly that snapshot. |
+| `comments gather [--batch <ID> \| --item <ID> \| --since <RFC3339>] [--dry-run]` | List each destination's items whose Host field names this host, then their comments since the watermark (or `--since`) in one comments-since listing — or every comment of the one item, or of every item whose Owning runs field names the batch last — with each reassigned ticket's whole history; select each comment for the batch its Owning runs field names last, name each left out and why, and write the snapshot every later step reads (The comment pass, below). `--since` is refused beside `--item` or `--batch`, with nothing gathered. A dry run still writes its snapshot, and its result carries the `launch_command` that launches exactly that snapshot. |
 | `comments launches --snapshot <S>` | Claim the snapshot once and write one feedback file per batch it selected comments for, reading no destination; refused for a snapshot already launched, a dry run's older than `snapshot.launchable_for`, or one gathered before another sharing a comment was launched. |
 | `comments check --feedback <F>` | Hold a feedback dispatch's response account to its snapshot, and its batch's tickets to changing only quoted issues' tickets; `sound` says whether it breaks no rule. |
-| `comments settle --snapshot <S> [--launched <BATCH>=<FEEDBACK>]...` | Verify every reply in one batched read, send every ticket change in one `update-many`, record what did not certainly land in `pending.json`, and move the watermark when it may. Without `--launched`, every batch the snapshot launched. |
-| `comments answer [--dry-run]` | The comment pass in one verb: gather exactly as `comments gather`, plan the launches exactly as `comments launches --snapshot` that snapshot, run `comments.launch_command` once per launch in the launch list's order, and — only when every batch's command exited 0, an empty launch list included — settle exactly as `comments settle --snapshot` that snapshot. A batch whose command exits non-zero does not stop the others; then nothing is settled, so the watermark holds, and the verb exits 1, still printing its document — every batch's exit status, `failed` naming every failed batch, `settled` `null` — and naming the failed batches on stderr; a re-run gathers afresh. Refused (exit 2) without `comments.launch_command`, before anything is gathered. `--dry-run` prints exactly what `comments gather --dry-run` prints and launches and settles nothing. |
+| `comments settle --snapshot <S> [--launched <BATCH>=<FEEDBACK>]...` | List this host's items once per destination written, verify every reply in one batched read, send every ticket change in one `update-many` — each held to the board's Host and Owning runs fields, carrying a person's edit of them into the record — record what did not certainly land, or was withheld, in `pending.json`, name every comment no verified reply answers in `unanswered`, and move the watermark (The comment pass, below). Without `--launched`, every batch the snapshot launched. |
+| `comments answer [--since <RFC3339>] [--dry-run]` | The comment pass in one verb: gather exactly as `comments gather`, plan the launches exactly as `comments launches --snapshot` that snapshot, run `comments.launch_command` once per launch in the launch list's order, and settle exactly as `comments settle --snapshot` that snapshot — always, so a batch whose command exits non-zero, or cannot start, does not stop the others and its comments are named in `unanswered` with why. Exits 1, still printing its document — every batch's exit status, `failed` naming every failed batch, `unanswered` — while any batch failed or any comment is unanswered, naming each on stderr. Refused (exit 2) without `comments.launch_command`, before anything is gathered. `--dry-run` writes no file at all — no snapshot, no watermark, nothing under the working directory or the temporary directory — and prints what would be gathered: the comments selected per batch, each excluded with its reason, and each that would be unanswered; it launches and settles nothing. |
 | `groom prepare [--full] [--dry-run] [--shard-size <N>]` | List the destination's open tickets with their bodies, read every comment made or edited on them since the window start in one `comments_since` read, fetch a blob-less clone of each repository they name, select the tickets to verify (Grooming, below), read the selected tickets' comments in one batched read, and write the batch under `.onefollowup/groom/<batch>/`: a snapshot of every open ticket and one task per shard of `--shard-size` (`groom.shard_size`) tickets. Three store operations. `--full` selects every open ticket; `--dry-run` answers the same counts, makes no third read and writes nothing: the clones its counts are computed from are made in temporary storage (`TMPDIR`) and removed, so the configured clones and batches are left as they were. Nothing selected answers `"shards": []` and writes no batch. |
 | `groom check --batch <ID>` | Hold every shard's `verdicts.jsonl` to the verdict rules, plan the closes, duplicate folds and survivors (Grooming, below), and hold the batch's `plan.json`, as well as the plan computed, to the protection rules. With no problem standing it writes the plan to `plan.json`, what `groom publish` sends; while any stands it exits 2, still printing its document, and writes nothing. It makes no store operation. |
 | `groom publish --batch <B>` | Send what the batch's passing check planned, in three store operations once the batch is admitted: one batched status read of the tickets to close or fold, one `update-many` carrying each close that read still admits, each duplicate close and every verified ticket's `groom` record, and one `comment add-many` of the evidence comments on the tickets shown closed, then each survivor's consolidation comment (Grooming, below). Every outcome is receipted in `receipts.json`; run again, it sends only what no receipt confirms, and on a fully receipted batch nothing. Then one batched read-back of every ticket changed, `report.md` and `report.json` in the batch directory, and every other working file retired but `plan.json` and `receipts.json`. Exits 1, still printing its document, while a write the destination refused or a read-back mismatch stands. |
@@ -155,7 +155,7 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "launches": [
     {
@@ -165,7 +165,7 @@ and `settled` is `null`, since nothing was settled.
     }
   ],
   "settled": {
-    "schema_version": 1,
+    "schema_version": 2,
     "snapshot": "feedback/.snapshots/20261101T120000Z",
     "settled": [
       {
@@ -176,8 +176,10 @@ and `settled` is `null`, since nothing was settled.
         "verified": 2
       }
     ],
+    "unanswered": [],
     "watermark": "2026-11-01T12:00:00Z"
-  }
+  },
+  "unanswered": []
 }
 ```
 
@@ -196,14 +198,52 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "dry_run": false,
   "items": 3,
   "selected": {
     "nightly-2026-11-01": 2
   },
-  "left": 1
+  "left": 2,
+  "selection": {
+    "nightly-2026-11-01": [
+      {
+        "item": "followups:item-42",
+        "comment": "IC_kwDOA1001",
+        "url": "https://github.com/example/widgets/issues/42#issuecomment-1001"
+      },
+      {
+        "item": "followups:item-43",
+        "comment": "IC_kwDOA1002",
+        "url": "https://github.com/example/widgets/issues/43#issuecomment-1002"
+      }
+    ]
+  },
+  "excluded": [
+    {
+      "item": "followups:item-42",
+      "comment": "IC_kwDOA0999",
+      "reason": "marked by batch nightly-2026-11-01"
+    },
+    {
+      "item": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "reason": "Owning runs field shortened and disagrees with the record"
+    }
+  ],
+  "unanswered": [
+    {
+      "item": "followups:item-44",
+      "comment": "IC_kwDOA1003",
+      "url": "https://github.com/example/widgets/issues/44#issuecomment-1003",
+      "last_changed": "2026-11-01T11:10:00Z",
+      "reason": "Owning runs field shortened and disagrees with the record"
+    }
+  ],
+  "takeovers": [
+    "followups:item-43"
+  ]
 }
 ```
 
@@ -226,7 +266,7 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "snapshot": "feedback/.snapshots/20261101T120000Z",
   "settled": [
     {
@@ -234,10 +274,25 @@ and `settled` is `null`, since nothing was settled.
       "feedback": "feedback/nightly-2026-11-01/20261101T120000Z.md",
       "writes": 2,
       "pending": 0,
-      "verified": 2
+      "verified": 1,
+      "outstanding": 1
     }
   ],
-  "watermark": "2026-11-01T12:00:00Z"
+  "unanswered": [
+    {
+      "item": "followups:item-43",
+      "comment": "IC_kwDOA1002",
+      "url": "https://github.com/example/widgets/issues/43#issuecomment-1002",
+      "last_changed": "2026-11-01T11:05:00.250Z",
+      "reason": "no reply IC_kwDOA2002 answering comment IC_kwDOA1002 under batch `nightly-2026-11-01`'s marker is on followups:item-43: the comment is answered again by the next unscoped pass"
+    }
+  ],
+  "taken_over": [
+    "followups:item-43"
+  ],
+  "pending": 1,
+  "needs_attention": true,
+  "watermark": "2026-11-01T11:05:00Z"
 }
 ```
 
@@ -1379,25 +1434,46 @@ ticket is wrong — and each comment is answered once, by the batch that owns th
 change it calls for made without overwriting what a person edited meanwhile. The pass is four
 verbs, its destination work three store calls:
 
-1. **`comments gather`** makes one comments-since listing of each destination, narrowed to this
-   host's items (`<namespace>.follow-up/host` is `host_label`) at a status whose role is
-   `answered`, from the destination's watermark (none: every comment). Who owns each item, and
-   what onefollowup last wrote to it, come from this host's own records — each batch's receipts
-   and its tickets in the drafts source — never another destination read. Each comment is
-   selected for its owning batch or left out for one reason, tried in order: no batch here filed
-   the item; its batch is no batch id; the comment is marked as any batch's own; a bot wrote it;
-   a reply of any batch answers it as it now stands (a reply answers the version its gathering
-   quoted, so a comment edited after it is answered again). Under a relation with a `rollup`,
-   gathering also reads the selected items' relations in one `task relations` and their related
-   tickets in one read; a configuration with no rollup makes neither call. The snapshot,
-   `feedback/.snapshots/<stamp>/`, holds `snapshot.json` (what was selected and left out, and
-   why), `gathering.json` (the listing, what onefollowup last wrote to each selected item, the
+1. **`comments gather`** reads the board, never this host's checkout, for who owns each ticket.
+   Per destination it makes one field-narrowed task listing of the items whose **Host** field —
+   the board field projecting the record's `<namespace>.follow-up/host` (the record's own value
+   where no field projects it) — names `host_label`, at a status whose role is `answered`; then
+   one comments-since listing narrowed the same, from the destination's watermark (none: every
+   comment; `--since`: the instant given). The owning batch is the last line of the item's
+   **Owning runs** field (the record's last `owning_runs` entry where no field projects it); a
+   field the projection shortened owns by the record's last entry only where the record's list
+   begins with the lines the field shows, and is otherwise unanswered as "Owning runs field
+   shortened and disagrees with the record". An empty field, or a last line `batch_id_pattern`
+   does not admit, leaves the ticket's comments unanswered with that reason. The ticket's slug is
+   the record's `root_cause`; no receipt, batch state or drafts-source copy is needed, so a
+   ticket filed before this release, or from another clone, is answered alike. A ticket whose
+   Host field names this host while its record names another is **reassigned here** — under
+   takeover: its whole comment history is read by id in one batched detail read, so its older
+   comments behind the watermark are answered too. A comment is left out only for one of three
+   reasons: a reply of any batch answers it as it now stands (a reply answers the version its
+   gathering quoted, so a comment edited after it is selected again); it carries any onefollowup
+   marker; a bot wrote it. Every other comment is selected for its owning batch, or named in
+   `unanswered` with its item, comment id, URL, last change and why — none is skipped silently.
+   `--item` and `--batch` scope the pass to this host's items, reading every comment of them.
+   Under a relation with a `rollup`, gathering also reads the selected items' relations in one
+   `task relations` and their related tickets in one read; a configuration with no rollup makes
+   neither call. The snapshot, `feedback/.snapshots/<stamp>/`, holds `snapshot.json` (what was
+   selected, left out and why, what is unanswered, which items are under takeover),
+   `gathering.json` (the listings, each takeover's history, what onefollowup last wrote to each
+   selected item — its drafts-source copy, or the listed task where there is none — and the
    rollup reads) and `last-written/`, one readable file per selected item, labelled as what
    onefollowup last wrote and not the destination's current text.
 2. **`comments launches`** claims the snapshot once (`launched.json`) and writes each selected
    batch's feedback file, `feedback/<batch>/<stamp>.md`: the task template rendered with `mode`
    `feedback` (the shipped one's `task-template/feedback.md.j2`), quoting each comment under its
-   anchor with the reply opening and markers its reply carries. The answering agent changes the
+   anchor with the reply opening and markers its reply carries. Where the batch holds no ticket
+   file for a quoted issue — a batch a person added to its Owning runs field, a ticket filed
+   before this release, or from another clone — launching writes one: the ticket a batch of this
+   checkout authored for the item where it holds one, otherwise what onefollowup last wrote —
+   the destination's rendering of the ticket — each carrying the record as the board's fields
+   read it. A ticket that stood at the launch as that rendering is held by `comments check`
+   only to what the agent's change adds, and settle writes its body as it stands, never
+   rendering it again, against the same last-written baseline. The answering agent changes the
    quoted issues' tickets in the batch's tickets directory — `status: cancelled` withdraws one —
    posts one reply per comment through the store, and writes its account,
    `feedback/<batch>/<stamp>.responses.json`. Each batch's tickets are kept as they stood at the
@@ -1417,19 +1493,50 @@ verbs, its destination work three store calls:
    the gathering or after it — stands. An entry `pending.json` already held is cleared once the
    read shows it landed, retried in the same `update-many` once the item again holds what
    onefollowup last wrote, and otherwise kept. A reply the read does not show is recorded there
-   too. A settle with anything pending, or an unsound account, says `needs_attention`. Landed
-   writes are kept in step in the drafts source.
+   too. A settle with anything pending, an unsound account or an unanswered comment says
+   `needs_attention`. Landed writes are kept in step in the drafts source.
 
-**The watermark moves only in settle**, to the listing's own watermark — the source's time set
-back by its consistency window — and only for an unscoped snapshot whose every selected batch
-settled a sound account and whose every reply was verified. So a comment no verified reply
-answers is listed again by the next pass, and one a verified reply answers is left as answered.
-A pass scoped by `--item` or `--batch` reads every comment of its items and moves nothing.
+   Every write is **held to the board** as one field-narrowed task listing per destination
+   written reads it just before the `update-many`: only the host an item's Host field names
+   writes it. A write to an item the listing does not list as this host's is withheld into
+   `pending.json` as **reassigned away**. An item under takeover takes only the write that ends
+   the takeover — sent once every person's comment on it is answered by a verified reply, and
+   carrying the Host and Owning runs fields into the record (a record-only write where no
+   answer changed the ticket); any other write to it is withheld as **awaiting the takeover**
+   and sent by its own path once the takeover has ended. Every write carries a person's edit of
+   the Host and Owning runs fields into the record — the Owning runs field line by line — so the
+   projection writes back the text the field holds and never the record's old value; a
+   shortened Owning runs field that disagrees with the record withholds the write. A takeover
+   whose ticket the field index does not yet list is taken over by the next pass after it does.
+   Every comment no verified reply answers — left out by the gathering for a reason other than
+   the three exemptions, its batch's command failed or never started, its account unsound, or
+   its reply not shown by the read — is named in `unanswered`.
+
+**The watermark moves only in settle**, for an unscoped snapshot: to the earliest of the
+listing's own watermark — the source's time set back by its consistency window — and the last
+change of every unanswered comment the listing listed, rounded down to the whole second, since
+a listing includes comments changed at its start instant. Without an unanswered comment it never
+moves earlier than it stood; a `--since` listing that finds an older unanswered comment moves
+it back to that comment. So every unanswered comment is listed again by the next pass, and one a
+verified reply answers is left as answered. A takeover's history comments do not move it: a
+ticket under takeover is read whole by every pass until its takeover ends. A pass scoped by
+`--item` or `--batch` moves nothing.
 
 **`comments answer`** is the pass in one verb, so a host keeps no state between its steps: it
-gathers unscoped, launches that snapshot, runs `comments.launch_command` as each batch's
-answering dispatch, and settles only when every one exited 0. A failed batch settles nothing
-and moves no watermark, so the next `comments answer` gathers its comments again.
+gathers unscoped (from `--since` when given), launches that snapshot, runs
+`comments.launch_command` as each batch's answering dispatch, and settles every batch that
+exited 0, naming every comment of a failed batch unanswered. It exits 1 while any comment is
+unanswered, and the next `comments answer` lists each again.
+
+**`publish` is held to the board too.** Before its first write to an existing item on a
+destination whose configuration projects the record's `host` to a field (its
+`metadata_fields`), it makes one field-narrowed task listing of this host's items there; a
+destination that projects no Host field is not listed and holds no write. A bound copy,
+withdrawal, re-estimate, assignee or evidence comment to an item it does not list is receipted
+`reassigned-away`, and one to an item under takeover `awaiting-takeover` — each named withheld
+in `pending.json` and sent by the next `publish` once the board lets this host write it — and
+each write carries a person's Owning runs edit into the record. `settle` keeps such a write's
+publish open, its entry pending, while its hook still runs.
 
 ## Grooming
 
@@ -1613,12 +1720,12 @@ the batch id stands where they say `run`.
 | Ticket record | 14 | The ticket's `<namespace>.follow-up` metadata. Optional keys onefollowup adds within 14, each omitted when empty: `draft_sources` (qualified draft id → `author <kind>`, then `; node <node>` and `; member <member>` where the draft names them; written by onefollowup from each draft, after `drafts`), `transcripts` (qualified draft id → the command that reads its turns; written by onefollowup, after `draft_sources`), `witnesses` (`["<origin> <path>:<line> at <commit>"]`, the origin a key of `basis` and the commit the one `basis` holds for it; written by the verifying agent, after `basis`), `kind`, `fields`, `edges` (`[{"relation", "to"}]`), `board_assignee`, `impact` (rubric impact-line label → value; written by the verifying agent, required of an estimated kind's ticket, the one input its priority is estimated from, and kept whole; a bound copy or re-estimate of a record without it writes what the legacy read of its body found) and `projected` (projection name → rendered value; written by onefollowup alone at `ticket copy` and `publish`, and refused in an authored record). The names, shapes and order of `draft_sources`, `transcripts` and `witnesses` are those of the schema-15 records an orchestrator's `followups` board held, relabelled 14, whose `metadata_fields` read them: never rename one. |
 | Draft record | 1 | A draft's `<namespace>.follow-up-draft` metadata. |
 | Comment markers | — | `<!-- <namespace>:follow-up-comment run="…" root_cause="…" -->`, the last line of an evidence comment or (with `kind="reply" answers="…" verdict="…"`) a reply, which alone names the comment's owner and kind; a grooming comment's `<!-- <namespace>:follow-up-comment run="…" kind="groom" verdict="…" -->`, which names no root cause; the quoted-comment and feedback anchors. |
-| Receipt journal | 3 | `receipts/<batch>.jsonl`, one line per write outcome. Two line kinds onefollowup adds within 3, written only under relations or an assignee: `relate` (an edge's `relation`, `store`, `from`, `to`, `to_card`, `derived`, `action` of `written`, `exists` or `failed`, and its `error`) and `assign` (the `assignee`, the `when` it was held to, `action` of `written`, `held` or `failed`, and its `error`, `assignee-held` when a person's assignment stood). One local record kind within 3, written only when `publish` withholds a write: `boundary-refused`, a copy's or comment's `error` of that kind carrying `boundary` (`destination`, `surface`, `terms`) — kept on this host, never sent (Recovering refused writes, above). A journal written before it reads unchanged. |
+| Receipt journal | 3 | `receipts/<batch>.jsonl`, one line per write outcome. Two line kinds onefollowup adds within 3, written only under relations or an assignee: `relate` (an edge's `relation`, `store`, `from`, `to`, `to_card`, `derived`, `action` of `written`, `exists` or `failed`, and its `error`) and `assign` (the `assignee`, the `when` it was held to, `action` of `written`, `held` or `failed`, and its `error`, `assignee-held` when a person's assignment stood). One local record kind within 3, written only when `publish` withholds a write: `boundary-refused`, a copy's or comment's `error` of that kind carrying `boundary` (`destination`, `surface`, `terms`) — kept on this host, never sent (Recovering refused writes, above). Three error kinds within 3, written only when `publish` holds a write to the board: `reassigned-away`, `awaiting-takeover` and `owning-runs-shortened`, each resent by a later `publish`. A journal written before it reads unchanged. |
 | Dispositions | 2 | `dispositions/<batch>.json`; each entry may carry `kind`, which `check` requires, and from 2 `dismissed` (`[{"item", "reason"}]`, the duplicate candidates it dismisses), omitted when empty. Schema 1, the same without `dismissed`, is still read, and written back as 2. |
 | Carried dispositions | 2 | `dispositions/<batch>.carried.json`; its entries are the dispositions' own, and schema 1 is still read. |
 | Responses | 3 | `feedback/<batch>/<stamp>.responses.json`. |
-| Snapshot | 2 | `feedback/.snapshots/<stamp>/snapshot.json`, with its `launched.json` (1). An item's `snapshot_id` names its file under the snapshot's `last-written/`, and its `version` the version its batch's receipts last recorded. |
-| Gathering | 1 | `feedback/.snapshots/<stamp>/gathering.json`, new in onefollowup: each destination's comments-since listing, what onefollowup last wrote to each selected item, and — under a rollup — the relations and related tickets read. |
+| Snapshot | 3 | `feedback/.snapshots/<stamp>/snapshot.json`, with its `launched.json` (1). An item's `snapshot_id` names its file under the snapshot's `last-written/`, and its `version` the version its batch's receipts last recorded. From 3: `unanswered` (each comment no batch was selected to answer: `item`, `comment`, `url`, `last_changed`, `reason`) and an item's `takeover` (true for one under takeover), each omitted when empty. |
+| Gathering | 2 | `feedback/.snapshots/<stamp>/gathering.json`, new in onefollowup: each destination's comments-since listing with the tasks it listed and their projected fields, what onefollowup last wrote to each selected item (`stored_as` null where it is the listed task, no drafts-source copy standing), and — under a rollup — the relations and related tickets read. From 2: `history` (each destination's takeover tickets' whole comment history) and `takeovers` (the tickets under takeover, as listed), each omitted when empty. |
 | Watermark | 1 | `feedback/.watermark-<board>.json`. |
 | Pending writes | 1 | `feedback/pending.json`. |
 | Existing tickets | 1 | `existing-tickets.json`. |

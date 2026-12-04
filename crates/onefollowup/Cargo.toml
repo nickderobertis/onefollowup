@@ -46,6 +46,8 @@ chrono.workspace = true
 jsonschema.workspace = true
 regex.workspace = true
 onetaskgraph-plugin-api.workspace = true
+# The library journeys over a GitHub Projects board name the documents its source sends.
+onetaskgraph-github-projects.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

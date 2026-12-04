@@ -19,7 +19,10 @@
         "testInputs",
         "{workspaceRoot}/scripts/crate-test.sh",
         "{workspaceRoot}/README.md",
-        "{workspaceRoot}/crates/onefollowup-e2e/tests/groom/**/*"
+        "{workspaceRoot}/crates/onefollowup-e2e/tests/groom/**/*",
+        "{workspaceRoot}/crates/onefollowup-e2e/tests/recorded_burn/**/*",
+        "{workspaceRoot}/crates/onefollowup-e2e/tests/e2e/loopback_comments.rs",
+        "{workspaceRoot}/crates/onefollowup-e2e/tests/e2e/loopback_wire.rs"
       ],
       "cache": true
     },

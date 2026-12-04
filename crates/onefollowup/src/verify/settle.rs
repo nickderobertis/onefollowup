@@ -36,6 +36,10 @@ enum Settles {
     Resolved,
     /// It did not land for a reason of its own item: recorded in `pending.json`.
     Pending(PendingState, String, Option<String>),
+    /// It was withheld because the board's fields did not let this host write its item:
+    /// recorded in `pending.json` as withheld, and its publish kept open so the next `publish`
+    /// holds it to the board again and sends it once they do.
+    HeldToBoard(String, Option<String>),
     /// The next `publish` sends it or reads it back.
     Unresolved(UnresolvedStanding, Option<String>),
     /// The public boundary refused its text: it is sent once rewritten.
@@ -60,6 +64,9 @@ fn settles(one: &Recorded, landing: Option<&Landing>) -> Settles {
         ),
         Standing::StoreRefused { message } => {
             Settles::Unresolved(UnresolvedStanding::StoreRefused, Some(message))
+        }
+        Standing::HeldToBoard { message, card } => {
+            Settles::HeldToBoard(message, card.or_else(|| landing::write_item(&one.write)))
         }
         Standing::AwaitingRewrite { detail, message } => Settles::Rewrite(detail, message),
         Standing::Unconfirmed => match landing {
@@ -196,6 +203,23 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         };
         match verdict {
             Settles::Resolved => {}
+            Settles::HeldToBoard(error, card) => {
+                open_records.push(one.publish);
+                entries.push(PendingEntry {
+                    snapshot: journal_path.clone(),
+                    batch: batch.batch.clone(),
+                    item: card.or_else(|| one.ticket_item.clone()).unwrap_or_default(),
+                    write: landing::pending_kind(&one.write, withdrawal),
+                    state: PendingState::Withheld,
+                    snapshot_version: None,
+                    seen_version: None,
+                    intended: landing::intended(&one.write),
+                    parts: Vec::new(),
+                    error: Some(error),
+                    recorded_at: now.clone(),
+                });
+                continue;
+            }
             Settles::Pending(state_of, error, card) => {
                 entries.push(PendingEntry {
                     snapshot: journal_path.clone(),

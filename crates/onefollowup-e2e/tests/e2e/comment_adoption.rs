@@ -141,7 +141,7 @@ fn a_host_answers_comments_by_configuration_alone() {
 
     let gathered = world.ok("gather", &["comments", "gather"], "");
     assert_eq!(gathered["selected"], json!({BATCH: 1}), "{gathered}");
-    assert_eq!(destination_ops(&world), ["comments-since"]);
+    assert_eq!(destination_ops(&world), ["list", "comments-since"]);
     let snapshot = gathered["snapshot"]
         .as_str()
         .expect("a snapshot")
@@ -193,7 +193,7 @@ fn a_host_answers_comments_by_configuration_alone() {
     );
     assert_eq!(
         destination_ops(&world),
-        ["read", "update-many"],
+        ["read", "list", "update-many"],
         "{settled}"
     );
 

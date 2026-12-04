@@ -104,9 +104,46 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
         )));
     }
 
+    let owners = crate::comments::owners(&pass)?;
     let mut launches = Vec::new();
     for (batch_id, chosen) in &snapshotted.snapshot.selection {
         let batch = pass.batch(batch_id)?;
+        // Each quoted item's ticket file, where the batch holds none: the authored ticket of the
+        // batch of this checkout that filed the item, for a batch a person added to its Owning
+        // runs field; otherwise built from what onefollowup last wrote to it — a batch filed
+        // before onefollowup, or from another clone — which `comments check` and settle then
+        // hold as the destination's rendering (`Snapshotted::rendered_at_launch`).
+        for one in chosen {
+            let Some(written) = snapshotted.last_written(&one.issue) else {
+                continue;
+            };
+            let path = batch.work.ticket(batch_id, &written.ticket);
+            if work::read_text(&path)?.is_none() {
+                let board = snapshotted
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|item| item.id == one.issue);
+                let authored = match owners
+                    .get(&one.issue)
+                    .filter(|owned| owned.batch != *batch_id)
+                {
+                    Some(owned) => work::read_text(&pass.work.ticket(&owned.batch, &owned.slug))?
+                        .and_then(|text| authored_body(&text)),
+                    None => None,
+                };
+                work::write_text(
+                    &path,
+                    &ticket_text(
+                        &pass.record_key(),
+                        written,
+                        authored.as_deref(),
+                        batch_id,
+                        board,
+                    ),
+                )?;
+            }
+        }
         // Every ticket of the batch as it stands at the launch, so `comments check` and settle
         // see which the answering agent changed.
         for ticket in batch.tickets()? {
@@ -127,6 +164,52 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
         snapshot: directory,
         launches,
     })
+}
+
+/// The body of the authored ticket file `text`, after its front matter.
+fn authored_body(text: &str) -> Option<String> {
+    crate::verify::ticket::front_matter(text).map(|(_, body)| body.to_owned())
+}
+
+/// A ticket file holding `written`: its title, its record under `key`, and its content —
+/// `authored`, the body of the ticket this checkout authored for it, where it holds one, so the
+/// answering agent edits the ticket's own shape rather than the board's rendering of it — the
+/// record as the board's fields read it at the gathering (`board`): the host its Host field
+/// names, and `batch`, which its Owning runs field names last, among its owning runs. So the
+/// batch a person's field edit made the owner may change the ticket, and the record it writes
+/// is the one the fields show.
+fn ticket_text(
+    key: &str,
+    written: &crate::formats::gathering::LastWritten,
+    authored: Option<&str>,
+    batch: &str,
+    board: Option<&crate::formats::snapshot::SnapshotItem>,
+) -> String {
+    let mut record = written.record.clone();
+    if let Value::Object(map) = &mut record {
+        if let Some(host) = board.and_then(|item| item.host.as_ref()) {
+            map.insert(
+                crate::comments::ownership::HOST.to_owned(),
+                Value::from(host.clone()),
+            );
+        }
+        let runs = map
+            .entry(crate::comments::ownership::OWNING_RUNS)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(runs) = runs
+            && !runs.iter().any(|run| run.as_str() == Some(batch))
+        {
+            runs.push(Value::from(batch));
+        }
+    }
+    let mut metadata = Map::new();
+    metadata.insert(key.to_owned(), record);
+    format!(
+        "---\ntitle: {}\nmetadata: {}\n---\n{}\n",
+        serde_json::to_string(&written.title).unwrap_or_default(),
+        Value::Object(metadata),
+        authored.unwrap_or(&written.content).trim_end()
+    )
 }
 
 /// A comment both snapshots selected, if any.

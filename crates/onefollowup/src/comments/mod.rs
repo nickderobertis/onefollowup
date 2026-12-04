@@ -24,6 +24,7 @@ pub mod answer;
 pub mod check;
 pub mod gather;
 pub mod launch;
+pub mod ownership;
 pub mod settle;
 
 use std::collections::BTreeMap;
@@ -283,12 +284,7 @@ impl Snapshotted {
     ///
     /// A snapshot holding either no longer.
     pub fn quoted(&self, chosen: &Chosen) -> Result<(&ListedComment, &LastWritten), Error> {
-        let listed = self
-            .gathering
-            .listings
-            .values()
-            .flat_map(|listing| listing.comments.iter())
-            .find(|listed| listed.item == chosen.issue && listed.id == chosen.comment);
+        let listed = self.listed(&chosen.issue, &chosen.comment);
         listed.zip(self.last_written(&chosen.issue)).ok_or_else(|| {
             let what = format!(
                 "it no longer holds comment {} on {}",
@@ -296,6 +292,18 @@ impl Snapshotted {
             );
             io(&self.directory, "be read", &what)
         })
+    }
+
+    /// The comment `comment` on `item` as the gathering listed it — by the watermark's listing
+    /// or the takeover's whole-history listing.
+    #[must_use]
+    pub fn listed(&self, item: &str, comment: &str) -> Option<&ListedComment> {
+        self.gathering
+            .listings
+            .values()
+            .chain(self.gathering.history.values())
+            .flat_map(|listing| listing.comments.iter())
+            .find(|listed| listed.item == item && listed.id == comment)
     }
 
     /// What onefollowup last wrote of `item`.
@@ -330,6 +338,27 @@ impl Snapshotted {
             .join(TICKETS_AT_LAUNCH)
             .join(batch)
             .join(format!("{slug}.md"))
+    }
+
+    /// Whether `batch`'s ticket `slug` stood at the launch as what onefollowup last wrote to
+    /// its item, as the gathering read it — the destination's rendering of the ticket, since
+    /// this checkout held no ticket the batch authored — rather than as an authored ticket.
+    ///
+    /// # Errors
+    ///
+    /// The ticket as it stood at the launch cannot be read.
+    pub fn rendered_at_launch(&self, batch: &str, slug: &str) -> Result<bool, Error> {
+        let Some(text) = work::read_text(&self.ticket_at_launch(batch, slug))? else {
+            return Ok(false);
+        };
+        let Some((_, body)) = crate::verify::ticket::front_matter(&text) else {
+            return Ok(false);
+        };
+        Ok(self.gathering.last_written.iter().any(|written| {
+            written.batch == batch
+                && written.ticket == slug
+                && written.content.trim_end() == body.trim_end()
+        }))
     }
 }
 
@@ -415,7 +444,10 @@ pub fn last_written_text(written: &LastWritten) -> String {
         written.item,
         written.batch,
         written.ticket,
-        written.stored_as,
+        written
+            .stored_as
+            .as_deref()
+            .unwrap_or("nothing in the drafts source: the item as the gathering listed it"),
         written.version.as_deref().unwrap_or("none"),
         serde_json::to_string(&written.title).unwrap_or_default(),
         written.record,

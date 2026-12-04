@@ -29,9 +29,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Value, json};
 
-use onetaskgraph_github_projects::graphql as documents;
-
-use crate::loopback_github::Received;
+pub use crate::loopback_wire::{Answered, Received, cursor, name_of, offset_of};
 
 /// GitHub's issue search answers at most this many results of one query.
 pub const SEARCH_CAP: usize = 1000;
@@ -54,6 +52,9 @@ pub struct BoardIssue {
     pub status: String,
     /// How many labels it carries: each answered as one of the board's labels.
     pub labels: usize,
+    /// Each text field it holds a value of, by the field's name: on a filing board, its Host
+    /// and Owning runs.
+    pub texts: Vec<(String, String)>,
     /// Normalized title and body, for search.
     title_words: String,
     body_words: String,
@@ -86,6 +87,7 @@ impl BoardIssue {
             state_reason: state_reason.map(str::to_owned),
             status: status.to_owned(),
             labels: 0,
+            texts: Vec::new(),
             title_words,
             body_words,
         }
@@ -98,6 +100,14 @@ impl BoardIssue {
     pub fn with_body(mut self, body: String) -> Self {
         self.body_words = normalized(visible(&body));
         self.body = body;
+        self
+    }
+
+    /// The same issue, its text field `field` holding `text`.
+    #[must_use]
+    pub fn with_text(mut self, field: &str, text: &str) -> Self {
+        self.texts.retain(|(name, _)| name != field);
+        self.texts.push((field.to_owned(), text.to_owned()));
         self
     }
 
@@ -449,10 +459,15 @@ fn node(board: &Board, issue: &BoardIssue) -> Value {
                 "id": format!("PVTI_{}", issue.id),
                 "updatedAt": "2026-10-01T00:00:00Z",
                 "project": {"id": board.project_id(), "number": board.number},
-                "fieldValues": {"nodes": [{
+                "fieldValues": {"nodes": std::iter::once(json!({
                     "name": issue.status,
                     "field": {"id": "F_status", "name": "Status", "options": status_field()["options"].clone()},
-                }], "pageInfo": {"hasNextPage": false}},
+                }))
+                .chain(issue.texts.iter().map(|(name, text)| json!({
+                    "text": text,
+                    "field": {"id": text_field_id(name), "name": name},
+                })))
+                .collect::<Vec<_>>(), "pageInfo": {"hasNextPage": false}},
             }],
             "pageInfo": {"hasNextPage": false, "endCursor": null},
         },
@@ -534,51 +549,6 @@ fn hit(issue: &BoardIssue) -> Value {
     })
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// A search cursor as GitHub spells one: `cursor:<rows so far>`, base64-encoded.
-pub fn cursor(at: usize) -> String {
-    let bytes = format!("cursor:{at}").into_bytes();
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let word = chunk.iter().enumerate().fold(0_u32, |word, (at, byte)| {
-            word | u32::from(*byte) << (16 - 8 * at)
-        });
-        for at in 0..4 {
-            if at <= chunk.len() {
-                out.push(char::from(BASE64[(word >> (18 - 6 * at) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// The rows before the cursor `after` names, as [`cursor`] spells it.
-pub fn offset_of(after: &Value) -> usize {
-    let Some(text) = after.as_str() else {
-        return 0;
-    };
-    let mut bytes = Vec::new();
-    let (mut word, mut bits) = (0_u32, 0);
-    for one in text.bytes().take_while(|one| *one != b'=') {
-        let Some(value) = BASE64.iter().position(|known| *known == one) else {
-            return 0;
-        };
-        word = word << 6 | value as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((word >> bits & 255) as u8);
-        }
-    }
-    String::from_utf8(bytes)
-        .ok()
-        .and_then(|text| text.strip_prefix("cursor:")?.parse().ok())
-        .unwrap_or(0)
-}
-
 /// One page of `search`, after the cursor `after`, of `first` rows, each row as `row` shapes
 /// it: its connection, and the rows it holds. Its cursor counts rows as GitHub does, a
 /// recorded board's holes among them.
@@ -634,70 +604,6 @@ fn page(
             "nodes": nodes,
         }),
         rows,
-    )
-}
-
-/// What the loopback answered one GraphQL request with.
-pub struct Answered {
-    pub answer: Value,
-    pub document: String,
-    pub rows: u64,
-    /// The text of each search it asked.
-    pub searches: Vec<String>,
-}
-
-/// The name onetaskgraph gives `document` — as it was written, without the `actualCost` every
-/// read it sends selects — or a prefix of it. A document of an earlier release is named by
-/// what it selects, as the recording forwarder names one.
-pub fn name_of(document: &str) -> String {
-    let written = documents::without_reported_cost(document);
-    let document = written.as_deref().unwrap_or(document);
-    for (name, known) in [
-        ("SEARCH_BATCH", documents::SEARCH_BATCH),
-        ("SEARCH_ISSUES", documents::SEARCH_ISSUES),
-        ("ISSUE_DETAILS", documents::ISSUE_DETAILS),
-        ("ISSUE_DETAIL", documents::ISSUE_DETAIL),
-        ("ISSUE_RELATIONS", documents::ISSUE_RELATIONS),
-        ("ISSUE", documents::ISSUE),
-        ("ORIGIN_LOOKUP", documents::ORIGIN_LOOKUP),
-        ("CREATION_CONTEXT", documents::CREATION_CONTEXT),
-        ("BOARD_FIELDS", documents::BOARD_FIELDS),
-        ("REPOSITORY", documents::REPOSITORY),
-        ("CREATE_ISSUE", documents::CREATE_ISSUE),
-        ("CREATE_ISSUES", documents::CREATE_ISSUES),
-        ("UPDATE_ISSUE", documents::UPDATE_ISSUE),
-        ("CREATED_BOARD_ITEMS", documents::CREATED_BOARD_ITEMS),
-        ("WRITE_FIELD_VALUES", documents::WRITE_FIELD_VALUES),
-        ("ADD_COMMENTS", documents::ADD_COMMENTS),
-        ("ADD_COMMENT", documents::ADD_COMMENT),
-        ("WRITE_TASKS", documents::WRITE_TASKS),
-        ("BOARD", documents::BOARD),
-        ("PROJECT_VISIBILITY", documents::PROJECT_VISIBILITY),
-    ] {
-        if document == known {
-            return name.to_owned();
-        }
-    }
-    let named = if document.contains("s0:search(") {
-        Some("SEARCH_BATCH")
-    } else if document.starts_with("query($search:String!") {
-        Some("SEARCH_ISSUES")
-    } else if document.contains("$id23:ID!") {
-        Some(if document.contains("subIssues") {
-            "ISSUE_RELATIONS"
-        } else {
-            "ISSUE_DETAILS"
-        })
-    } else if document.contains("node(id:$id)") && document.contains("blockedBy(") {
-        Some("ISSUE")
-    } else if document.contains("node(id:$id)") && document.contains("comments(first:") {
-        Some("ISSUE_DETAIL")
-    } else {
-        None
-    };
-    named.map_or_else(
-        || format!("other:{}", document.chars().take(120).collect::<String>()),
-        str::to_owned,
     )
 }
 
@@ -805,6 +711,18 @@ fn priority_field() -> Value {
         {"id": "O_medium", "name": "Medium"},
         {"id": "O_low", "name": "Low"},
     ]})
+}
+
+/// The id of the filing board's text field `name`.
+fn text_field_id(name: &str) -> String {
+    format!("F_{}", name.to_lowercase().replace(' ', "_"))
+}
+
+/// The filing board's text fields projecting each ticket record's host and owning runs.
+fn owner_fields() -> [Value; 2] {
+    ["Host", "Owning runs"].map(|name| {
+        json!({"__typename": "ProjectV2Field", "id": text_field_id(name), "name": name, "dataType": "TEXT"})
+    })
 }
 
 /// The board's text field onetaskgraph writes a copied item's origin to.
@@ -1003,6 +921,11 @@ impl Filed {
                 "onetaskgraph.origin",
                 input["value"]["text"].as_str().map(str::to_owned),
             ),
+            "F_host" => ("Host", input["value"]["text"].as_str().map(str::to_owned)),
+            "F_owning_runs" => (
+                "Owning runs",
+                input["value"]["text"].as_str().map(str::to_owned),
+            ),
             other => panic!("a filing board has no field {other}"),
         };
         let value = value.unwrap_or_else(|| panic!("no option of {name} in {input}"));
@@ -1022,6 +945,8 @@ impl Filed {
         let name = match input["fieldId"].as_str().unwrap_or_default() {
             "F_priority" => "Priority",
             "F_origin" => "onetaskgraph.origin",
+            "F_host" => "Host",
+            "F_owning_runs" => "Owning runs",
             other => panic!("a filing board clears no field {other}"),
         };
         self.fields
@@ -1080,6 +1005,7 @@ impl Filed {
                 {
                     nodes.push(priority_field());
                     nodes.push(origin_field());
+                    nodes.extend(owner_fields());
                 }
             }
         }
@@ -1119,6 +1045,17 @@ impl Filed {
             {
                 values.push(json!({"text": origin, "field": origin_field()}));
             }
+            for name in ["Host", "Owning runs"] {
+                let Some(text) = written.and_then(|fields| fields.get(name)) else {
+                    continue;
+                };
+                values.retain(|value| value["field"]["name"] != name);
+                if !text.is_empty() {
+                    values.push(
+                        json!({"text": text, "field": {"id": text_field_id(name), "name": name}}),
+                    );
+                }
+            }
         }
     }
 }
@@ -1134,7 +1071,10 @@ pub fn answer_filing(
 ) -> Option<Answered> {
     let variables = &received.variables;
     let document = name_of(&received.document);
-    let fields = || json!({"nodes": [status_field(), priority_field(), origin_field()], "pageInfo": {"hasNextPage": false}});
+    let fields = || {
+        let [host, runs] = owner_fields();
+        json!({"nodes": [status_field(), priority_field(), origin_field(), host, runs], "pageInfo": {"hasNextPage": false}})
+    };
     let board_of = |owner: &Value, number: &Value| {
         boards
             .iter()
@@ -1285,6 +1225,61 @@ pub fn answer_filing(
                 "title": format!("{} board {}", board.owner, board.number),
                 "fields": fields(),
                 "items": {"nodes": items, "pageInfo": {"hasNextPage": false, "endCursor": null}},
+            }}))})
+        }
+        // The board's items one Host field filter answers — `host:"<value>"`, matching the
+        // whole value case-insensitively, or the `no:host` bucket — a page at a time.
+        "FIELD_ITEMS" => {
+            let filter = variables["filter"].as_str().unwrap_or_default();
+            let wanted = filter
+                .strip_prefix("host:\"")
+                .and_then(|rest| rest.strip_suffix('"'));
+            assert!(
+                wanted.is_some() || filter == "no:host",
+                "the filing boards filter by no {filter}; grow loopback_boards.rs"
+            );
+            let board = boards.iter().find(|board| {
+                board.owner == variables["owner"].as_str().unwrap_or_default()
+                    && Some(board.number) == variables["number"].as_u64()
+            });
+            let items: Vec<Value> = board
+                .map(|board| {
+                    board
+                        .issues
+                        .iter()
+                        .map(|issue| {
+                            let mut content = node(board, issue);
+                            filed.overlay(&mut content);
+                            let mut item = content["projectItems"]["nodes"][0].clone();
+                            if let Some(held) = content.as_object_mut() {
+                                held.remove("projectItems");
+                            }
+                            item["content"] = content;
+                            item
+                        })
+                        .filter(|item| {
+                            let host = item["fieldValues"]["nodes"]
+                                .as_array()
+                                .and_then(|values| {
+                                    values.iter().find(|value| value["field"]["name"] == "Host")
+                                })
+                                .and_then(|value| value["text"].as_str())
+                                .filter(|text| !text.is_empty());
+                            match wanted {
+                                Some(value) => {
+                                    host.is_some_and(|host| host.eq_ignore_ascii_case(value))
+                                }
+                                None => host.is_none(),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"fieldItems": board.map(|board| json!({"projectV2": {
+                "id": board.project_id(),
+                "title": format!("{} board {}", board.owner, board.number),
+                "fields": fields(),
+                "items": crate::loopback_comments::paged(items, &variables["first"], &variables["after"]),
             }}))})
         }
         // Whether the board's Project is public: the private board's is not.

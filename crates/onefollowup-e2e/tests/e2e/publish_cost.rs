@@ -168,11 +168,24 @@ struct Target {
 /// batch's evidence goes to — each filed by an earlier batch, estimating `medium` from one
 /// occurrence — answered with the board, those targets and what the board holds.
 ///
+/// Its Host and Owning runs fields project each ticket record as the followups board's do: the
+/// targets name this host and their filing batch, and of the rest one in ten names this host
+/// and the others one of two hosts beside it — so publish's write-time listing of this host's
+/// items reads the share a host of three owns.
+///
 /// Beside them the board holds the batch's project issue, its origin field naming the drafts
 /// project: a task copy files a new ticket under its project's counterpart on the board and
 /// creates none (onetaskgraph's `CopyScope::Tasks`).
 fn filing_board() -> (Board, Vec<Target>, Filed) {
     let mut board = crate::real_workload::public_board();
+    for (index, issue) in board.issues.iter_mut().enumerate() {
+        let host = match index % 10 {
+            0 => "build-host-1",
+            odd if odd % 2 == 1 => "build-host-2",
+            _ => "build-host-3",
+        };
+        *issue = BoardIssue::clone(issue).with_text("Host", host);
+    }
     let mut targets = Vec::new();
     for issue in board.issues.iter_mut().filter(|issue| issue.open).take(2) {
         let root_cause = format!("earlier-cause-{}", targets.len());
@@ -184,7 +197,10 @@ fn filing_board() -> (Board, Vec<Target>, Filed) {
             "{}\n\n<!-- onetaskgraph.metadata\n{metadata}\n-->",
             filed_body(&issue.title)
         );
-        *issue = BoardIssue::clone(issue).with_body(body);
+        *issue = BoardIssue::clone(issue)
+            .with_body(body)
+            .with_text("Host", "build-host-1")
+            .with_text("Owning runs", "nightly-2026-10-01");
         targets.push(Target {
             id: issue.id.clone(),
             title: issue.title.clone(),
@@ -212,7 +228,8 @@ fn filing_board() -> (Board, Vec<Target>, Filed) {
 }
 
 /// A world whose store holds the local-md `drafts` and the loopback board `followups`, written
-/// with `priority_mapping` (the board's `Priority` field) and the source's own pacing off (its
+/// with `priority_mapping` (the board's `Priority` field), its Host and Owning runs fields
+/// projecting each ticket record's host and owning runs, and the source's own pacing off (its
 /// setting for a loopback), with the governor's host state under a state home of its own.
 fn filing_world(github: &LoopbackGitHub, board: &Board) -> (World, tempfile::TempDir) {
     let world = World::new(&[], HOST_CONFIG);
@@ -233,6 +250,9 @@ fn filing_world(github: &LoopbackGitHub, board: &Board) -> (World, tempfile::Tem
       token_env: LOOPBACK_TOKEN
       repository: {repository}
       priority_mapping: {{}}
+      metadata_fields:
+        - {{field: Host, key: orchestrator.follow-up, path: [host]}}
+        - {{field: Owning runs, key: orchestrator.follow-up, path: [owning_runs]}}
       pacing:
         min_mutation_interval_ms: 0
 ",
@@ -354,6 +374,7 @@ fn operation_of(charged: &Charged, after: Option<&str>) -> &'static str {
         | "CREATED_BOARD_ITEMS"
         | "WRITE_FIELD_VALUES" => "copy",
         "ADD_COMMENTS" => "comment",
+        "FIELD_ITEMS" => "write-time listing of this host's items",
         "ISSUE_DETAILS" if after == Some("WRITE_TASKS") => "read-back",
         "WRITE_TASKS" | "ISSUE_DETAILS" => "re-estimate",
         "rate_limit" => "quota reads",

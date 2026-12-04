@@ -100,6 +100,13 @@ fn key_value(text: &str) -> Result<String, String> {
     }
 }
 
+/// An RFC 3339 instant argument, refused at parse time when it is not one.
+fn rfc3339(text: &str) -> Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|_| text.to_owned())
+        .map_err(|_| format!("`{text}` is not an RFC 3339 instant such as 2026-11-01T12:00:00Z"))
+}
+
 /// The status an item holds: the store's category and the destination's own name for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ItemStatus {
@@ -472,12 +479,42 @@ impl UnresolvedStanding {
     }
 }
 
+/// The version of the comment pass's result documents whose shape board-field ownership
+/// changed — `comments gather`'s, `comments settle`'s and `comments answer`'s: version 2 adds
+/// `unanswered`, and the gathering's `selection`, `excluded` and `takeovers`.
+pub const COMMENTS_SCHEMA_VERSION: u32 = 2;
+
+/// One comment a gathering selected for its owning batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectedComment {
+    /// The item it is on, qualified.
+    pub item: String,
+    /// Its id.
+    pub comment: String,
+    /// Where a person opens it.
+    pub url: Option<String>,
+}
+
+/// One comment a gathering left out, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Excluded {
+    /// The item it is on, qualified.
+    pub item: String,
+    /// Its id.
+    pub comment: String,
+    /// Why: an exemption (answered, a onefollowup marker, a bot), or a reason it is unanswered.
+    pub reason: String,
+}
+
+pub use crate::formats::snapshot::Unanswered;
+
 /// What `comments gather` gathered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gathered {
-    /// [`SCHEMA_VERSION`].
+    /// [`COMMENTS_SCHEMA_VERSION`].
     pub schema_version: u32,
-    /// The snapshot taken — a dry run's too, which `launch_command` launches.
+    /// The snapshot taken — a dry run's too, which `launch_command` launches; `null` for
+    /// `comments answer --dry-run`, which writes nothing.
     pub snapshot: Option<PathBuf>,
     /// Whether it was a dry run.
     pub dry_run: bool,
@@ -487,6 +524,16 @@ pub struct Gathered {
     pub selected: IndexMap<String, usize>,
     /// How many comments or items it left out.
     pub left: usize,
+    /// Each comment selected, under the batch the board's Owning runs field names last.
+    pub selection: IndexMap<String, Vec<SelectedComment>>,
+    /// Each comment left out, with its reason.
+    pub excluded: Vec<Excluded>,
+    /// Each person's comment left out for a reason that does not exempt it: unanswered.
+    pub unanswered: Vec<Unanswered>,
+    /// Each item reassigned to this host by its Host field and not yet taken over, whose
+    /// whole comment history was listed; omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takeovers: Vec<String>,
     /// For a dry run: the command that launches exactly what it gathered, while the snapshot
     /// is younger than `snapshot.launchable_for`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -558,12 +605,18 @@ pub struct SettledLaunch {
 /// What `comments settle` settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommentsSettled {
-    /// [`SCHEMA_VERSION`].
+    /// [`COMMENTS_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// The snapshot.
     pub snapshot: PathBuf,
     /// Each launched batch.
     pub settled: Vec<SettledLaunch>,
+    /// Each person's comment the snapshot listed that no verified reply answers, with why.
+    pub unanswered: Vec<Unanswered>,
+    /// Each item whose takeover this settle ended, writing its board fields into its record;
+    /// omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken_over: Vec<String>,
     /// How many writes did not certainly land, now in `pending.json`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub pending: usize,
@@ -613,10 +666,10 @@ pub enum CommentsAnswered {
     Pass(AnsweredPass),
 }
 
-/// A `comments answer` pass: what it launched and, when every batch succeeded, what it settled.
+/// A `comments answer` pass: what it launched, and what it settled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnsweredPass {
-    /// [`SCHEMA_VERSION`].
+    /// [`COMMENTS_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// The snapshot gathered.
     pub snapshot: PathBuf,
@@ -625,9 +678,12 @@ pub struct AnsweredPass {
     /// Each batch whose command did not exit 0, in launch order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
-    /// What the settle settled, as `comments settle` prints it but for its store operations,
-    /// which are in this pass's own; `null` when a batch failed, since then nothing was settled.
+    /// What the settle settled — every batch whose command exited 0 — as `comments settle`
+    /// prints it but for its store operations, which are in this pass's own.
     pub settled: Option<CommentsSettled>,
+    /// Each person's comment the pass listed that no verified reply answers, with why: the
+    /// gathering's exclusions, each comment of a batch whose command failed, and the settle's.
+    pub unanswered: Vec<Unanswered>,
     /// Each store operation the pass made: the gathering's, then the settle's.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,
@@ -1070,7 +1126,11 @@ pub struct CommentsGatherArgs {
     /// Only this item.
     #[arg(long, value_name = "ID")]
     pub item: Option<String>,
-    /// Report what would be gathered, writing nothing.
+    /// Start an unscoped gathering's listing at this RFC 3339 instant in place of the stored
+    /// watermark; refused beside `--item` or `--batch`.
+    #[arg(long, value_name = "RFC3339", value_parser = rfc3339)]
+    pub since: Option<String>,
+    /// Gather a snapshot `comments launches` may launch within `snapshot.launchable_for`.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -1155,7 +1215,11 @@ pub fn comments_settle(
 /// `onefollowup comments answer`: gather, launch every batch's answering, and settle.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct CommentsAnswerArgs {
-    /// Print what `comments gather --dry-run` prints, launching and settling nothing.
+    /// Start the gathering's listing at this RFC 3339 instant in place of the stored watermark.
+    #[arg(long, value_name = "RFC3339", value_parser = rfc3339)]
+    pub since: Option<String>,
+    /// Print the selection, the exclusions and the comments the pass would leave unanswered,
+    /// writing no file and launching and settling nothing.
     #[arg(long)]
     pub dry_run: bool,
 }

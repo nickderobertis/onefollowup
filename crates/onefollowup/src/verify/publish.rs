@@ -11,18 +11,21 @@
 //! tickets now move, is re-estimated in the same `update-many`, which also carries each
 //! existing item's assignee, held to what onefollowup last wrote there.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::{BatchArgs, PublishOutcome, Published, SCHEMA_VERSION, StagedOp};
+use crate::comments::ownership::Board;
 use crate::config::{Priority, RelationStore, Route, Settings, StatusRole};
 use crate::error::Error;
 use crate::formats::batch::{BatchState, PublishRecord};
 use crate::formats::outbox::{Outbox, StagedWrite};
-use crate::formats::pending::Pending;
+use crate::formats::pending::{Pending, PendingEntry, PendingState};
+use crate::formats::receipts::{AWAITING_TAKEOVER, HELD_TO_BOARD, REASSIGNED_AWAY, RUNS_SHORTENED};
 use crate::formats::receipts::{
     AssignAction, AssignOutcome, BOUNDARY_REFUSED, BoundaryDetail, BoundarySurface, CommentOutcome,
     Condition, CopyAction, CopyOutcome, EdgeAction, EdgeStore, Outcome, ReEstimateOutcome,
@@ -84,6 +87,220 @@ struct Publishing<'a, 'b> {
     store: &'a Store,
     /// Each ticket's card this publish's copies landed, by its root cause.
     cards: &'a BTreeMap<String, String>,
+    /// The board's fields of each existing item it writes.
+    hosting: &'a Hosting<'a>,
+}
+
+/// A write held to the board: its receipt's error kind and message.
+type Held = (String, String);
+
+/// The board's Host and Owning runs fields of each existing item this publish writes, read
+/// by one field-narrowed `task list` per destination projecting a Host field — the items whose
+/// Host field names this host — the first time a write there needs them. Only the host an item's Host field names
+/// writes it, and none but the comment pass's takeover-ending write reaches an item under
+/// takeover.
+struct Hosting<'a> {
+    store: &'a Store,
+    host: String,
+    key: String,
+    drafts: String,
+    /// Each destination listed, and the listing's refusal where it failed.
+    listed: RefCell<BTreeMap<String, Option<String>>>,
+    boards: RefCell<BTreeMap<String, Board>>,
+    /// The items this publish's copies created: this host's by their record.
+    created: RefCell<BTreeSet<String>>,
+}
+
+impl<'a> Hosting<'a> {
+    fn new(batch: &Batch<'_>, store: &'a Store) -> Self {
+        Self {
+            store,
+            host: batch.config.host_label.clone(),
+            key: batch.record_key(),
+            drafts: batch.config.drafts_source.clone(),
+            listed: RefCell::new(BTreeMap::new()),
+            boards: RefCell::new(BTreeMap::new()),
+            created: RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    /// Note `item` as created by this publish.
+    fn created(&self, item: &str) {
+        self.created.borrow_mut().insert(item.to_owned());
+    }
+
+    /// Whether this host may write `item` now: its board fields, to carry into the write's
+    /// record — `None` for an item of the drafts source or one this publish created — or the
+    /// kind and message the write is withheld under.
+    fn hold(&self, item: &str) -> Result<Option<Board>, Held> {
+        let source = item
+            .split_once(':')
+            .map(|(source, _)| source.to_owned())
+            .unwrap_or_default();
+        // A destination projecting no Host field has no Host but the record's, which prepare
+        // read and the version hold keeps: there is nothing a person reassigns, and no listing.
+        if source == self.drafts
+            || self.created.borrow().contains(item)
+            || !self
+                .store
+                .projects(&source, &self.key, &[crate::comments::ownership::HOST])
+        {
+            return Ok(None);
+        }
+        if !self.listed.borrow().contains_key(&source) {
+            let narrowing = crate::store::Narrowing {
+                projected: vec![(
+                    format!("{}/{}", self.key, crate::comments::ownership::HOST),
+                    self.host.clone(),
+                )],
+                ..crate::store::Narrowing::default()
+            };
+            let phase =
+                self.store
+                    .phase("publish", "list", &format!("this host's items on {source}"));
+            let listed = self.store.list_narrowed(&source, &narrowing);
+            phase.finish();
+            let refusal = match listed {
+                Ok(tasks) => {
+                    let mut boards = self.boards.borrow_mut();
+                    for task in tasks {
+                        boards.insert(task.item.clone(), Board::of(&task, &self.key));
+                    }
+                    None
+                }
+                Err(error) => Some(error.to_string()),
+            };
+            self.listed.borrow_mut().insert(source.clone(), refusal);
+        }
+        if let Some(Some(refusal)) = self.listed.borrow().get(&source) {
+            return Err((
+                "store-refused".to_owned(),
+                format!(
+                    "the listing of this host's items on `{source}` failed, so nothing was written to {item}: {refusal}"
+                ),
+            ));
+        }
+        let host = &self.host;
+        let Some(board) = self
+            .boards
+            .borrow()
+            .get(item)
+            .filter(|board| board.hosted_by(host))
+            .cloned()
+        else {
+            return Err((
+                REASSIGNED_AWAY.to_owned(),
+                format!(
+                    "{item} is reassigned away: the listing of the items whose Host field names this host (`{host}`) does not list it — its Host field names another host, or it is gone — so this host writes nothing to it; publish sends it once its Host field names this host"
+                ),
+            ));
+        };
+        if board.takeover(host) {
+            return Err((
+                AWAITING_TAKEOVER.to_owned(),
+                format!(
+                    "{item} is awaiting the takeover: its Host field names this host while its record names {}, so this write waits until the comment pass answers every person's comment on it by a verified reply and ends the takeover; publish sends it then",
+                    board
+                        .record_host
+                        .as_deref()
+                        .map_or_else(|| "no host".to_owned(), |old| format!("`{old}`"))
+                ),
+            ));
+        }
+        Ok(Some(board))
+    }
+
+    /// `record` holding the Host field's host and the Owning runs field's batches a person left
+    /// there — so a record read before a takeover ended never writes its old host back — or why
+    /// no write may carry them.
+    fn carry(board: &Board, item: &str, record: &mut TicketRecord) -> Result<(), Held> {
+        if let Some(host) = &board.host {
+            record.host.clone_from(host);
+        }
+        record.owning_batches = board.carried_runs(&record.owning_batches).map_err(|why| {
+            (
+                RUNS_SHORTENED.to_owned(),
+                format!(
+                    "{item}: {why}, so no write may carry it or send the record's own value over it"
+                ),
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Name in `pending.json` each staged write this publish held to the board, withheld until a
+/// later publish sends it, and drop the entry of each such write it sent now, whatever the
+/// store answered. Whether `pending` changed.
+fn held_to_board(
+    batch: &Batch<'_>,
+    outbox: &Outbox,
+    planned: &[Planned],
+    receipts: &[(usize, Receipt)],
+    pending: &mut Pending,
+) -> bool {
+    let recorded_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let journal = batch.work.receipts(&batch.batch).display().to_string();
+    let before = pending.entries.clone();
+    for (index, receipt) in receipts {
+        let Some(write) = outbox.writes.get(*index) else {
+            continue;
+        };
+        // Sent now, or held again: its earlier entry goes either way, the store's own answer
+        // standing in the journal for a write that reached it.
+        let held =
+            receipt_error(receipt).filter(|error| HELD_TO_BOARD.contains(&error.kind.as_str()));
+        pending
+            .entries
+            .retain(|entry| !landing::held_to_board(batch, entry, write));
+        let Some(error) = held else {
+            continue;
+        };
+        let withdrawal = planned
+            .iter()
+            .any(|plan| plan.index == *index && plan.decision.withdrawal);
+        pending.entries.push(PendingEntry {
+            snapshot: journal.clone(),
+            batch: batch.batch.clone(),
+            item: receipt
+                .card
+                .clone()
+                .or_else(|| receipt.ticket.clone())
+                .unwrap_or_default(),
+            write: landing::pending_kind(write, withdrawal),
+            state: PendingState::Withheld,
+            snapshot_version: None,
+            seen_version: None,
+            intended: landing::intended(write),
+            parts: Vec::new(),
+            error: Some(format!("{}: {}", error.kind, error.message)),
+            recorded_at: recorded_at.clone(),
+        });
+    }
+    // An entry re-recorded unchanged keeps its first time, so a resend leaves the file as it was.
+    for entry in &mut pending.entries {
+        if let Some(earlier) = before.iter().find(|one| {
+            one.batch == entry.batch
+                && one.item == entry.item
+                && one.write == entry.write
+                && one.intended == entry.intended
+                && one.error == entry.error
+        }) {
+            entry.recorded_at.clone_from(&earlier.recorded_at);
+        }
+    }
+    pending.entries != before
+}
+
+/// The error a receipt records, whatever its write.
+fn receipt_error(receipt: &Receipt) -> Option<&ReceiptError> {
+    match &receipt.outcome {
+        Outcome::Copy(copy) => copy.error.as_ref(),
+        Outcome::Comment(comment) => comment.error.as_ref(),
+        Outcome::ReEstimate(estimate) => estimate.error.as_ref(),
+        Outcome::Relate(edge) => edge.error.as_ref(),
+        Outcome::Assign(assign) => assign.error.as_ref(),
+    }
 }
 
 /// An existing item's assignee to write, held to what onefollowup last wrote there.
@@ -336,6 +553,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         None => batch.store()?,
     };
     let graph = Graph::of(&batch, &state, &outbox, &bound, Scope::Staged)?;
+    let hosting = Hosting::new(&batch, &store);
     let mut answers = Answers::default();
     let mut planned: Vec<Planned> = Vec::new();
     let drafts = batch.config.drafts_source.clone();
@@ -522,6 +740,29 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     let top = planned.iter().map(|plan| plan.level).max().unwrap_or(0);
     for level in 0..=top {
         for plan in planned.iter_mut().filter(|plan| plan.level == level) {
+            // A bound ticket's item is written only where its Host field names this host and
+            // no takeover is under way; its record carries the person's Owning runs edit.
+            if let Some(card) = plan.decision.card.clone() {
+                let held = hosting.hold(&card).and_then(|board| match board {
+                    Some(board) => Hosting::carry(&board, &card, &mut plan.decision.record),
+                    None => Ok(()),
+                });
+                if let Err((kind, message)) = held {
+                    plan.unchanged = true;
+                    answers.push(
+                        plan.index,
+                        journal::refused_copy(
+                            &batch.batch,
+                            &plan.item,
+                            Some(card.clone()),
+                            &kind,
+                            &message,
+                        ),
+                        outcome(plan.index, StagedOp::Copy, Some(card), &kind, Some(message)),
+                    );
+                    continue;
+                }
+            }
             record_edges(&batch, &state, &bound, &cards, plan);
             // The record is final now — its edges, priority and assignee decided — so the
             // projections and the body every template sees it in are rendered from it.
@@ -699,6 +940,9 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                             && matches!(answer.action.as_str(), "created" | "updated" | "unchanged")
                         {
                             cards.insert(plan.decision.slug.clone(), card.clone());
+                            if *group == 0 {
+                                hosting.created(card);
+                            }
                         }
                         let (receipt, published) = copy_receipt(&batch, plan, answer);
                         answers.push(plan.index, receipt, published);
@@ -739,6 +983,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         graph: &graph,
         store: &store,
         cards: &cards,
+        hosting: &hosting,
     };
     // A bound ticket re-copied keeps its card's assignee; one its route now names another
     // person for is assigned in the `update-many`, held to what onefollowup last wrote.
@@ -760,7 +1005,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         })
         .collect();
     let withheld = updates(&publishing, assignments, &mut answers);
-    comments(&batch, &outbox, &store, &withheld, &mut answers);
+    comments(&batch, &outbox, &store, &hosting, &withheld, &mut answers);
     edges(&publishing, &mut answers);
 
     let Answers {
@@ -769,6 +1014,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     } = answers;
     outcomes.sort_by_key(|one| one.index);
     receipts.sort_by_key(|(index, _)| *index);
+    let held = held_to_board(&batch, &outbox, &planned, &receipts, &mut pending);
     let receipts: Vec<Receipt> = receipts.into_iter().map(|(_, receipt)| receipt).collect();
     let sent = outcomes.len();
     if let Err(error) = journal::append(&batch, &receipts) {
@@ -794,6 +1040,9 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         .map(|one| one.write.clone())
         .collect();
     forget_unknown(&batch, &mut pending, &landed)?;
+    if held {
+        crate::work::write(&batch.work.pending(), &pending)?;
+    }
     Ok(Published {
         schema_version: SCHEMA_VERSION,
         batch: batch.batch,
@@ -863,7 +1112,7 @@ fn resume(
             .position(|asked| std::ptr::eq(*asked, one))
             .and_then(|at| landings.get(at));
         match (landing::standing(one), landing) {
-            (Standing::StoreRefused { .. }, _)
+            (Standing::StoreRefused { .. } | Standing::HeldToBoard { .. }, _)
             | (Standing::Unconfirmed, Some(Landing::Missing)) => {
                 // The latest record holding a write says what a check last held of it.
                 match resumed
@@ -1199,7 +1448,7 @@ fn updates(
     publishing: &Publishing<'_, '_>,
     assignments: Vec<Assignment>,
     answers: &mut Answers,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, String)> {
     let Publishing {
         batch,
         state,
@@ -1208,6 +1457,7 @@ fn updates(
         bound,
         graph,
         store,
+        hosting,
         ..
     } = publishing;
     let mut targets: Vec<(usize, String, Vec<RecordEdge>, bool)> = outbox
@@ -1230,13 +1480,31 @@ fn updates(
         }
     }
     let mut by_source: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
-    let mut withheld: Vec<(String, String)> = Vec::new();
+    let mut withheld: Vec<(String, String, String)> = Vec::new();
     let source_of = |item: &str| {
         item.split_once(':')
             .map(|(source, _)| source.to_owned())
             .unwrap_or_default()
     };
     for (index, item, edges, staged) in targets {
+        let board = match hosting.hold(&item) {
+            Ok(board) => board,
+            Err((kind, message)) => {
+                answers.push(
+                    index,
+                    re_estimate_refused(batch, &item, None, &kind, &message),
+                    outcome(
+                        index,
+                        StagedOp::ReEstimate,
+                        Some(item.clone()),
+                        &kind,
+                        Some(message.clone()),
+                    ),
+                );
+                withheld.push((item.clone(), kind, message));
+                continue;
+            }
+        };
         let (estimated, count, mut record, read) =
             match decide::re_estimate(batch, state, outbox, bound, graph, &item) {
                 Ok(found) => found,
@@ -1255,6 +1523,23 @@ fn updates(
                     continue;
                 }
             };
+        if let Some(board) = &board
+            && let Err((kind, message)) = Hosting::carry(board, &item, &mut record)
+        {
+            answers.push(
+                index,
+                re_estimate_refused(batch, &item, None, &kind, &message),
+                outcome(
+                    index,
+                    StagedOp::ReEstimate,
+                    Some(item.clone()),
+                    &kind,
+                    Some(message.clone()),
+                ),
+            );
+            withheld.push((item.clone(), kind, message));
+            continue;
+        }
         let unrecorded = edges.is_empty();
         if !edges.is_empty() {
             let mut held_edges = record.edges.take().unwrap_or_default();
@@ -1330,7 +1615,7 @@ fn updates(
                             Some(message.clone()),
                         ),
                     );
-                    withheld.push((item.clone(), message));
+                    withheld.push((item.clone(), "route-command-failed".to_owned(), message));
                     continue;
                 }
                 Ok(given) => {
@@ -1819,12 +2104,14 @@ fn re_estimate_refused(
 }
 
 /// One `comment add-many` per source of the batch's evidence comments; a comment on an item
-/// whose route command failed is withheld with that item's other writes.
+/// whose route command failed, or one the board's fields do not let this host write, is
+/// withheld with that item's other writes.
 fn comments(
     batch: &Batch<'_>,
     outbox: &Outbox,
     store: &Store,
-    withheld: &[(String, String)],
+    hosting: &Hosting<'_>,
+    withheld: &[(String, String, String)],
     answers: &mut Answers,
 ) {
     let mut by_source: BTreeMap<String, Vec<(usize, CommentPost, String)>> = BTreeMap::new();
@@ -1837,7 +2124,11 @@ fn comments(
         else {
             continue;
         };
-        if let Some((_, message)) = withheld.iter().find(|(one, _)| one == item) {
+        let held = match withheld.iter().find(|(one, _, _)| one == item) {
+            Some((_, kind, message)) => Some((kind.clone(), message.clone())),
+            None => hosting.hold(item).err(),
+        };
+        if let Some((kind, message)) = held {
             answers.push(
                 index,
                 Receipt {
@@ -1850,7 +2141,7 @@ fn comments(
                         root_cause: Some(root_cause.clone()),
                         url: None,
                         error: Some(ReceiptError {
-                            kind: "route-command-failed".to_owned(),
+                            kind: kind.clone(),
                             message: message.clone(),
                             boundary: None,
                         }),
@@ -1860,8 +2151,8 @@ fn comments(
                     index,
                     StagedOp::Comment,
                     Some(item.clone()),
-                    "route-command-failed",
-                    Some(message.clone()),
+                    &kind,
+                    Some(message),
                 ),
             );
             continue;

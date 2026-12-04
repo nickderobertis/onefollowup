@@ -59,7 +59,7 @@ pub const STATUS_CATEGORIES: &[&str] = &[
 
 /// The store a snapshot records it was gathered through: onetaskgraph at the version this
 /// crate pins. `tests/store.rs` holds it to the workspace's pin.
-pub const STORE_LINE: &str = "onetaskgraph 0.17.5";
+pub const STORE_LINE: &str = "onetaskgraph 0.18.0";
 
 /// The name of the onetaskgraph configuration document a `store` directory holds.
 pub const STORE_DOCUMENT: &str = "onetaskgraph.yaml";
@@ -535,25 +535,75 @@ pub struct ListedComment {
     pub body: String,
 }
 
+/// What one projected board field holds now — `{key, path, text, shortened}` — as a listing
+/// reports it: onetaskgraph's own type, so the shape has one declaration.
+pub type ProjectedField = onetaskgraph_core::ProjectedField;
+
+/// One task a listing read, with what each field its source projects held at that read.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListedTask {
+    /// The task, qualified.
+    pub item: String,
+    /// The task as the listing read it, its record and version included.
+    pub task: StoreItem,
+    /// Each projected field's value now, one per projection the source configures, in
+    /// configuration order; empty for a source projecting nothing.
+    pub projected: Vec<ProjectedField>,
+}
+
+impl ListedTask {
+    /// The text of the projected field at `key` and `path`, when the source projects one
+    /// there: `Some(None)` for a projected field holding nothing.
+    #[must_use]
+    pub fn field(&self, key: &str, path: &[&str]) -> Option<&ProjectedField> {
+        self.projected.iter().find(|field| {
+            field.key == key
+                && field
+                    .path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(path.iter().copied())
+        })
+    }
+}
+
 /// Every comment one source's tasks hold since an instant, and where a later read starts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listing {
     /// The instant a later read may start from, set back by the source's consistency window.
     pub watermark: String,
     /// Every comment made or edited since, oldest first.
     pub comments: Vec<ListedComment>,
+    /// Every task a comment of `comments` is on, once, as the listing read it.
+    pub tasks: Vec<ListedTask>,
 }
 
-/// What a comments-since listing keeps.
+/// What a comments-since listing or a task listing keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Narrowing {
     /// Metadata values each task holds, each at `<KEY>[/<SEGMENT>…]`.
     pub metadata: Vec<(String, String)>,
+    /// Values each task's board field projecting `<KEY>[/<SEGMENT>…]` holds now — its stored
+    /// metadata there on a source projecting no field at that location.
+    pub projected: Vec<(String, String)>,
     /// The status categories kept; empty keeps every one.
     pub statuses: Vec<String>,
     /// The tasks kept, qualified; empty keeps every one.
     pub items: Vec<String>,
+}
+
+/// Each `<KEY>[/<SEGMENT>…]` and value of `pairs` as onetaskgraph matches metadata.
+fn matches(pairs: &[(String, String)]) -> Result<Vec<MetadataMatch>, StoreError> {
+    pairs
+        .iter()
+        .map(|(location, value)| {
+            let mut segments = location.split('/').map(str::to_owned);
+            let key = segments.next().unwrap_or_default();
+            MetadataMatch::new(key, segments.collect(), value.clone()).map_err(StoreError::Invalid)
+        })
+        .collect()
 }
 
 /// One link as one endpoint holds it.
@@ -936,6 +986,30 @@ impl Store {
         self.settings.get(name)?.get(key).cloned()
     }
 
+    /// Whether the store's configuration has the source `name` project the metadata location
+    /// `key`/`path` onto a board field a person can edit — an entry of its `metadata_fields`
+    /// naming that key and path. A source projecting nothing there answers a projected match
+    /// from each task's stored metadata alone.
+    #[must_use]
+    pub fn projects(&self, name: &str, key: &str, path: &[&str]) -> bool {
+        self.source_setting(name, "metadata_fields")
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|fields| {
+                fields.iter().any(|field| {
+                    field.get("key").and_then(Value::as_str) == Some(key)
+                        && field
+                            .get("path")
+                            .and_then(Value::as_array)
+                            .is_some_and(|at| {
+                                at.iter()
+                                    .map(Value::as_str)
+                                    .eq(path.iter().map(|one| Some(*one)))
+                            })
+                })
+            })
+    }
+
     /// Who the store's configuration declares can read the source `name`, as declared, asking
     /// the source nothing. `None` for a source it does not declare.
     #[must_use]
@@ -1202,6 +1276,7 @@ impl Store {
             commented_since: None,
             metadata: Vec::new(),
             origin: None,
+            projected: Vec::new(),
             include_members: false,
             paging: Paging {
                 limit: NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN),
@@ -1219,6 +1294,63 @@ impl Store {
             .items
             .into_iter()
             .map(|task| self.item(task))
+            .collect())
+    }
+
+    /// Every task of `source` that `narrowing` keeps — its projected matches answered by the
+    /// board field projecting each location, its statuses and metadata as [`Self::list`] keeps
+    /// them — every page of it, in one listing, each with what its projected fields held at
+    /// that read. Its `items` are ignored: a task listing names no task.
+    ///
+    /// # Errors
+    ///
+    /// A value the store does not take, or its refusal of the listing.
+    pub fn list_narrowed(
+        &self,
+        source: &str,
+        narrowing: &Narrowing,
+    ) -> Result<Vec<ListedTask>, StoreError> {
+        let request = TaskRequest {
+            sources: vec![source_name(source)?],
+            filters: Filters {
+                statuses: narrowing
+                    .statuses
+                    .iter()
+                    .map(|word| status_category(word))
+                    .collect::<Result<_, _>>()?,
+                ..Filters::default()
+            },
+            project: ProjectSelector::Any,
+            priorities: Vec::new(),
+            commented_since: None,
+            metadata: matches(&narrowing.metadata)?,
+            origin: None,
+            projected: matches(&narrowing.projected)?,
+            include_members: false,
+            paging: Paging {
+                limit: NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN),
+                token: None,
+            },
+        };
+        let answered = self.send(&[source], Kind::Read, self.engine.tasks_all(&request));
+        let listed = answered.map_err(|error| Self::failed("a task listing", source, error))?;
+        if let Some(failure) = listed.errors.into_iter().next() {
+            self.count("list", source, 0);
+            return Err(Self::failed("a task listing", source, failure.error));
+        }
+        self.count("list", source, listed.items.len());
+        Ok(listed
+            .items
+            .into_iter()
+            .map(|mut task| {
+                let projected = task.projected.take().unwrap_or_default();
+                let item = self.item(task);
+                ListedTask {
+                    item: item.id.clone(),
+                    task: item,
+                    projected,
+                }
+            })
             .collect())
     }
 
@@ -1288,6 +1420,78 @@ impl Store {
             .collect())
     }
 
+    /// Every comment on each of `tasks` — all of `source`'s, each as a listing read it — in
+    /// one batched detail read by id, as a comments-since listing answers them: oldest first,
+    /// each comment's version its last change at the backend's precision and its author's
+    /// kind told by its name. What a read of a few tasks' whole history costs, which a
+    /// comments-since listing from the epoch would pay for every task changed since.
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal of the read, or a task whose comments could not be read.
+    pub fn comment_history(
+        &self,
+        source: &str,
+        tasks: &[ListedTask],
+    ) -> Result<Listing, StoreError> {
+        let started = chrono::Utc::now();
+        let globals = tasks
+            .iter()
+            .map(|task| global(&task.item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let details = self.send(
+            &[source],
+            Kind::Read,
+            self.engine.task_details(&globals, true),
+        );
+        self.count("read", source, globals.len());
+        let mut held = Vec::new();
+        for (task, detail) in tasks.iter().zip(details.details) {
+            if let Some(failure) = detail.response.errors.first() {
+                return Err(Self::failed("a comments read", source, &failure.error));
+            }
+            let Some(comments) = detail.comments else {
+                return Err(Self::failed(
+                    "a comments read",
+                    source,
+                    format!("the comments of {} could not be read", task.item),
+                ));
+            };
+            for comment in comments {
+                let Some(created_at) = comment.created_at.or(comment.updated_at) else {
+                    continue;
+                };
+                let updated_at = comment.updated_at.unwrap_or(created_at).max(created_at);
+                held.push((updated_at, created_at, task.item.clone(), comment));
+            }
+        }
+        held.sort_by(|a, b| (a.0, a.1, &a.2, &a.3.id).cmp(&(b.0, b.1, &b.2, &b.3.id)));
+        Ok(Listing {
+            watermark: started.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            comments: held
+                .into_iter()
+                .map(|(updated_at, _, item, comment)| {
+                    let version = updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                    ListedComment {
+                        item,
+                        id: comment.id.to_string(),
+                        url: comment.url.clone(),
+                        author_kind: match AuthorKind::of_name(comment.author.as_deref()) {
+                            AuthorKind::Person => Author::Person,
+                            AuthorKind::Bot => Author::Bot,
+                            AuthorKind::Unknown => Author::Unknown,
+                        },
+                        author: comment.author,
+                        updated_at: version.clone(),
+                        version,
+                        body: comment.body,
+                    }
+                })
+                .collect(),
+            tasks: tasks.to_vec(),
+        })
+    }
+
     /// Every comment made or edited at or after `since` on the tasks of `source` that
     /// `narrowing` keeps, every page of each, in one listing, with the watermark a later
     /// listing may start from.
@@ -1301,20 +1505,11 @@ impl Store {
         since: &chrono::DateTime<chrono::Utc>,
         narrowing: &Narrowing,
     ) -> Result<Listing, StoreError> {
-        let metadata = narrowing
-            .metadata
-            .iter()
-            .map(|(location, value)| {
-                let mut segments = location.split('/').map(str::to_owned);
-                let key = segments.next().unwrap_or_default();
-                MetadataMatch::new(key, segments.collect(), value.clone())
-                    .map_err(StoreError::Invalid)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let request = CommentsSinceRequest {
             source: source_name(source)?,
             since: *since,
-            metadata,
+            metadata: matches(&narrowing.metadata)?,
+            projected: matches(&narrowing.projected)?,
             statuses: narrowing
                 .statuses
                 .iter()
@@ -1359,6 +1554,22 @@ impl Store {
                         .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
                     version: comment.version,
                     body: comment.body,
+                })
+                .collect(),
+            tasks: listed
+                .tasks
+                .into_iter()
+                .map(|task| {
+                    let item = self.item(Qualified {
+                        id: task.item,
+                        item: task.task,
+                        projected: None,
+                    });
+                    ListedTask {
+                        item: item.id.clone(),
+                        task: item,
+                        projected: task.projected,
+                    }
                 })
                 .collect(),
         })
@@ -1531,6 +1742,7 @@ impl Store {
         Ok(StoreItem::of(Qualified {
             id: updated.id,
             item: updated.task,
+            projected: None,
         }))
     }
 

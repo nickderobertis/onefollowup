@@ -207,6 +207,27 @@ impl Board {
         }
         Ok(record)
     }
+
+    /// The owning batches a write whose record names `written` sends: the Owning runs field's
+    /// batches as a person left them, then each batch `written` adds over the stored record's
+    /// list — so a publish appending its batch keeps the person's edit and its own addition.
+    /// With no field projecting it, `written` as it is.
+    ///
+    /// # Errors
+    ///
+    /// A shortened Owning runs field that disagrees with the record.
+    pub fn carried_runs(&self, written: &[String]) -> Result<Vec<String>, String> {
+        if self.runs_field.is_none() {
+            return Ok(written.to_vec());
+        }
+        let mut runs = self.runs()?;
+        for added in written.iter().filter(|one| !self.record_runs.contains(one)) {
+            if !runs.contains(added) {
+                runs.push(added.clone());
+            }
+        }
+        Ok(runs)
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +290,15 @@ mod tests {
         assert_eq!(
             edited.carried(&record).expect("carried")["owning_runs"],
             json!(["b1", "b3"])
+        );
+        let appended = ["b1".to_owned(), "b2".to_owned(), "b4".to_owned()];
+        assert_eq!(
+            edited.carried_runs(&appended).expect("carried"),
+            ["b1", "b3", "b4"]
+        );
+        assert_eq!(
+            unprojected.carried_runs(&appended).expect("carried"),
+            appended
         );
     }
 

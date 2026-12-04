@@ -17,8 +17,8 @@ use crate::formats::markers;
 use crate::formats::outbox::StagedWrite;
 use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite};
 use crate::formats::receipts::{
-    AssignAction, BOUNDARY_REFUSED, BoundaryDetail, CopyAction, Outcome, Receipt, ReceiptError,
-    ReceiptJournal,
+    AssignAction, BOUNDARY_REFUSED, BoundaryDetail, CopyAction, HELD_TO_BOARD, Outcome, Receipt,
+    ReceiptError, ReceiptJournal,
 };
 use crate::formats::ticket::TicketRecord;
 use crate::store::{Search, Store, StoreItem};
@@ -79,6 +79,15 @@ pub enum Standing {
         /// The refusal's message.
         message: String,
     },
+    /// It was withheld because the board's fields did not let this host write its item then —
+    /// reassigned away, or awaiting the takeover: nothing of it was written, and the next
+    /// publish holds it to the board again and sends it once they do.
+    HeldToBoard {
+        /// Why, as recorded.
+        message: String,
+        /// The item it was for.
+        card: Option<String>,
+    },
     /// Nothing confirmed it: it is read back.
     Unconfirmed,
 }
@@ -132,7 +141,12 @@ pub fn standing(recorded: &Recorded) -> Standing {
         message: error.message.clone(),
     };
     let refused = |kind: &str, message: &str| {
-        if store_refused(kind) {
+        if HELD_TO_BOARD.contains(&kind) {
+            Standing::HeldToBoard {
+                message: format!("{kind}: {message}"),
+                card: receipt.card.clone(),
+            }
+        } else if store_refused(kind) {
             Standing::StoreRefused {
                 message: message.to_owned(),
             }
@@ -315,6 +329,20 @@ pub fn leaves_unknown(batch: &Batch<'_>, entry: &PendingEntry, write: &StagedWri
         )
         && entry.intended == intended(write)
         && write_item(write).is_none_or(|item| entry.item == item)
+}
+
+/// Whether `entry` is the withheld entry `publish` or `settle` left for `write` of this batch,
+/// held to the board's fields.
+#[must_use]
+pub fn held_to_board(batch: &Batch<'_>, entry: &PendingEntry, write: &StagedWrite) -> bool {
+    entry.batch == batch.batch
+        && entry.state == PendingState::Withheld
+        && entry.error.as_deref().is_some_and(|error| {
+            HELD_TO_BOARD
+                .iter()
+                .any(|kind| error.starts_with(&format!("{kind}: ")))
+        })
+        && entry.intended == intended(write)
 }
 
 /// `pending.json`, or none when it was never written.

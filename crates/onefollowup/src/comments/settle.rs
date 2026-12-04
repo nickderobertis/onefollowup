@@ -37,6 +37,7 @@ use crate::formats::gathering::LastWritten;
 use crate::formats::markers;
 use crate::formats::outbox::Outbox;
 use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite, WritePart};
+use crate::formats::receipts::HELD_TO_BOARD;
 use crate::formats::snapshot::Unanswered;
 use crate::formats::ticket::TicketRecord;
 use crate::formats::watermark::Watermark;
@@ -399,6 +400,16 @@ pub fn settle(
     // What pending.json already held: cleared once landed, retried where the item again holds
     // what onefollowup last wrote, and otherwise kept.
     for entry in held {
+        // A batch write `publish` held to the board is that batch's to send again: kept as it
+        // stands.
+        if entry.error.as_deref().is_some_and(|error| {
+            HELD_TO_BOARD
+                .iter()
+                .any(|kind| error.starts_with(&format!("{kind}: ")))
+        }) {
+            pending.push(entry);
+            continue;
+        }
         if entry.write == PendingWrite::Comment {
             let answers = entry.intended.get("answers").and_then(Value::as_str);
             let landed = answers.is_some_and(|answers| {

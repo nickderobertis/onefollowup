@@ -36,9 +36,11 @@ fn body(text: &str) -> String {
         .expect("front matter, then a body")
 }
 
+/// The configuration of the host the board's record names (`shulgin`), the one its Host field
+/// lets write the ticket.
 fn configuration(render: bool) -> String {
     let mut config = String::from(
-        "host_label: build-host-1\nkinds:\n  - name: root-cause\n    description: One root cause.\n    ticket_template: board/ticket.md.j2\n",
+        "host_label: shulgin\nkinds:\n  - name: root-cause\n    description: One root cause.\n    ticket_template: board/ticket.md.j2\n",
     );
     if render {
         config.push_str("    render_template: board/render.md.j2\n");

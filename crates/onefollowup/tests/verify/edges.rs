@@ -1005,7 +1005,8 @@ fn settle_reads_back_every_write_whose_answer_was_lost_and_pends_one_that_never_
         "one read of the items named, one search by origin for the new ticket: {operations:?}"
     );
 
-    // The resend reaches the store, which refuses it for its item; that refusal is pending.
+    // The resend is held to the board: the listing of this host's items does not list the
+    // deleted item, so nothing is sent to it and it is withheld, named in `pending.json`.
     let published = world.ok("publish", &["publish", "--batch", BATCH], "");
     assert_eq!(published["resumed"], 1, "{published}");
     assert_eq!(
@@ -1035,7 +1036,13 @@ fn settle_reads_back_every_write_whose_answer_was_lost_and_pends_one_that_never_
         "{pending}"
     );
     assert_eq!(pending["entries"][0]["write"], "comment", "{pending}");
-    assert_eq!(pending["entries"][0]["state"], "failed", "{pending}");
+    assert_eq!(pending["entries"][0]["state"], "withheld", "{pending}");
+    assert!(
+        pending["entries"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is reassigned away")),
+        "{pending}"
+    );
 }
 
 #[test]
@@ -1276,8 +1283,8 @@ fn evidence_and_re_estimates_on_items_gone_or_changed_since_prepare_are_each_rec
     assert_eq!(
         outcomes,
         [
-            ("comment", "followups:gone-item", "error"),
-            ("re-estimate", "followups:gone-item", "error"),
+            ("comment", "followups:gone-item", "reassigned-away"),
+            ("re-estimate", "followups:gone-item", "reassigned-away"),
             ("comment", "followups:moved-item", "written"),
             ("re-estimate", "followups:moved-item", "version-moved"),
         ],
@@ -1290,8 +1297,12 @@ fn evidence_and_re_estimates_on_items_gone_or_changed_since_prepare_are_each_rec
         "each outcome is its own entry: {journal:?}"
     );
     for (receipt, (command, item, kind)) in journal.iter().zip([
-        ("comment", "followups:gone-item", Some("error")),
-        ("re-estimate", "followups:gone-item", Some("error")),
+        ("comment", "followups:gone-item", Some("reassigned-away")),
+        (
+            "re-estimate",
+            "followups:gone-item",
+            Some("reassigned-away"),
+        ),
         ("comment", "followups:moved-item", None),
         ("re-estimate", "followups:moved-item", Some("version-moved")),
     ]) {

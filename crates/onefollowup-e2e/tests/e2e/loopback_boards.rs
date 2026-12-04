@@ -673,6 +673,7 @@ pub fn name_of(document: &str) -> String {
         ("WRITE_TASKS", documents::WRITE_TASKS),
         ("BOARD", documents::BOARD),
         ("FIELD_ITEMS", documents::FIELD_ITEMS),
+        ("OPEN_ITEMS", documents::OPEN_ITEMS),
         ("ISSUE_COMMENTS", documents::ISSUE_COMMENTS),
         ("UPDATE_ISSUE_TOKEN", documents::UPDATE_ISSUE_TOKEN),
         ("UPDATE_FIELD_TOKEN", documents::UPDATE_FIELD_TOKEN),

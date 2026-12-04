@@ -343,7 +343,8 @@ fn finished(stderr: &str) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
-/// The operation a request publish sent belongs to, given the GraphQL document it sent before:
+/// The operation a request publish sent belongs to, given the GraphQL document it sent before —
+/// the write-time listing of this host's items among them (manager ruling a2):
 /// an issue read straight after an update-many's write reads back what it wrote, and one
 /// before it reads the versions the write is held to.
 fn operation_of(charged: &Charged, after: Option<&str>) -> &'static str {
@@ -354,6 +355,9 @@ fn operation_of(charged: &Charged, after: Option<&str>) -> &'static str {
         | "CREATED_BOARD_ITEMS"
         | "WRITE_FIELD_VALUES" => "copy",
         "ADD_COMMENTS" => "comment",
+        // The listing of this host's items publish makes before its first write to an existing
+        // one: on a board projecting no Host field, the whole board's read and its search half.
+        "BOARD" | "SEARCH_ISSUES" => "write-time field-narrowed task list",
         "ISSUE_DETAILS" if after == Some("WRITE_TASKS") => "read-back",
         "WRITE_TASKS" | "ISSUE_DETAILS" => "re-estimate",
         "rate_limit" => "quota reads",

@@ -71,6 +71,8 @@ fn staged(
     );
     let checked = world.ok("check", &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], true, "{checked}");
+    // The board this host filed the tickets on holds them.
+    github.hold(owner, &[item]);
     std::fs::write(
         world.root.join("onetaskgraph.yaml"),
         format!(
@@ -231,8 +233,9 @@ fn one_process_s_comment_counts_against_another_s_per_hour_cap_through_the_host_
 fn a_fresh_process_starts_from_the_persisted_burn_estimate_and_a_corrupted_state_is_no_history() {
     // Every reading is taken afresh (`sample_seconds` 0) and nothing is seeded, so a reserve is
     // only ever what a process measured or read from the host state. While alpha publishes,
-    // others spend 300 points per request it sends, which the readings around its requests
-    // show: a burn near 60 points a minute.
+    // others spend 150 points per request it sends — three: the write-time listing's board read
+    // and its search, then the comment — which the readings around its requests show: a burn
+    // near 60 points a minute.
     let variables = [
         ("ONEFOLLOWUP_GOVERNOR__SAMPLE_SECONDS", "0"),
         ("ONEFOLLOWUP_GOVERNOR__MIN_PEAK_PER_MINUTE__GRAPHQL", "0"),
@@ -243,7 +246,7 @@ fn a_fresh_process_starts_from_the_persisted_burn_estimate_and_a_corrupted_state
         let github = LoopbackGitHub::start(Quota {
             remaining: 4800,
             reset: now + 600,
-            charge: 300,
+            charge: 150,
         });
         let alpha = staged(
             &github,

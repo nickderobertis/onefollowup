@@ -376,9 +376,16 @@ fn each_write_path_carries_a_persons_owning_runs_edit_and_keeps_their_text() {
         written_since(&ledger, from)
     );
 
-    // A comment pass's settle. The person reorders the field so `P` — whose authored ticket
-    // this checkout holds, and whose change `comments check` can judge — is last, owning it.
-    let text = edit(&github, &[B, C, P]);
+    // A comment pass's settle. The batch the person added last, `C`, owns the ticket: this
+    // checkout holds no ticket of `C`'s, so its answering agent edits the ticket `P` authored,
+    // and the board shows it rendered once.
+    let text = edit(&github, &[P, B, C]);
+    let collapsed = github
+        .ledger()
+        .item(ISSUE)
+        .visible()
+        .matches("<details>")
+        .count();
     let comment = github.edit_ledger(|ledger| {
         commented(
             ledger.item_mut(ISSUE),
@@ -389,7 +396,7 @@ fn each_write_path_carries_a_persons_owning_runs_edit_and_keeps_their_text() {
     });
     let from = github.ledger().writes.len();
     let (gathered, settled, _) = pass(&mut world, &github, &[ITEM.to_owned()], |_| {});
-    assert_eq!(selected(&gathered, P), [comment.as_str()], "{gathered}");
+    assert_eq!(selected(&gathered, C), [comment.as_str()], "{gathered}");
     assert_eq!(settled["settled"][0]["verified"], 1, "{settled}");
     let ledger = github.ledger();
     assert!(
@@ -400,8 +407,13 @@ fn each_write_path_carries_a_persons_owning_runs_edit_and_keeps_their_text() {
         "the settle wrote the change: {settled}"
     );
     assert_eq!(
+        ledger.item(ISSUE).visible().matches("<details>").count(),
+        collapsed,
+        "the ticket is rendered once, never its rendering again"
+    );
+    assert_eq!(
         record_runs(&ledger),
-        json!([B, C, P]),
+        json!([P, B, C]),
         "the settle carries it"
     );
     assert_eq!(ledger.item(ISSUE).runs.as_deref(), Some(text.as_str()));

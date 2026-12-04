@@ -104,11 +104,14 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
         )));
     }
 
+    let owners = crate::comments::owners(&pass)?;
     let mut launches = Vec::new();
     for (batch_id, chosen) in &snapshotted.snapshot.selection {
         let batch = pass.batch(batch_id)?;
-        // Each quoted item's ticket file, built from what onefollowup last wrote to it where
-        // this checkout holds none — a batch filed before onefollowup, or from another clone.
+        // Each quoted item's ticket file, where the batch holds none: the authored ticket of the
+        // batch of this checkout that filed the item, for a batch a person added to its Owning
+        // runs field; otherwise built from what onefollowup last wrote to it — a batch filed
+        // before onefollowup, or from another clone.
         for one in chosen {
             let Some(written) = snapshotted.last_written(&one.issue) else {
                 continue;
@@ -120,9 +123,23 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
                     .items
                     .iter()
                     .find(|item| item.id == one.issue);
+                let authored = match owners
+                    .get(&one.issue)
+                    .filter(|owned| owned.batch != *batch_id)
+                {
+                    Some(owned) => work::read_text(&pass.work.ticket(&owned.batch, &owned.slug))?
+                        .and_then(|text| authored_body(&text)),
+                    None => None,
+                };
                 work::write_text(
                     &path,
-                    &ticket_text(&pass.record_key(), written, batch_id, board),
+                    &ticket_text(
+                        &pass.record_key(),
+                        written,
+                        authored.as_deref(),
+                        batch_id,
+                        board,
+                    ),
                 )?;
             }
         }
@@ -148,7 +165,22 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
     })
 }
 
-/// A ticket file holding `written`: its title, its record under `key`, and its content — the
+/// The body of the authored ticket file `text`, after its front matter.
+fn authored_body(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("---\n")?;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some(rest[offset + line.len()..].to_owned());
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// A ticket file holding `written`: its title, its record under `key`, and its content —
+/// `authored`, the body of the ticket this checkout authored for it, where it holds one, so the
+/// answering agent edits the ticket's own shape rather than the board's rendering of it — the
 /// record as the board's fields read it at the gathering (`board`): the host its Host field
 /// names, and `batch`, which its Owning runs field names last, among its owning runs. So the
 /// batch a person's field edit made the owner may change the ticket, and the record it writes
@@ -156,6 +188,7 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
 fn ticket_text(
     key: &str,
     written: &crate::formats::gathering::LastWritten,
+    authored: Option<&str>,
     batch: &str,
     board: Option<&crate::formats::snapshot::SnapshotItem>,
 ) -> String {
@@ -182,7 +215,7 @@ fn ticket_text(
         "---\ntitle: {}\nmetadata: {}\n---\n{}\n",
         serde_json::to_string(&written.title).unwrap_or_default(),
         Value::Object(metadata),
-        written.content.trim_end()
+        authored.unwrap_or(&written.content).trim_end()
     )
 }
 

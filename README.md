@@ -1466,7 +1466,11 @@ verbs, its destination work three store calls:
 2. **`comments launches`** claims the snapshot once (`launched.json`) and writes each selected
    batch's feedback file, `feedback/<batch>/<stamp>.md`: the task template rendered with `mode`
    `feedback` (the shipped one's `task-template/feedback.md.j2`), quoting each comment under its
-   anchor with the reply opening and markers its reply carries. The answering agent changes the
+   anchor with the reply opening and markers its reply carries. Where the batch holds no ticket
+   file for a quoted issue — a batch a person added to its Owning runs field, a ticket filed
+   before this release, or from another clone — launching writes one: the ticket a batch of this
+   checkout authored for the item where it holds one, otherwise what onefollowup last wrote,
+   each carrying the record as the board's fields read it. The answering agent changes the
    quoted issues' tickets in the batch's tickets directory — `status: cancelled` withdraws one —
    posts one reply per comment through the store, and writes its account,
    `feedback/<batch>/<stamp>.responses.json`. Each batch's tickets are kept as they stood at the

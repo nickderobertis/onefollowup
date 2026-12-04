@@ -301,16 +301,15 @@ fn collect(pass: &Pass<'_>, args: &CommentsGatherArgs) -> Result<Collected, Erro
             },
         };
         let listing = store.comments_since(board, &since, &narrowing(pass, Vec::new()))?;
-        let reassigned: Vec<String> = takeovers
+        // Each reassigned ticket's whole history, read by id: its older comments sit behind
+        // the watermark, and a listing from the epoch would read every task changed since.
+        let reassigned: Vec<crate::store::ListedTask> = takeovers
             .iter()
             .filter(|task| source_of(&task.item) == *board)
-            .map(|task| task.item.clone())
+            .cloned()
             .collect();
         if !reassigned.is_empty() {
-            history.insert(
-                board.clone(),
-                store.comments_since(board, &epoch, &narrowing(pass, reassigned))?,
-            );
+            history.insert(board.clone(), store.comment_history(board, &reassigned)?);
         }
         starts.insert(
             board.clone(),

@@ -1396,6 +1396,78 @@ impl Store {
             .collect())
     }
 
+    /// Every comment on each of `tasks` — all of `source`'s, each as a listing read it — in
+    /// one batched detail read by id, as a comments-since listing answers them: oldest first,
+    /// each comment's version its last change at the backend's precision and its author's
+    /// kind told by its name. What a read of a few tasks' whole history costs, which a
+    /// comments-since listing from the epoch would pay for every task changed since.
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal of the read, or a task whose comments could not be read.
+    pub fn comment_history(
+        &self,
+        source: &str,
+        tasks: &[ListedTask],
+    ) -> Result<Listing, StoreError> {
+        let started = chrono::Utc::now();
+        let globals = tasks
+            .iter()
+            .map(|task| global(&task.item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let details = self.send(
+            &[source],
+            Kind::Read,
+            self.engine.task_details(&globals, true),
+        );
+        self.count("read", source, globals.len());
+        let mut held = Vec::new();
+        for (task, detail) in tasks.iter().zip(details.details) {
+            if let Some(failure) = detail.response.errors.first() {
+                return Err(Self::failed("a comments read", source, &failure.error));
+            }
+            let Some(comments) = detail.comments else {
+                return Err(Self::failed(
+                    "a comments read",
+                    source,
+                    format!("the comments of {} could not be read", task.item),
+                ));
+            };
+            for comment in comments {
+                let Some(created_at) = comment.created_at.or(comment.updated_at) else {
+                    continue;
+                };
+                let updated_at = comment.updated_at.unwrap_or(created_at).max(created_at);
+                held.push((updated_at, created_at, task.item.clone(), comment));
+            }
+        }
+        held.sort_by(|a, b| (a.0, a.1, &a.2, &a.3.id).cmp(&(b.0, b.1, &b.2, &b.3.id)));
+        Ok(Listing {
+            watermark: started.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            comments: held
+                .into_iter()
+                .map(|(updated_at, _, item, comment)| {
+                    let version = updated_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                    ListedComment {
+                        item,
+                        id: comment.id.to_string(),
+                        url: comment.url.clone(),
+                        author_kind: match AuthorKind::of_name(comment.author.as_deref()) {
+                            AuthorKind::Person => Author::Person,
+                            AuthorKind::Bot => Author::Bot,
+                            AuthorKind::Unknown => Author::Unknown,
+                        },
+                        author: comment.author,
+                        updated_at: version.clone(),
+                        version,
+                        body: comment.body,
+                    }
+                })
+                .collect(),
+            tasks: tasks.to_vec(),
+        })
+    }
+
     /// Every comment made or edited at or after `since` on the tasks of `source` that
     /// `narrowing` keeps, every page of each, in one listing, with the watermark a later
     /// listing may start from.

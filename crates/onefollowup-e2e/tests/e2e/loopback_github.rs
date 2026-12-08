@@ -98,6 +98,11 @@ struct Held {
     filed: Option<crate::loopback_boards::Filed>,
     /// The board a comment pass reads and writes, on a commenting loopback.
     commenting: Option<crate::loopback_comments::Ledger>,
+    /// The project id of each board of a filing loopback that refuses every write.
+    refusing: Vec<String>,
+    /// The project ids each request of `received` would write to, on a filing loopback: none
+    /// for a read.
+    written: Vec<Vec<String>>,
 }
 
 /// One request the loopback answered, as it charged it.
@@ -350,6 +355,15 @@ impl LoopbackGitHub {
         self.held.lock().expect("the log").faults = faults;
     }
 
+    /// Refuse, from now on, every write to a board of `projects` — each a filing loopback's
+    /// board, by its project id — with HTTP 403, writing nothing, as a tracker whose credential
+    /// stopped taking writes answers; every other board, and every read, is answered as before.
+    /// None refuses nothing again.
+    pub fn refuse_writes_on(&self, projects: &[&str]) {
+        self.held.lock().expect("the log").refusing =
+            projects.iter().map(|one| (*one).to_owned()).collect();
+    }
+
     /// The bodies of the comments added to the issue `id`, in order.
     pub fn comments_added(&self, id: &str) -> Vec<String> {
         self.held
@@ -384,6 +398,32 @@ impl LoopbackGitHub {
 
     pub fn received(&self) -> Vec<Received> {
         self.held.lock().expect("the log").received.clone()
+    }
+
+    /// Every GraphQL request a filing loopback received so far, a refused one too, beside the
+    /// project id of each board it would write to — none for a read.
+    pub fn addressed(&self) -> Vec<(Received, Vec<String>)> {
+        let held = self.held.lock().expect("the log");
+        held.received
+            .iter()
+            .cloned()
+            .zip(held.written.iter().cloned())
+            .collect()
+    }
+
+    /// Each issue publish created on the board of `project` that the board still holds, as it
+    /// stands now, in the order created.
+    pub fn held_on(&self, project: &str) -> Vec<crate::loopback_boards::Holding> {
+        self.held
+            .lock()
+            .expect("the log")
+            .filed
+            .as_ref()
+            .map(crate::loopback_boards::Filed::holds)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|one| one.project == project)
+            .collect()
     }
 
     /// Answer from `shared`'s windows from now on, other work spending them at its rate.
@@ -517,6 +557,32 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                 Some((boards, pricing)) => {
                     let mut held = held.lock().expect("the log");
                     let held = &mut *held;
+                    // A write to a board that refuses writes is received and refused whole,
+                    // nothing of it written to any board.
+                    let written = held
+                        .filed
+                        .as_ref()
+                        .map(|filed| filed.written(boards, &received))
+                        .unwrap_or_default();
+                    held.written.push(written.clone());
+                    if written
+                        .iter()
+                        .any(|project| held.refusing.contains(project))
+                    {
+                        held.received.push(received);
+                        let text =
+                            r#"{"message":"Resource not accessible by personal access token"}"#;
+                        if write!(
+                            writer,
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                            text.len()
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
                     let answered = match (held.commenting.as_mut(), held.filed.as_mut()) {
                         (Some(ledger), _) => ledger.answer(&received, chrono::Utc::now()),
                         (None, Some(filed)) => {

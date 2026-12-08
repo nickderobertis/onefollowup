@@ -751,6 +751,21 @@ struct Created {
     body: String,
     /// `owner/name`.
     repository: String,
+    /// The issue it was created under, its create's `parentIssueId`.
+    parent: Option<String>,
+}
+
+/// An issue publish created, as its board holds it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holding {
+    /// The board it is on, by project id.
+    pub project: String,
+    pub title: String,
+    pub body: String,
+    /// Whether it is open: a withdrawal closes it.
+    pub open: bool,
+    /// Its board Status, where one was written.
+    pub status: Option<String>,
 }
 
 /// What publish wrote to a filing loopback's boards: the issues it created, each issue's board
@@ -765,6 +780,8 @@ pub struct Filed {
     comments: HashMap<String, u64>,
     changed: HashMap<String, String>,
     comments_added: u64,
+    /// How many issues were ever created, those since deleted too: no number is given twice.
+    creations: u64,
 }
 
 impl Filed {
@@ -794,6 +811,29 @@ impl Filed {
             .collect()
     }
 
+    /// Each issue publish created that its board still holds — one a refused copy took back is
+    /// gone — as it stands after every write since, in the order created.
+    #[must_use]
+    pub fn holds(&self) -> Vec<Holding> {
+        self.created
+            .iter()
+            .map(|created| {
+                let written = |key: &str| self.issues.get(&created.id)?.get(key).cloned();
+                Holding {
+                    project: created.project.clone(),
+                    title: written("title").unwrap_or_else(|| created.title.clone()),
+                    body: written("body").unwrap_or_else(|| created.body.clone()),
+                    open: written("state").is_none_or(|state| state == "OPEN"),
+                    status: self
+                        .fields
+                        .get(&created.id)
+                        .and_then(|fields| fields.get("Status"))
+                        .cloned(),
+                }
+            })
+            .collect()
+    }
+
     /// Create the issue one `CreateIssueInput` names, on the board its `projectV2Ids` names,
     /// as GitHub does, changed `now`: answers its `createIssue` payload.
     fn create_issue(&mut self, input: &Value, now: &str) -> Value {
@@ -806,7 +846,8 @@ impl Filed {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let number = 100_000 + self.created.len() as u64 + 1;
+        self.creations += 1;
+        let number = 100_000 + self.creations;
         let id = format!("I_created_{number}");
         self.created.push(Created {
             id: id.clone(),
@@ -815,6 +856,7 @@ impl Filed {
             title: input["title"].as_str().unwrap_or_default().to_owned(),
             body: input["body"].as_str().unwrap_or_default().to_owned(),
             repository: repository.clone(),
+            parent: input["parentIssueId"].as_str().map(str::to_owned),
         });
         self.changed.insert(id.clone(), now.to_owned());
         json!({"issue": {
@@ -822,6 +864,82 @@ impl Filed {
             "number": number,
             "url": format!("https://github.com/{repository}/issues/{number}"),
         }})
+    }
+
+    /// Delete the issue one `DeleteIssueInput` names, as GitHub does — its board item goes with
+    /// it — which a copy that could not finish sends over the issues it created: answers its
+    /// `deleteIssue` payload.
+    fn delete_issue(&mut self, input: &Value) -> Value {
+        let id = input["issueId"].as_str().unwrap_or_default();
+        let at = self
+            .created
+            .iter()
+            .position(|created| created.id == id)
+            .unwrap_or_else(|| panic!("a filing board deletes only what publish created: {id}"));
+        let deleted = self.created.remove(at);
+        self.fields.remove(id);
+        self.issues.remove(id);
+        self.comments.remove(id);
+        self.changed.remove(id);
+        json!({"repository": {"id": format!("R_{}", deleted.repository)}})
+    }
+
+    /// The project id of each board a write `received` names would change, once each: the
+    /// board a create files on, and the board holding each issue or board item another write
+    /// names. None for a read.
+    #[must_use]
+    pub fn written(&self, boards: &[Board], received: &Received) -> Vec<String> {
+        let variables = &received.variables;
+        let holding = |id: &str| {
+            let issue = Self::issue_of(id);
+            self.created
+                .iter()
+                .find(|created| created.id == issue)
+                .map(|created| created.project.clone())
+                .or_else(|| {
+                    boards
+                        .iter()
+                        .find(|board| board.issues.iter().any(|one| one.id == issue))
+                        .map(Board::project_id)
+                })
+        };
+        let named = |input: &Value| {
+            input["projectV2Ids"][0]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    ["itemId", "id", "issueId", "subjectId"]
+                        .iter()
+                        .find_map(|key| input[*key].as_str())
+                        .and_then(holding)
+                })
+        };
+        let slots = |prefix: &str, send: &str| -> Vec<Value> {
+            (0..21)
+                .filter(|slot| variables[format!("{send}{slot}")] == true)
+                .map(|slot| variables[format!("{prefix}{slot}")].clone())
+                .collect()
+        };
+        let inputs: Vec<Value> = match name_of(&received.document).as_str() {
+            "CREATE_ISSUE" | "UPDATE_ISSUE" | "DELETE_ISSUE" | "ADD_COMMENT" | "UPDATE_FIELD" => {
+                vec![variables["input"].clone()]
+            }
+            "CREATE_ISSUES" => slots("create", "send"),
+            "DELETE_ISSUES" => slots("delete", "send"),
+            "WRITE_FIELD_VALUES" => slots("field", "send"),
+            "ADD_COMMENTS" => slots("comment", "send"),
+            "WRITE_TASKS" => [
+                slots("field", "sendField"),
+                slots("clear", "sendClear"),
+                slots("update", "sendUpdate"),
+            ]
+            .concat(),
+            _ => Vec::new(),
+        };
+        let mut projects: Vec<String> = inputs.iter().filter_map(named).collect();
+        projects.sort();
+        projects.dedup();
+        projects
     }
 
     /// Add the comment one `AddCommentInput` names, as the token's account, `now`: answers its
@@ -888,6 +1006,9 @@ impl Filed {
             "Backlog",
         );
         let mut node = node(board, &issue);
+        if let Some(parent) = &created.parent {
+            node["parent"] = json!({"id": parent});
+        }
         if comments {
             node["comments"] =
                 json!({"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}});
@@ -1321,6 +1442,27 @@ pub fn answer_filing(
         {
             json!({"node": filed.created_node(boards, variables["id"].as_str().unwrap_or_default(), true)})
         }
+        // A single-issue read of an issue publish created — what a copy reads of the
+        // counterpart it is about to update — answers it as created, with its board's fields.
+        "ISSUE"
+            if variables["id"]
+                .as_str()
+                .is_some_and(|id| filed.created.iter().any(|one| one.id == id)) =>
+        {
+            let id = variables["id"].as_str().unwrap_or_default();
+            let mut node = filed.created_node(boards, id, false);
+            if let Some(node) = node.as_mut() {
+                let project = node["projectItems"]["nodes"][0]["project"].clone();
+                node["boards"] = json!({"nodes": [{"project": {
+                    "id": project["id"],
+                    "number": project["number"],
+                    "fields": fields(),
+                }}]});
+                node["blockedBy"] =
+                    json!({"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}});
+            }
+            json!({"node": node})
+        }
         "CREATE_ISSUE" => json!({"createIssue": filed.create_issue(&variables["input"], now)}),
         // One issue's title or body rewritten, as a copy records a project's members on it.
         "UPDATE_ISSUE" => {
@@ -1335,8 +1477,27 @@ pub fn answer_filing(
                         .insert(key.to_owned(), text.to_owned());
                 }
             }
+            // Its state, as a withdrawal closes it and a copy taking one back reopens it.
+            if let Some(state) = input["stateInput"]["value"].as_str() {
+                let held = filed.issues.entry(id.clone()).or_default();
+                held.insert("state".to_owned(), state.to_owned());
+                match input["stateInput"]["stateReason"].as_str() {
+                    Some(reason) => held.insert("stateReason".to_owned(), reason.to_owned()),
+                    None => held.remove("stateReason"),
+                };
+            }
             filed.changed.insert(id.clone(), now.to_owned());
             json!({"updateIssue": {"issue": {"id": id}}})
+        }
+        // What a copy that could not finish sends over the issues it created: each deleted.
+        "DELETE_ISSUE" => json!({"deleteIssue": filed.delete_issue(&variables["input"])}),
+        "DELETE_ISSUES" => {
+            let mut result = serde_json::Map::new();
+            for (alias, input) in sent("delete", "send", onetaskgraph_github_projects::DELETE_BATCH)
+            {
+                result.insert(alias, filed.delete_issue(&input));
+            }
+            Value::Object(result)
         }
         // Up to eleven issues in one request, each created as `CREATE_ISSUE` creates one.
         "CREATE_ISSUES" => {
@@ -1373,6 +1534,14 @@ pub fn answer_filing(
             }
             Value::Object(result)
         }
+        // One board field of one item written, as a withdrawal writes its status.
+        "UPDATE_FIELD" => {
+            assert_eq!(
+                variables["readPriority"], false,
+                "a filing board reads no priority back from a field write; grow loopback_boards.rs"
+            );
+            json!({"updateProjectV2ItemFieldValue": filed.write_field(&variables["input"], now)})
+        }
         "WRITE_FIELD_VALUES" => {
             let mut result = serde_json::Map::new();
             for (alias, input) in sent("field", "send", 19) {
@@ -1390,7 +1559,8 @@ pub fn answer_filing(
             }
             for (alias, input) in sent("update", "sendUpdate", 11) {
                 let id = input["id"].as_str().unwrap_or_default().to_owned();
-                for key in ["title", "body"] {
+                // Its title and body rewritten, and its state where a withdrawal closes it.
+                for key in ["title", "body", "state", "stateReason"] {
                     if let Some(text) = input[key].as_str() {
                         filed
                             .issues
@@ -1400,11 +1570,13 @@ pub fn answer_filing(
                     }
                 }
                 assert!(
-                    input["state"].is_null() && input["labelIds"].is_null(),
-                    "a filing board updates an issue's title and body alone: {input}"
+                    input["labelIds"].is_null(),
+                    "a filing board updates an issue's title, body and state alone: {input}"
                 );
                 filed.changed.insert(id.clone(), now.to_owned());
-                let mut node = commented(boards, &id, false)
+                let mut node = filed
+                    .created_node(boards, &id, false)
+                    .or_else(|| commented(boards, &id, false))
                     .unwrap_or_else(|| panic!("no issue {id} on the filing boards"));
                 filed.overlay(&mut node);
                 result.insert(alias, json!({"issue": node}));
@@ -1442,6 +1614,9 @@ pub fn writes(document: &str) -> bool {
         "CREATE_ISSUE"
             | "CREATE_ISSUES"
             | "UPDATE_ISSUE"
+            | "DELETE_ISSUE"
+            | "DELETE_ISSUES"
+            | "UPDATE_FIELD"
             | "WRITE_FIELD_VALUES"
             | "WRITE_TASKS"
             | "ADD_COMMENT"

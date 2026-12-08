@@ -31,20 +31,65 @@ struct World {
 
 impl World {
     fn new() -> Self {
+        Self::of(&["drafts", DESTINATION], "")
+    }
+
+    /// A store whose destination routes the invented private repository's tasks to a third
+    /// local-md source, `vault`.
+    fn routed() -> Self {
+        Self::of(
+            &["drafts", DESTINATION, "vault"],
+            "    routes:\n      - repositories: [\"github.com/example-private/*\"]\n        to: vault\n",
+        )
+    }
+
+    /// A store of the local-md `sources`, the destination declaring `routes`.
+    fn of(sources: &[&str], routes: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
         let mut store = String::from("sources:\n");
-        for source in ["drafts", DESTINATION] {
+        for source in sources {
             std::fs::create_dir_all(root.join(format!("{source}-root/tasks"))).unwrap();
             store.push_str(&format!(
                 "  {source}:\n    plugin: local-md\n    config:\n      root: {source}-root\n"
             ));
+            if *source == DESTINATION {
+                store.push_str(routes);
+            }
         }
         std::fs::write(root.join("onetaskgraph.yaml"), store).unwrap();
         Self {
             _directory: directory,
             root,
         }
+    }
+
+    /// Have `vault` refuse every write from now on, or take them again: its tasks directory a
+    /// plain file, which nothing can be written under.
+    fn vault_refuses(&self, refuses: bool) {
+        let tasks = self.root.join("vault-root/tasks");
+        if refuses {
+            std::fs::remove_dir_all(&tasks).unwrap();
+            std::fs::write(&tasks, "not a directory\n").unwrap();
+        } else {
+            std::fs::remove_file(&tasks).unwrap();
+            std::fs::create_dir_all(&tasks).unwrap();
+        }
+    }
+
+    /// How many task files the source `name` holds whose text names a `Draft `.
+    fn filed_on(&self, name: &str) -> usize {
+        std::fs::read_dir(self.root.join(format!("{name}-root/tasks")))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        std::fs::read_to_string(entry.path())
+                            .is_ok_and(|text| text.contains("Draft "))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     fn environment(&self) -> Vec<(String, String)> {
@@ -992,4 +1037,213 @@ fn a_copy_call_refused_after_an_earlier_one_wrote_answers_its_tasks_failed_and_k
         .filter(|text| text.contains("Draft "))
         .count();
     assert_eq!(created, 2, "the first call's tasks stand");
+}
+
+/// The drafts of a routed world: one task per entry of `private`, about the invented private
+/// repository where it says so and a public one otherwise.
+fn mixed_drafts(world: &World, private: &[bool]) -> Vec<String> {
+    let drafted = world.store();
+    drafted
+        .ensure_project("drafts", "inbox", "Inbox", &BTreeMap::new(), false)
+        .unwrap();
+    private
+        .iter()
+        .enumerate()
+        .map(|(at, private)| {
+            let repository = if *private {
+                "github.com/example-private/quillmark"
+            } else {
+                "github.com/example/widgets"
+            };
+            drafted
+                .create_task(&NewTask {
+                    repositories: vec![repository.to_owned()],
+                    ..new_task("drafts", "inbox", &format!("Draft {at:02}"))
+                })
+                .unwrap()
+                .id
+        })
+        .collect()
+}
+
+/// A create-only copy of `items` to the destination.
+fn creating(items: &[String]) -> CopyBatch {
+    CopyBatch {
+        destination: DESTINATION.to_owned(),
+        items: items.to_vec(),
+        create: true,
+        preserve_status: true,
+        versions: Vec::new(),
+    }
+}
+
+/// The copy calls and placement reads `store` made, in order, as `(op, items)`.
+fn copy_calls(store: &Store) -> Vec<(String, usize)> {
+    store
+        .operations()
+        .into_iter()
+        .filter(|op| op.op == "copy" || op.op == "locate")
+        .map(|op| (op.op, op.items))
+        .collect()
+}
+
+fn call(op: &str, items: usize) -> (String, usize) {
+    (op.to_owned(), items)
+}
+
+#[test]
+fn a_copy_one_landing_source_refuses_is_sent_again_per_landing_source_the_destinations_first() {
+    // The destination routes the private repository's task to `vault`, which refuses every
+    // write: onetaskgraph takes the whole call back, and the copy sends the destination's own
+    // two tasks, then vault's one, each as a call of its own.
+    let world = World::routed();
+    let drafts = mixed_drafts(&world, &[false, true, false]);
+    world.vault_refuses(true);
+    let store = world.store();
+    let copied = store
+        .copy(&creating(&drafts))
+        .expect("answered task by task");
+
+    let actions: Vec<(&str, &str)> = copied
+        .iter()
+        .map(|one| (one.source.as_str(), one.action.as_str()))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            (drafts[0].as_str(), "created"),
+            (drafts[1].as_str(), "failed"),
+            (drafts[2].as_str(), "created"),
+        ],
+        "every task answered, in the order named"
+    );
+    let (kind, message) = copied[1].error.clone().expect("the refusal");
+    assert_eq!(kind, "store-refused");
+    assert!(message.contains("vault"), "vault's own refusal: {message}");
+    assert_eq!(
+        copy_calls(&store),
+        vec![
+            call("copy", 3),
+            call("locate", 3),
+            call("copy", 2),
+            call("copy", 1)
+        ]
+    );
+    assert_eq!(world.filed_on(DESTINATION), 2, "each public task once");
+    assert_eq!(world.filed_on("vault"), 0);
+
+    // Vault takes writes again: a copy of the refused task alone files it there once.
+    world.vault_refuses(false);
+    let again = world.store();
+    let copied = again.copy(&creating(&drafts[1..2])).unwrap();
+    assert_eq!(copied[0].action, "created");
+    assert_eq!(copy_calls(&again), vec![call("copy", 1)]);
+    assert_eq!(world.filed_on("vault"), 1);
+    assert_eq!(world.filed_on(DESTINATION), 2);
+}
+
+#[test]
+fn a_refused_part_of_a_capped_copy_is_isolated_and_every_part_after_it_is_still_sent() {
+    // Two tasks a call, each part one public task and one private: both parts are refused
+    // whole, vault refusing, and each is sent again per landing source.
+    let world = World::routed();
+    let drafts = mixed_drafts(&world, &[false, true, false, true]);
+    world.vault_refuses(true);
+    let clock = Virtual::at(instant(T0));
+    let readings = Scripted::new(&clock, |_| vec![reading("graphql", 5000, T0 + 3600)]);
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let settings = onefollowup::config::GovernorSettings {
+        max_content_writes_per_minute: 2,
+        max_content_writes_per_hour: 1000,
+        ..shipped()
+    };
+    let store = world
+        .governed(&clock, &readings, &notices)
+        .with_governor(&settings);
+    let copied = store.copy(&creating(&drafts)).unwrap();
+
+    let actions: Vec<&str> = copied.iter().map(|one| one.action.as_str()).collect();
+    assert_eq!(actions, vec!["created", "failed", "created", "failed"]);
+    let part = [
+        call("copy", 2),
+        call("locate", 2),
+        call("copy", 1),
+        call("copy", 1),
+    ];
+    assert_eq!(copy_calls(&store), [part.clone(), part].concat());
+    assert_eq!(world.filed_on(DESTINATION), 2);
+    assert_eq!(world.filed_on("vault"), 0);
+}
+
+#[test]
+fn a_refused_copy_whose_tasks_all_land_on_one_source_is_refused_whole_and_not_sent_again() {
+    // Both tasks land on vault, which refuses: the placement is read, and nothing is resent.
+    let world = World::routed();
+    let drafts = mixed_drafts(&world, &[true, true]);
+    world.vault_refuses(true);
+    let store = world.store();
+    let refused = store
+        .copy(&creating(&drafts))
+        .expect_err("one landing source: the whole refusal stands");
+    assert!(refused.to_string().contains("vault"), "{refused}");
+    assert_eq!(copy_calls(&store), vec![call("copy", 2), call("locate", 2)]);
+
+    // A destination routing nothing is not even asked where its tasks land.
+    let plain = World::new();
+    let store = plain.store();
+    store
+        .copy(&creating(&["drafts:never-drafted".to_owned()]))
+        .expect_err("no such task");
+    assert_eq!(copy_calls(&store), vec![call("copy", 1)]);
+}
+
+#[test]
+fn a_refused_copy_whose_placement_cannot_be_read_keeps_its_whole_refusal() {
+    // A task that does not exist refuses the copy, and the placement read as well.
+    let world = World::routed();
+    let mut drafts = mixed_drafts(&world, &[false, true]);
+    drafts.push("drafts:never-drafted".to_owned());
+    let store = world.store();
+    let refused = store
+        .copy(&creating(&drafts))
+        .expect_err("the copy's own refusal");
+    assert!(
+        refused
+            .to_string()
+            .contains("no item with the id drafts:never-drafted"),
+        "{refused}"
+    );
+    assert_eq!(copy_calls(&store), vec![call("copy", 3), call("locate", 3)]);
+    assert_eq!(world.filed_on(DESTINATION), 0);
+    assert_eq!(world.filed_on("vault"), 0);
+}
+
+#[test]
+fn a_refused_first_part_of_a_capped_copy_no_longer_fails_the_parts_behind_it() {
+    // Two tasks a call; the first call names a task that does not exist and is refused whole.
+    // Its tasks answer the refusal, and the second call is still sent.
+    let world = World::new();
+    let mut drafts = mixed_drafts(&world, &[false, false]);
+    drafts.insert(0, "drafts:never-drafted".to_owned());
+    let clock = Virtual::at(instant(T0));
+    let readings = Scripted::new(&clock, |_| vec![reading("graphql", 5000, T0 + 3600)]);
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let settings = onefollowup::config::GovernorSettings {
+        max_content_writes_per_minute: 2,
+        max_content_writes_per_hour: 1000,
+        ..shipped()
+    };
+    let store = world
+        .governed(&clock, &readings, &notices)
+        .with_governor(&settings);
+    let copied = store.copy(&creating(&drafts)).unwrap();
+    let actions: Vec<&str> = copied.iter().map(|one| one.action.as_str()).collect();
+    assert_eq!(actions, vec!["failed", "failed", "created"]);
+    for refused in &copied[..2] {
+        let (kind, message) = refused.error.clone().expect("the refusal");
+        assert_eq!(kind, "store-refused");
+        assert!(message.contains("drafts:never-drafted"), "{message}");
+    }
+    assert_eq!(copy_calls(&store), vec![call("copy", 2), call("copy", 1)]);
+    assert_eq!(world.filed_on(DESTINATION), 1);
 }

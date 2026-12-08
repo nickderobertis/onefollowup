@@ -22,6 +22,7 @@ mod comments_answer;
 mod configuration;
 mod crowded_filing;
 mod default_shape;
+mod domain_drafts;
 mod duplicate_boards;
 mod duplicates;
 mod examples;

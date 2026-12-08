@@ -157,7 +157,7 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
     }
     let author = author(args.author.as_deref(), &stamps)?;
     let stamp = |key: &str| stamps.get(key).cloned().filter(|value| !value.is_empty());
-    let record = DraftRecord {
+    let mut record = DraftRecord {
         batch: batch.batch.clone(),
         author,
         dispatch: Dispatch {
@@ -173,6 +173,14 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
         drafted_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         run_id: stamp("run_id"),
     };
+    let body = body.trim().to_owned() + "\n";
+    if let Some(domain) = std::env::var_os("ONEHARNESS_DOMAIN") {
+        record.dispatch.cwd.clear();
+        record.dispatch.scratch = None;
+        record.dispatch.session = None;
+        record.transcript = None;
+        crate::domain::check(&domain, &title, &body, &record)?;
+    }
     let store = batch.store()?;
     let source = &settings.config().drafts_source;
     let project_record = DraftsProjectRecord {
@@ -194,7 +202,7 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
             source: source.clone(),
             project,
             title,
-            body: body.trim().to_owned() + "\n",
+            body,
             status: "todo".to_owned(),
             priority: "none".to_owned(),
             labels: Vec::new(),

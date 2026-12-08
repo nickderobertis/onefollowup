@@ -173,6 +173,9 @@ pub enum ConfigCommand {
 /// Run the command line over this process's arguments.
 #[must_use]
 pub fn main() -> ExitCode {
+    if let Some(exit) = crate::domain::relay() {
+        return ExitCode::from(exit);
+    }
     let cli = Cli::parse();
     match dispatch(cli.command, &cli.config) {
         Ok(printed) => {

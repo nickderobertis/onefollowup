@@ -60,6 +60,34 @@ Every verb prints a JSON document on success. Exit codes: **0** success; **1** f
 running; **2** refused — a usage error, a refused configuration, or a verb not implemented
 in this release.
 
+### Drafts from a confidentiality domain
+
+With `ONEHARNESS_DOMAIN` set, `draft` first runs `oneharness` from `PATH`:
+
+```text
+oneharness domain export --domain "$ONEHARNESS_DOMAIN" --kind follow-up --live-history --input -
+```
+
+The domain must declare checks for the `follow-up` export kind. Stdin is JSON with
+`title`, `text` and `fields`: the resolved record's repository, paths, branch, head,
+author node or member, run_id and batch id (`run`), when present. The filed title,
+body and metadata are exactly those checked. `--live-history` lets oneharness add the
+author's live area's sealed history ids to its checks; onefollowup never reads or
+stores those ids. Domain drafts have an empty `cwd` and no transcript, session or
+scratch stamp. A failed or errored export files nothing and prints only a fixed
+verdict diagnostic on stderr.
+
+Inside a sealed sandbox, `ONEPIPELINE_RELAY_SPOOL` alongside `ONEHARNESS_DOMAIN`
+instead routes the draft through the engine. No configuration or store is needed.
+The request is atomically renamed into `<spool>/in/<id>.json`:
+`{"verb":"follow-up-draft","args":[...],"stdin":"<body>"}`. Arguments retain the
+caller's content flags. Explicit `--batch`, `--author`, and stamps for `node`,
+`member`, `run_id`, `transcript`, `session` or `scratch` are refused with exit 2:
+the engine supplies dispatch identity. The engine files outside the sandbox through
+the export check above and answers `<spool>/out/<id>.json` with `exit`, `stdout`,
+and `stderr`. The caller prints only that stderr and returns that exit code.
+Without `ONEHARNESS_DOMAIN`, draft behavior is unchanged.
+
 ### Private drafts
 
 onetaskgraph decides who may read each draft: a draft about a repository the store's

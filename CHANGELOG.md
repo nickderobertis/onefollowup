@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0](https://github.com/nickderobertis/onefollowup/compare/v0.18.0...v0.19.0) - 2026-12-08
+
+### Added
+
+- *(draft)* hold a sealed author's draft to its domain's follow-up export checks ([#131](https://github.com/nickderobertis/onefollowup/pull/131))
+
 ## [0.18.0](https://github.com/nickderobertis/onefollowup/compare/v0.17.0...v0.18.0) - 2026-12-04
 
 ### Added

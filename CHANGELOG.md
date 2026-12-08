@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1](https://github.com/nickderobertis/onefollowup/compare/v0.19.0...v0.19.1) - 2026-12-08
+
+### Fixed
+
+- *(publish)* isolate a refused copy to the landing source that refused it ([#134](https://github.com/nickderobertis/onefollowup/pull/134))
+
 ## [0.19.0](https://github.com/nickderobertis/onefollowup/compare/v0.18.0...v0.19.0) - 2026-12-08
 
 ### Added

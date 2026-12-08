@@ -1,10 +1,11 @@
 //! Domain exports also run in the crate's measured suite through the real binary.
-#[cfg(unix)]
+#[path = "../../onefollowup-e2e/tests/isolated/mod.rs"]
+mod isolated;
+
 #[test]
 fn domain_export_checks_guard_the_local_store() {
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     for verdict in ["pass", "fail", "error"] {
         let directory = tempfile::tempdir().unwrap();
@@ -30,15 +31,19 @@ fn domain_export_checks_guard_the_local_store() {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_onefollowup"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut command =
+            isolated::command(env!("CARGO_BIN_EXE_onefollowup"), root, isolated::NOTHING);
         command
             .current_dir(root)
-            .env_clear()
             .env("HOME", root)
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+                isolated::search_path(Some(&root.join("bin")), &["/usr/bin", "/bin"]),
             )
             .env("ONEHARNESS_DOMAIN", "synthetic-domain")
             .args([

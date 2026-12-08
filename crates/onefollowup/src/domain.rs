@@ -1,7 +1,6 @@
 //! The draft's outbound domain boundaries.
 use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
-use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,26 +31,38 @@ pub(crate) fn check(
         }
     }
     let content = json!({"title": title, "text": text, "fields": fields});
-    let mut child = Command::new("oneharness")
-        .args(["domain", "export", "--domain"])
-        .arg(domain)
-        .args(["--kind", "follow-up", "--live-history", "--input", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| errored())?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(errored)?
-        .write_all(content.to_string().as_bytes());
-    let output = child.wait_with_output().map_err(|_| errored())?;
-    written.map_err(|_| errored())?;
-    let response: Value = serde_json::from_slice(&output.stdout).map_err(|_| errored())?;
-    match (output.status.code(), response["verdict"].as_str()) {
-        (Some(0), Some("pass")) => Ok(()),
-        (Some(1), Some("fail")) => Err(Error::Failed("domain export verdict: fail".to_owned())),
+    let argv = [
+        "oneharness",
+        "domain",
+        "export",
+        "--domain",
+        domain.to_str().ok_or_else(errored)?,
+        "--kind",
+        "follow-up",
+        "--live-history",
+        "--input",
+        "-",
+    ]
+    .map(str::to_owned);
+    let environment = std::env::vars_os()
+        .map(|(key, value)| {
+            Ok((
+                key.into_string().map_err(|_| errored())?,
+                value.into_string().map_err(|_| errored())?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let output = crate::verify::command::run(
+        &argv,
+        &content.to_string(),
+        &std::env::current_dir().map_err(|_| errored())?,
+        &environment,
+    )
+    .map_err(|_| errored())?;
+    let response: Value = serde_json::from_str(&output.stdout).map_err(|_| errored())?;
+    match (output.exit, response["verdict"].as_str()) {
+        (0, Some("pass")) => Ok(()),
+        (1, Some("fail")) => Err(Error::Failed("domain export verdict: fail".to_owned())),
         _ => Err(errored()),
     }
 }

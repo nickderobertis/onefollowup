@@ -27,10 +27,10 @@ use onetaskgraph_core::config::{self, Layer, Routes, SourceVisibility};
 use onetaskgraph_core::{
     BATCH_SCHEMA_VERSION, Body, CommentBatch, CommentBatchItem, CommentsSinceRequest, CopyAction,
     CopyConditions, CopyItems, CopyRequest, CopyScope, Engine, EngineError, Environment, Filters,
-    FindIn, FindQuery, FindRequest, GlobalId, LinkBatch, LinkItem, OtherEnd, Paging, ParentBatch,
-    ParentEdge, PlannedWrite, ProjectCreate, ProjectSelector, Qualified, RELATIONS_SCHEMA_VERSION,
-    RefusedSurface, ScreenRequest, ScreenVerdict, SourceState, StatusPolicy, TaskCreate,
-    TaskRequest, UpdateBatch, UpdateBatchItem,
+    FindIn, FindQuery, FindRequest, GlobalId, LinkBatch, LinkItem, LocateLookup, LocateRequest,
+    OtherEnd, Paging, ParentBatch, ParentEdge, PlannedWrite, ProjectCreate, ProjectSelector,
+    Qualified, RELATIONS_SCHEMA_VERSION, RefusedSurface, ScreenRequest, ScreenVerdict, SourceState,
+    StatusPolicy, TaskCreate, TaskRequest, UpdateBatch, UpdateBatchItem,
 };
 use onetaskgraph_plugin_api::{
     AuthorKind, Classification, CommentBody, GatedRequest, LinkDirection, Location, MetadataKey,
@@ -169,7 +169,8 @@ pub struct Source {
 pub struct StoreOperation {
     /// The call: `list`, `find`, `read`, `copy`, `comment-add-many`, `update-many`, `create-task`,
     /// `update-task`, `create-project`, `relations`, `parent-set-many`, `link-add-many`,
-    /// `comments-since`, `comment-edit` or `screen` (which reaches no destination).
+    /// `comments-since`, `comment-edit`, `locate` (where a refused copy's tasks land) or
+    /// `screen` (which reaches no destination).
     pub op: String,
     /// The source it reached; for a call over several, their names joined by `,`.
     pub source: String,
@@ -402,6 +403,38 @@ pub struct CopyBatch {
     pub preserve_status: bool,
     /// The version each named task's counterpart must be at, keyed by the task.
     pub versions: Vec<(String, String)>,
+}
+
+impl CopyBatch {
+    /// The same copy of `items` alone, each holding the version `self` holds it to.
+    fn only(&self, items: &[String]) -> Self {
+        Self {
+            items: items.to_vec(),
+            versions: self
+                .versions
+                .iter()
+                .filter(|(id, _)| items.contains(id))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+/// Each of `items` answered as a copy call refused whole with `refusal` leaves it: `failed`,
+/// nothing of it written.
+fn refused_each(items: &[String], refusal: &StoreError) -> Vec<Copied> {
+    items
+        .iter()
+        .map(|id| Copied {
+            source: id.clone(),
+            action: "failed".to_owned(),
+            item: None,
+            result: None,
+            held: None,
+            error: Some(("store-refused".to_owned(), refusal.to_string())),
+        })
+        .collect()
 }
 
 /// What one item of a copy came to.
@@ -1809,12 +1842,20 @@ impl Store {
 
     /// Copy every task `batch` names into its destination: in one call, or — more items than
     /// the governor's content-write caps take in one call, since each may be created — in calls
-    /// of as many as they take, in order. A call refused after an earlier one wrote answers each
-    /// of its items `failed` with the refusal, so what the earlier calls wrote is still answered.
+    /// of as many as they take, in order, every one sent whatever an earlier one came to.
+    ///
+    /// onetaskgraph's copy is all-or-nothing and routes each task, so one call's tasks can land
+    /// on several sources and any one of them refusing takes back the whole call. A call refused
+    /// whole whose tasks land on more than one source ([`Self::landings`]) is therefore sent
+    /// again within this copy as one call per landing source — `batch`'s destination's own
+    /// tasks first, then each routed source's — and a resent call refused again answers each of
+    /// its own tasks `failed` with that call's refusal. A refused call whose tasks all land on
+    /// one source, or whose landings cannot be read, is not sent again. A refused call of a copy
+    /// sent in several answers each of its tasks `failed` with the refusal.
     ///
     /// # Errors
     ///
-    /// The store's refusal of the whole copy, before any item was written.
+    /// The store's refusal of a copy sent in one call that was not sent again.
     pub fn copy(&self, batch: &CopyBatch) -> Result<Vec<Copied>, StoreError> {
         let mut named: Vec<&str> = batch
             .items
@@ -1824,34 +1865,113 @@ impl Store {
         named.push(&batch.destination);
         let chunk = self.content_chunk(&[batch.destination.as_str()], batch.items.len());
         if batch.items.len() <= chunk {
-            return self.copy_call(batch, &named);
+            return self.copy_isolating(batch, &named);
         }
         let mut copied = Vec::with_capacity(batch.items.len());
-        for (at, items) in batch.items.chunks(chunk).enumerate() {
-            let part = CopyBatch {
-                items: items.to_vec(),
-                versions: batch
-                    .versions
-                    .iter()
-                    .filter(|(id, _)| items.contains(id))
-                    .map(|(id, version)| (id.clone(), version.clone()))
-                    .collect(),
-                ..batch.clone()
-            };
-            match self.copy_call(&part, &named) {
+        for items in batch.items.chunks(chunk) {
+            let part = batch.only(items);
+            match self.copy_isolating(&part, &named) {
                 Ok(answered) => copied.extend(answered),
-                Err(error) if at == 0 => return Err(error),
-                Err(error) => copied.extend(items.iter().map(|id| Copied {
-                    source: id.clone(),
-                    action: "failed".to_owned(),
-                    item: None,
-                    result: None,
-                    held: None,
-                    error: Some(("store-refused".to_owned(), error.to_string())),
-                })),
+                Err(error) => copied.extend(refused_each(items, &error)),
             }
         }
         Ok(copied)
+    }
+
+    /// One copy call of `call`, and — refused whole with its tasks landing on more than one
+    /// source — one more for each landing source, its destination's own first, each answered as
+    /// a call of its own: a refusal of one answers its tasks `failed`. Answers every task of
+    /// `call` in its order.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the one call, when it was not sent again.
+    fn copy_isolating(&self, call: &CopyBatch, named: &[&str]) -> Result<Vec<Copied>, StoreError> {
+        let refusal = match self.copy_call(call, named) {
+            Err(refusal @ StoreError::Failed { .. }) => refusal,
+            answered => return answered,
+        };
+        // A destination declaring no route sends nothing anywhere else: nothing to ask.
+        if source_name(&call.destination).is_ok_and(|name| self.routes.of(&name).is_empty()) {
+            return Err(refusal);
+        }
+        let Ok(landings) = self.landings(&call.destination, &call.items) else {
+            return Err(refusal);
+        };
+        let mut sources: Vec<&str> = Vec::new();
+        for landing in &landings {
+            if !sources.contains(&landing.as_str()) {
+                sources.push(landing);
+            }
+        }
+        if sources.len() < 2 {
+            return Err(refusal);
+        }
+        // The destination's own tasks first; the stable sort keeps the routed sources in the
+        // order their first tasks were named.
+        sources.sort_by_key(|source| *source != call.destination);
+        let mut answers: Vec<Copied> = Vec::with_capacity(call.items.len());
+        for source in sources {
+            let items: Vec<String> = call
+                .items
+                .iter()
+                .zip(&landings)
+                .filter(|(_, landing)| landing.as_str() == source)
+                .map(|(item, _)| item.clone())
+                .collect();
+            match self.copy_call(&call.only(&items), named) {
+                Ok(answered) => answers.extend(answered),
+                Err(error) => answers.extend(refused_each(&items, &error)),
+            }
+        }
+        let place = |answer: &Copied| call.items.iter().position(|item| *item == answer.source);
+        answers.sort_by_key(place);
+        Ok(answers)
+    }
+
+    /// The source a copy of each of `items` to `destination` lands on, in order: onetaskgraph's
+    /// own placement of each — `Engine::locate`, looking up no counterpart, which writes
+    /// nothing — asked the same way whether or not the store's public boundary is active. It
+    /// reads each task and the configuration; where the destination files issues under a
+    /// task's project it reads that project there, so it is admitted and counted as a read of
+    /// the destination.
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal: a source or id it does not take, or a task it cannot place.
+    pub fn landings(&self, destination: &str, items: &[String]) -> Result<Vec<String>, StoreError> {
+        let request = LocateRequest {
+            items: items
+                .iter()
+                .map(|id| global(id))
+                .collect::<Result<_, _>>()?,
+            destination: source_name(destination)?,
+            lookup: LocateLookup::NoCounterpart,
+        };
+        let mut named: Vec<&str> = items
+            .iter()
+            .filter_map(|id| id.split_once(':').map(|(source, _)| source))
+            .collect();
+        named.push(destination);
+        let report = self.send(&named, Kind::Read, self.engine.locate(&request));
+        self.count("locate", destination, items.len());
+        let report = report.map_err(|error| Self::failed("a placement", destination, error))?;
+        if report.items.len() != items.len() {
+            return Err(Self::failed(
+                "a placement",
+                destination,
+                format!(
+                    "{} tasks were placed of the {} asked",
+                    report.items.len(),
+                    items.len()
+                ),
+            ));
+        }
+        Ok(report
+            .items
+            .into_iter()
+            .map(|located| located.placement.destination.to_string())
+            .collect())
     }
 
     /// One copy call of `batch`, to the sources `named`, declared to create up to every item.

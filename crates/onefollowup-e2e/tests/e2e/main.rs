@@ -55,6 +55,7 @@ mod recorded;
 mod recorded_burn;
 mod refusals;
 mod refused_accounts;
+mod refused_landing;
 mod renamed_shape;
 mod resumed_github;
 mod rollups;

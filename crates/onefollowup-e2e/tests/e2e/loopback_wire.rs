@@ -50,6 +50,8 @@ pub fn name_of(document: &str) -> String {
         ("CREATE_ISSUE", documents::CREATE_ISSUE),
         ("CREATE_ISSUES", documents::CREATE_ISSUES),
         ("UPDATE_ISSUE", documents::UPDATE_ISSUE),
+        ("DELETE_ISSUE", documents::DELETE_ISSUE),
+        ("DELETE_ISSUES", documents::DELETE_ISSUES),
         ("CREATED_BOARD_ITEMS", documents::CREATED_BOARD_ITEMS),
         ("WRITE_FIELD_VALUES", documents::WRITE_FIELD_VALUES),
         ("ADD_COMMENTS", documents::ADD_COMMENTS),

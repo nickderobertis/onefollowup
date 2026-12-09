@@ -8,10 +8,10 @@
 //! counterpart created there once, and the rewritten comment once. `settle` closes the batch and
 //! runs its hook.
 //!
-//! What `check` reads of the boards is what the copy's own reference rewriting reads: a body
-//! the copy could take for one holding an address — the shipped render's collapsed blocks close
-//! with `</details>` — has the private board's item locations read first, by the copy and by
-//! its screen alike; a body holding none is screened with no board request at all.
+//! What `check` reads of the boards is what the copy's own reference rewriting reads: the
+//! private board is asked only about the addresses of it a text names, by the copy and by its
+//! screen alike, so these texts — naming none of its items — are screened with no board
+//! request at all.
 
 use serde_json::Value;
 
@@ -190,21 +190,13 @@ fn a_mixed_batch_is_refused_at_check_for_private_text_and_then_files_each_ticket
     let mut boards = boards(BATCH, &[TERM]);
     let leaky = staged(&mut boards);
 
-    // `check` refuses the leaky ticket and the comment, writing nothing to either board; what
-    // it reads is the private board's item locations, which a copy of a body that may hold an
-    // address reads first.
+    // `check` refuses the leaky ticket and the comment, writing nothing to either board; the
+    // texts name no item of the private board, so it is asked nothing and neither board is read.
     let (printed, stderr, read) = boards.sending("check", &["check", "--batch", BATCH], 1);
     refuses_both(&printed, &stderr);
     assert!(
-        !read.is_empty()
-            && read.iter().all(|(document, variables)| {
-                !crate::loopback_boards::writes(document)
-                    && (variables["owner"] == "vault-org"
-                        || variables["search"]
-                            .as_str()
-                            .is_some_and(|search| search.starts_with("project:vault-org/2 ")))
-            }),
-        "check reads only the private board's locations: {read:?}"
+        read.is_empty(),
+        "check sends neither board anything: {read:?}"
     );
 
     rewrite(&mut boards, leaky);
@@ -216,18 +208,20 @@ fn a_mixed_batch_is_refused_at_check_for_private_text_and_then_files_each_ticket
         .world
         .ok("publish", &["publish", "--batch", BATCH], "");
     let published = boards.graphql()[before..].to_vec();
-    // `publish`, its screen and its copy together, lists the private board's locations with
-    // exactly the requests `check` sent, no more; that they are the copy's own reads is held
-    // by `check_reads_what_the_copy_itself_reads`, which runs the copy alone.
-    let checked_reads = private_locations(&read);
-    assert_eq!(
-        checked_reads.len(),
-        read.len(),
-        "check read nothing else: {read:?}"
+    // The rewritten texts name no item of the private board, so `check` sends neither board
+    // anything, and `publish`'s screens read the private board no more than it did: its one
+    // listing of that board is the private ticket's own copy, placed there under the batch
+    // project's counterpart. That a screen reads what the copy itself reads is held by
+    // `check_reads_what_the_copy_itself_reads`, which runs the copy alone.
+    assert!(
+        read.is_empty(),
+        "check sends neither board anything: {read:?}"
     );
     assert_eq!(
         private_locations(&published),
-        checked_reads,
+        [
+            "SEARCH_ISSUES {\"search\":\"project:vault-org/2 is:issue\",\"type\":\"ISSUE\",\"first\":100,\"after\":null,\"nestedFirst\":50,\"boardItems\":3,\"duplicates\":true}"
+        ],
         "{published:?}"
     );
     let creates = boards.creates();
@@ -338,8 +332,8 @@ fn check_reads_what_the_copy_itself_reads() {
     assert_eq!(checked["sound"], true, "{checked}");
     let checked_reads = private_locations(&read);
     assert!(
-        !checked_reads.is_empty(),
-        "the shipped body may address an item: {read:?}"
+        checked_reads.is_empty(),
+        "the shipped body names no item of the private board: {read:?}"
     );
     assert_eq!(
         checked_reads.len(),

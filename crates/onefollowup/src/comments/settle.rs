@@ -42,7 +42,7 @@ use crate::formats::snapshot::Unanswered;
 use crate::formats::ticket::TicketRecord;
 use crate::formats::watermark::Watermark;
 use crate::formats::{Level, Versioned as _};
-use crate::store::{BatchAnswer, HeldUpdate, Narrowing, ReadItem, StoreItem};
+use crate::store::{BatchAnswer, HeldUpdate, Narrowing, ReadItem, Store, StoreItem};
 use crate::verify::context::Batch;
 use crate::verify::decide::{self, priority_of};
 use crate::verify::ticket::{self, Estimated, level_word};
@@ -117,6 +117,7 @@ struct Planned {
 /// What every part of one settle reads.
 struct Settling<'a, 'b> {
     pass: &'a Pass<'b>,
+    store: &'a Store,
     reads: BTreeMap<String, ReadItem>,
     /// Each item whose Host field names this host, as the write-time listing read its fields.
     boards: BTreeMap<String, Board>,
@@ -267,6 +268,7 @@ pub fn settle(
     }
     let settling = Settling {
         pass: &pass,
+        store: &store,
         reads,
         boards,
         now: spelled(&Utc::now()),
@@ -968,7 +970,8 @@ fn plan(
             written.record.get("repository").and_then(Value::as_str) != Some(&record.repository)
         })
         .map(|_| vec![record.repository.clone()]);
-    let record_value = ticket::record_value(&record);
+    let record_value =
+        ticket::record_value(&decide::carried(settling.store, &source_of(issue), &record));
     let current_record = item
         .metadata
         .get(&pass.record_key())

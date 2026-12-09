@@ -361,7 +361,9 @@ pub fn screen(
                     ensure_drafts_project(batch, state, store)?;
                     project_written = true;
                 }
-                let record = ticket::record_value(&decision.record);
+                let landing = decide::landing(store, &decision)?;
+                let record =
+                    ticket::record_value(&decide::carried(store, &landing, &decision.record));
                 let item = write_draft(batch, state, store, &file.title, &decision, &record)?;
                 PlannedScreen::Task(item)
             }

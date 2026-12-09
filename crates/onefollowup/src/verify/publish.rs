@@ -776,7 +776,9 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                 &plan.decision.estimate,
             )
             .map_err(Error::Failed)?;
-            plan.record = ticket::record_value(&plan.decision.record);
+            let landing = decide::landing(&store, &plan.decision)?;
+            plan.record =
+                ticket::record_value(&decide::carried(&store, &landing, &plan.decision.record));
             plan.digest = ticket::digest(&plan.title, &plan.decision.body, &plan.record);
             digests.insert(plan.index.to_string(), plan.digest.clone());
             if rendered
@@ -1674,7 +1676,10 @@ fn updates(
             } else {
                 Vec::new()
             },
-            metadata: BTreeMap::from([(batch.record_key(), ticket::record_value(&record))]),
+            metadata: BTreeMap::from([(
+                batch.record_key(),
+                ticket::record_value(&decide::carried(store, &source_of(&item), &record)),
+            )]),
             assignee: None,
             when_assignees: None,
             duplicate_of: None,
@@ -1713,14 +1718,14 @@ fn updates(
         let entries = by_source.entry(source_of(&item)).or_default();
         entries.push(Entry::ReEstimate(index, update, summary));
         if let Some(assignment) = assignment {
-            entries.push(assign_entry(batch, assignment));
+            entries.push(assign_entry(batch, store, assignment));
         }
     }
     for assignment in assignments {
         by_source
             .entry(source_of(&assignment.item))
             .or_default()
-            .push(assign_entry(batch, assignment));
+            .push(assign_entry(batch, store, assignment));
     }
     for (source, mut entries) in by_source {
         // Each assignee is written after the item's other writes, which hold to its version.
@@ -1859,8 +1864,12 @@ fn updates(
 /// An existing item's assignee as its `update-many` writes it: the one person, held to the
 /// people onefollowup last wrote there — none, when it never assigned it — and its record
 /// naming that person once it lands.
-fn assign_entry(batch: &Batch<'_>, assignment: Assignment) -> Entry {
-    let mut record = assignment.record.clone();
+fn assign_entry(batch: &Batch<'_>, store: &Store, assignment: Assignment) -> Entry {
+    let landing = assignment
+        .item
+        .split_once(':')
+        .map_or("", |(source, _)| source);
+    let mut record = decide::carried(store, landing, &assignment.record);
     record.board_assignee = Some(assignment.person.clone());
     Entry::Assign(
         assignment.index,

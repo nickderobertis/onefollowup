@@ -15,12 +15,15 @@ authors = ["Nick DeRobertis"]
 # Every store access: the engine and, through its features, every destination plugin
 # (local-md built in, GitHub Projects and Linear switched on). onetaskgraph's pre-1.0
 # crates release in lock step and are not compatible across patches, so the pin is exact.
-onetaskgraph-core = { version = "=0.18.0", features = ["github-projects", "linear"] }
+# 0.18.5 files a ticket copy routed into a Linear source scoped to one `project` into that
+# project, or into a counterpart project it creates in the team, as the source's
+# `new_projects` setting says; 0.18.0 refused every such copy.
+onetaskgraph-core = { version = "=0.18.5", features = ["github-projects", "linear"] }
 # The contract crate, for the status vocabulary a status role maps to.
-onetaskgraph-plugin-api = "=0.18.0"
+onetaskgraph-plugin-api = "=0.18.5"
 # The e2e loopback GitHub names the documents it answers by the GitHub Projects plugin's own
 # constants: the release onetaskgraph-core's `github-projects` feature already resolves.
-onetaskgraph-github-projects = "=0.18.0"
+onetaskgraph-github-projects = "=0.18.5"
 # The request gate onetaskgraph's engine asks is an `async_trait`.
 async-trait = "0.1.92"
 clap = { version = "4.6.6", features = ["derive"] }

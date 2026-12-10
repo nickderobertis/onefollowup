@@ -30,7 +30,8 @@ pub struct TicketRecord {
     /// Every batch that owns the ticket.
     #[serde(rename = "owning_runs")]
     pub owning_batches: Vec<String>,
-    /// The qualified ids of the drafts the ticket stands on.
+    /// The qualified ids of the drafts the ticket stands on — on a source not declared private,
+    /// only those of sources not declared private (README, Private drafts).
     pub drafts: Vec<String>,
     /// Where each draft came from, by its qualified id: `author <kind>`, then `; node <node>`
     /// and `; member <member>` where the draft names them. onefollowup writes it.

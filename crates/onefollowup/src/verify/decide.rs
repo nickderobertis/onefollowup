@@ -11,6 +11,7 @@ use crate::formats::batch::{BatchState, Read};
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::formats::ticket::TicketRecord;
 use crate::formats::{Level, Versioned};
+use crate::store::{Store, StoreError, Visibility};
 use crate::verify::context::Batch;
 use crate::verify::relations::{End, Graph};
 use crate::verify::render::{self, Common};
@@ -87,6 +88,63 @@ fn as_level(priority: Priority) -> Option<Level> {
         Priority::Low => Some(Level::Low),
         Priority::None => None,
     }
+}
+
+/// The source `decision`'s copy lands on: its card's once a copy of it landed, otherwise where
+/// the store's routes place it from its destination — by its drafts-source item once it is
+/// stored, and by its repository alone before.
+///
+/// # Errors
+///
+/// The store's refusal of the read that classifies the stored item.
+pub fn landing(store: &Store, decision: &Decision) -> Result<String, StoreError> {
+    if let Some((source, _)) = decision
+        .card
+        .as_deref()
+        .and_then(|card| card.split_once(':'))
+    {
+        return Ok(source.to_owned());
+    }
+    let staged = decision.item.as_deref().unwrap_or(&decision.slug);
+    let placed = [(staged, Some(decision.record.repository.as_str()))];
+    Ok(store
+        .routed(&decision.destination, &placed)?
+        .pop()
+        .unwrap_or_else(|| decision.destination.clone()))
+}
+
+/// `record` as a write landing on the source `landing` carries it. Landing on a source the store
+/// does not declare private, it names no draft of a source the store does declare private in
+/// `drafts`, `draft_sources` or `transcripts`: onetaskgraph's public boundary refuses a public
+/// write whose metadata names a private record. Nothing reads those ids back off a ticket to
+/// find it — a later batch's ticket names that batch's own drafts — so a public ticket filed
+/// from private drafts is found again as any other is.
+#[must_use]
+pub fn carried(store: &Store, landing: &str, record: &TicketRecord) -> TicketRecord {
+    let private = |name: &str| store.declared_visibility(name) == Some(Visibility::Private);
+    if private(landing) {
+        return record.clone();
+    }
+    let public = |draft: &String| {
+        !draft
+            .split_once(':')
+            .is_some_and(|(source, _)| private(source))
+    };
+    let kept = |held: &Option<indexmap::IndexMap<String, String>>| {
+        held.as_ref()
+            .map(|held| {
+                held.iter()
+                    .filter(|(draft, _)| public(draft))
+                    .map(|(draft, value)| (draft.clone(), value.clone()))
+                    .collect::<indexmap::IndexMap<_, _>>()
+            })
+            .filter(|held| !held.is_empty())
+    };
+    let mut carried = record.clone();
+    carried.drafts.retain(public);
+    carried.draft_sources = kept(&record.draft_sources);
+    carried.transcripts = kept(&record.transcripts);
+    carried
 }
 
 /// The record an item read carries, when it carries one this reads.

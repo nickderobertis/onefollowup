@@ -36,6 +36,9 @@ pub struct Answered {
 pub fn name_of(document: &str) -> String {
     let written = documents::without_reported_cost(document);
     let document = written.as_deref().unwrap_or(document);
+    // A source opted in to assignees selects them on the reads it already makes.
+    let plain = documents::without_assignees(document);
+    let document = plain.as_deref().unwrap_or(document);
     for (name, known) in [
         ("SEARCH_BATCH", documents::SEARCH_BATCH),
         ("SEARCH_ISSUES", documents::SEARCH_ISSUES),

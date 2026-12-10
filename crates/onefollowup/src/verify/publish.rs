@@ -91,6 +91,9 @@ struct Publishing<'a, 'b> {
     hosting: &'a Hosting<'a>,
 }
 
+/// The receipt kind of a write withheld because its route's command failed.
+const ROUTE_COMMAND_FAILED: &str = "route-command-failed";
+
 /// A write held to the board: its receipt's error kind and message.
 type Held = (String, String);
 
@@ -98,7 +101,7 @@ type Held = (String, String);
 /// by one field-narrowed `task list` per destination projecting a Host field — the items whose
 /// Host field names this host — the first time a write there needs them. Only the host an item's Host field names
 /// writes it, and none but the comment pass's takeover-ending write reaches an item under
-/// takeover.
+/// takeover; an evidence comment is no such write, and never asks.
 struct Hosting<'a> {
     store: &'a Store,
     host: String,
@@ -614,14 +617,14 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                             &batch.batch,
                             &ticket_id,
                             decision.card.clone(),
-                            "route-command-failed",
+                            ROUTE_COMMAND_FAILED,
                             &message,
                         ),
                         outcome(
                             index,
                             StagedOp::Copy,
                             decision.card.clone(),
-                            "route-command-failed",
+                            ROUTE_COMMAND_FAILED,
                             Some(message),
                         ),
                     );
@@ -1007,7 +1010,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         })
         .collect();
     let withheld = updates(&publishing, assignments, &mut answers);
-    comments(&batch, &outbox, &store, &hosting, &withheld, &mut answers);
+    comments(&batch, &outbox, &store, &withheld, &mut answers);
     edges(&publishing, &mut answers);
 
     let Answers {
@@ -1606,18 +1609,18 @@ fn updates(
                             batch,
                             &item,
                             Some(read.item.title.clone()),
-                            "route-command-failed",
+                            ROUTE_COMMAND_FAILED,
                             &message,
                         ),
                         outcome(
                             index,
                             StagedOp::ReEstimate,
                             Some(item.clone()),
-                            "route-command-failed",
+                            ROUTE_COMMAND_FAILED,
                             Some(message.clone()),
                         ),
                     );
-                    withheld.push((item.clone(), "route-command-failed".to_owned(), message));
+                    withheld.push((item.clone(), ROUTE_COMMAND_FAILED.to_owned(), message));
                     continue;
                 }
                 Ok(given) => {
@@ -2112,14 +2115,14 @@ fn re_estimate_refused(
     }
 }
 
-/// One `comment add-many` per source of the batch's evidence comments; a comment on an item
-/// whose route command failed, or one the board's fields do not let this host write, is
-/// withheld with that item's other writes.
+/// One `comment add-many` per source of the batch's evidence comments. An evidence comment
+/// reaches an item whichever host its Host field names, takeover or not, so it reads no board
+/// field; only a comment on an item whose route command failed is withheld with that item's
+/// other writes.
 fn comments(
     batch: &Batch<'_>,
     outbox: &Outbox,
     store: &Store,
-    hosting: &Hosting<'_>,
     withheld: &[(String, String, String)],
     answers: &mut Answers,
 ) {
@@ -2133,10 +2136,10 @@ fn comments(
         else {
             continue;
         };
-        let held = match withheld.iter().find(|(one, _, _)| one == item) {
-            Some((_, kind, message)) => Some((kind.clone(), message.clone())),
-            None => hosting.hold(item).err(),
-        };
+        let held = withheld
+            .iter()
+            .find(|(one, kind, _)| one == item && kind == ROUTE_COMMAND_FAILED)
+            .map(|(_, kind, message)| (kind.clone(), message.clone()));
         if let Some((kind, message)) = held {
             answers.push(
                 index,

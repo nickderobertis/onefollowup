@@ -1595,15 +1595,22 @@ gathers unscoped (from `--since` when given), launches that snapshot, runs
 exited 0, naming every comment of a failed batch unanswered. It exits 1 while any comment is
 unanswered, and the next `comments answer` lists each again.
 
-**`publish` is held to the board too.** Before its first write to an existing item on a
-destination whose configuration projects the record's `host` to a field (its
-`metadata_fields`), it makes one field-narrowed task listing of this host's items there; a
-destination that projects no Host field is not listed and holds no write. A bound copy,
-withdrawal, re-estimate, assignee or evidence comment to an item it does not list is receipted
-`reassigned-away`, and one to an item under takeover `awaiting-takeover` — each named withheld
-in `pending.json` and sent by the next `publish` once the board lets this host write it — and
-each write carries a person's Owning runs edit into the record. `settle` keeps such a write's
-publish open, its entry pending, while its hook still runs.
+**`publish` is held to the board too, but for evidence comments.** An evidence comment goes to
+the item it is staged on whichever host its Host field names, takeover or not, and is receipted
+with the store's answer: several hosts run against one board, and a recurrence another host's
+ticket already tracks is evidence its owner reads there. Every other write to an existing item
+stays the owning host's. Before its first such write on a destination whose configuration
+projects the record's `host` to a field (its `metadata_fields`), it makes one field-narrowed
+task listing of this host's items there — a publish whose only writes to existing items are
+evidence comments makes none; a destination that projects no Host field is not listed and
+holds no write. A bound copy, withdrawal, re-estimate or assignee to an item it does not list
+is receipted `reassigned-away`, and one to an item under takeover `awaiting-takeover` — each
+named withheld in `pending.json` and sent by the next `publish` once the board lets this host
+write it — and each write carries a person's Owning runs edit into the record. An evidence
+comment an earlier release withheld so is sent by the next `publish`, its entry dropped, and
+one its receipt or the read-back of its marker confirms is never sent again. A closed item
+takes an evidence comment as an open one does; `publish` reopens nothing. `settle` keeps a
+withheld write's publish open, its entry pending, while its hook still runs.
 
 ## Grooming
 

@@ -5,7 +5,8 @@
 //!
 //! A ticket a person reassigned to this host while its record names another host, a person's
 //! comment on it still unanswered, is under takeover: each of the three is withheld into
-//! `pending.json`, "awaiting the takeover", and the record keeps the other host. The next
+//! `pending.json`, "awaiting the takeover", and the record keeps the other host; a later
+//! batch's evidence comment on it is no such write, and lands meanwhile. The next
 //! ordinary pass lists it as taken over and answers the comment; once a verified reply does,
 //! the record carries the Host field's host and the Owning runs field's lines, and the withheld
 //! publish writes go out on the next `publish` and land.
@@ -518,6 +519,11 @@ fn every_write_to_a_ticket_under_takeover_waits_until_its_comments_are_answered(
         outcomes(&estimated).contains(&("re-estimate".to_owned(), "awaiting-takeover".to_owned())),
         "{estimated}"
     );
+    // Q's evidence comment is no write the takeover waits for: it lands now.
+    assert!(
+        outcomes(&estimated).contains(&("comment".to_owned(), "written".to_owned())),
+        "{estimated}"
+    );
     for batch in [P, Q] {
         let entries = withheld(&world, batch);
         assert!(
@@ -596,13 +602,15 @@ fn every_write_to_a_ticket_under_takeover_waits_until_its_comments_are_answered(
         ledger.item(ISSUE).visible().contains(AGAIN),
         "the re-copy landed"
     );
-    assert!(
+    assert_eq!(
         ledger
             .item(ISSUE)
             .comments
             .iter()
-            .any(|comment| comment.body.contains("read one window size again")),
-        "Q's evidence comment landed"
+            .filter(|comment| comment.body.contains("read one window size again"))
+            .count(),
+        1,
+        "Q's evidence comment landed once"
     );
     assert_eq!(record_host(&ledger), THIS_HOST);
 }
@@ -775,6 +783,51 @@ fn a_write_to_a_ticket_reassigned_away_or_with_a_shortened_owning_runs_field_wai
     world.ok("settle", &["settle", "--batch", P], "");
     assert_eq!(withheld(&world, P), Vec::<Value>::new(), "nothing waits");
     assert!(github.ledger().item(ISSUE).visible().contains(AGAIN));
+}
+
+#[test]
+fn an_evidence_comment_waits_with_its_items_writes_while_their_route_command_fails() {
+    let (github, mut world, _state, _) = filed();
+    // From here on every ticket's route runs a command, and that command fails.
+    std::fs::write(
+        world.root.join("onefollowup.yaml"),
+        format!("{CONFIG}routes:\n  - name: paged\n    command: [pager]\n"),
+    )
+    .expect("the configuration");
+    world.script(
+        "pager",
+        "cat >/dev/null\necho 'the pager is down' >&2\nexit 1",
+    );
+    let from = github.ledger().writes.len();
+    recurred(&mut world);
+    let published = world.ok("publish", &["publish", "--batch", Q], "");
+    assert_eq!(
+        outcomes(&published),
+        [
+            ("comment".to_owned(), "route-command-failed".to_owned()),
+            ("re-estimate".to_owned(), "route-command-failed".to_owned()),
+        ],
+        "{published}"
+    );
+    let comment = world
+        .receipts(Q)
+        .into_iter()
+        .find(|receipt| receipt["command"] == "comment")
+        .expect("the comment's receipt");
+    assert_eq!(
+        comment["outcome"]["error"]["kind"], "route-command-failed",
+        "{comment}"
+    );
+    let ledger = github.ledger();
+    assert_eq!(
+        ledger.writes[from..]
+            .iter()
+            .filter(|write| write.issue == ISSUE)
+            .count(),
+        0,
+        "nothing reaches the ticket, its comment included: {:?}",
+        &ledger.writes[from..]
+    );
 }
 
 /// The ticket `P` filed, answered from another checkout of this host: one holding no batch's

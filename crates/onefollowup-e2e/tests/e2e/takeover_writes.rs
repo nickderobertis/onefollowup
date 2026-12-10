@@ -4,7 +4,8 @@
 //!
 //! A ticket a person reassigned to this host while its record names another host, a person's
 //! comment on it still unanswered, is under takeover: each of the three is withheld into
-//! `pending.json`, "awaiting the takeover", and the record keeps the other host. The next
+//! `pending.json`, "awaiting the takeover", and the record keeps the other host; a later
+//! batch's evidence comment on it is no such write, and lands meanwhile. The next
 //! ordinary pass lists it as taken over and answers the comment; once a verified reply does,
 //! the record carries the Host field's host and the Owning runs field's lines, and the withheld
 //! publish writes go out on the next `publish` and land. Where the takeover's comment is an
@@ -233,6 +234,11 @@ fn every_write_to_a_ticket_under_takeover_waits_until_its_comments_are_answered(
         outcomes(&estimated).contains(&("re-estimate".to_owned(), "awaiting-takeover".to_owned())),
         "{estimated}"
     );
+    // Q's evidence comment is no write the takeover waits for: it lands now.
+    assert!(
+        outcomes(&estimated).contains(&("comment".to_owned(), "written".to_owned())),
+        "{estimated}"
+    );
     for batch in [P, Q] {
         let entries = withheld(&world, batch);
         assert!(
@@ -311,13 +317,15 @@ fn every_write_to_a_ticket_under_takeover_waits_until_its_comments_are_answered(
         ledger.item(ISSUE).visible().contains(AGAIN),
         "the re-copy landed"
     );
-    assert!(
+    assert_eq!(
         ledger
             .item(ISSUE)
             .comments
             .iter()
-            .any(|comment| comment.body.contains("read one window size again")),
-        "Q's evidence comment landed"
+            .filter(|comment| comment.body.contains("read one window size again"))
+            .count(),
+        1,
+        "Q's evidence comment landed once"
     );
     assert_eq!(record_host(&ledger), THIS_HOST);
 }
@@ -446,6 +454,11 @@ fn a_takeover_whose_older_comment_a_failed_launch_left_unanswered_holds_every_wr
         outcomes(&estimated).contains(&("re-estimate".to_owned(), "awaiting-takeover".to_owned())),
         "{estimated}"
     );
+    // Q's evidence comment is no write the takeover waits for: it lands now.
+    assert!(
+        outcomes(&estimated).contains(&("comment".to_owned(), "written".to_owned())),
+        "{estimated}"
+    );
     for batch in [P, Q] {
         assert!(
             withheld(&world, batch).iter().any(|entry| entry["error"]
@@ -518,13 +531,15 @@ fn a_takeover_whose_older_comment_a_failed_launch_left_unanswered_holds_every_wr
         ledger.item(ISSUE).visible().contains(AGAIN),
         "the re-copy landed"
     );
-    assert!(
+    assert_eq!(
         ledger
             .item(ISSUE)
             .comments
             .iter()
-            .any(|comment| comment.body.contains("read one window size again")),
-        "Q's evidence comment landed"
+            .filter(|comment| comment.body.contains("read one window size again"))
+            .count(),
+        1,
+        "Q's evidence comment landed once"
     );
     assert_eq!(record_host(&ledger), THIS_HOST);
 }

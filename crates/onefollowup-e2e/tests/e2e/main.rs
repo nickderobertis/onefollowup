@@ -25,6 +25,7 @@ mod default_shape;
 mod domain_drafts;
 mod duplicate_boards;
 mod duplicates;
+mod evidence_hosts;
 mod examples;
 mod filing_duplicates;
 mod governed_publish;

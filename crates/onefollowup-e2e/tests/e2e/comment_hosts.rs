@@ -8,6 +8,9 @@
 //! change withheld into `pending.json`, the person's text intact. And a ticket whose Host field
 //! a person moves to another host between the gathering and the settle gets no write from that
 //! settle: withheld, naming it reassigned away.
+//!
+//! An evidence comment this host's publish posts on a second host's ticket hands it none of
+//! that ticket's comments: the comment pass still neither selects, replies to nor writes it.
 
 use serde_json::Value;
 
@@ -16,6 +19,7 @@ use crate::comment_boards::{
     CONFIG, FIX, OTHER_HOST, THIS_HOST, ago, board, commented, mark, names, pass, replies,
     selected, ticket, world,
 };
+use crate::evidence_hosts::{self, Hold, ISSUE, ITEM, Q};
 use crate::loopback_github::LoopbackGitHub;
 
 const A: &str = "nightly-2026-11-01";
@@ -169,4 +173,40 @@ fn a_ticket_reassigned_away_before_the_settle_gets_no_write_from_it() {
     );
     assert_eq!(ledger.item("I_1").host.as_deref(), Some(OTHER_HOST));
     assert!(ledger.item("I_1").visible().contains(FIX));
+}
+
+#[test]
+fn an_evidence_comment_on_a_second_hosts_ticket_hands_this_hosts_comment_pass_nothing_there() {
+    let (github, mut world, _state, _) = evidence_hosts::filed();
+    Hold::ReassignedAway.apply(&github);
+    evidence_hosts::recurred(&mut world, false);
+    let published = world.ok("publish", &["publish", "--batch", Q], "");
+    assert_eq!(
+        evidence_hosts::outcomes(&published),
+        [("comment".to_owned(), "written".to_owned())],
+        "{published}"
+    );
+    let asked = github.edit_ledger(|ledger| {
+        commented(
+            ledger.item_mut(ISSUE),
+            "bob",
+            ago(1),
+            "Does this still happen after 2.4?",
+        )
+    });
+    let from = github.ledger().writes.len();
+
+    let (gathered, settled, launched) = pass(&mut world, &github, &[ITEM.to_owned()], |_| {});
+
+    assert!(!names(&gathered, ISSUE), "never selected: {gathered}");
+    assert!(launched.is_empty(), "nothing is launched: {launched:?}");
+    assert!(!names(&settled, ISSUE), "{settled}");
+    let ledger = github.ledger();
+    assert_eq!(replies(&ledger, ISSUE, &asked), 0);
+    assert_eq!(
+        evidence_hosts::written_since(&ledger, from),
+        Vec::<String>::new(),
+        "the second host's ticket gets no reply or write from this host's pass"
+    );
+    assert_eq!(evidence_hosts::marked(&ledger, Q), 1);
 }

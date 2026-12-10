@@ -334,6 +334,8 @@ impl Ledger {
             "commentCount": {"totalCount": item.comments.len()},
             "relationshipEvents": {"totalCount": 0},
             "labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+            // No one is assigned; a source not opted in to assignees never selects this.
+            "assignees": {"nodes": []},
             "projectItems": {
                 "nodes": [{
                     "id": format!("PVTI_{}", item.id),

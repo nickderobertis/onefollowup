@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2](https://github.com/nickderobertis/onefollowup/compare/v0.19.1...v0.19.2) - 2026-12-10
+
+### Fixed
+
+- *(deps)* link the onetaskgraph release whose project-scoped Linear source takes routed follow-up tickets ([#141](https://github.com/nickderobertis/onefollowup/pull/141))
+
 ## [0.19.1](https://github.com/nickderobertis/onefollowup/compare/v0.19.0...v0.19.1) - 2026-12-08
 
 ### Fixed

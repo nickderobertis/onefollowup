@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "onefollowup"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "onefollowup-e2e"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "assert_cmd",
  "chrono",

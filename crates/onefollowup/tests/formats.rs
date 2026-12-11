@@ -860,3 +860,25 @@ fn a_publish_record_carrying_its_check_digests_round_trips_and_one_without_reads
     assert_eq!(state.publishes[0].checked.len(), 1);
     assert_eq!(state.render(), with);
 }
+
+/// A grooming record that is not JSON, or states no schema, is refused naming the format: one
+/// stating none is read as `absent`, never as the current schema.
+#[test]
+fn a_grooming_record_not_json_or_stating_no_schema_is_refused() {
+    use onefollowup::formats::groom::{BATCH_SCHEMA_VERSION, GroomBatch, parse_schema};
+
+    let error = parse_schema::<GroomBatch>("{not json", "grooming batch", BATCH_SCHEMA_VERSION)
+        .expect_err("not JSON");
+    assert!(
+        matches!(&error, FormatError::Malformed { format: "grooming batch", message } if message.starts_with("it is not JSON")),
+        "{error}"
+    );
+    let error = parse_schema::<GroomBatch>("{}", "grooming batch", BATCH_SCHEMA_VERSION)
+        .expect_err("no schema");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the grooming batch is schema absent, and this reads schema {BATCH_SCHEMA_VERSION}; onefollowup reads only the current schema of each record and migrates none"
+        )
+    );
+}

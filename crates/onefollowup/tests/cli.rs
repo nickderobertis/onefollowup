@@ -151,3 +151,39 @@ fn every_verify_verb_reaches_its_function_and_refuses_a_batch_id_that_is_none() 
         assert_eq!(error.exit_code(), 2);
     }
 }
+
+/// Every grooming and comment-pass verb reaches its library function, which opens the store
+/// first: given a `--store` directory holding no onetaskgraph configuration, each is refused
+/// for that, as `config show` — which opens no store — is not.
+#[test]
+fn every_groom_and_comment_verb_reaches_its_function_and_opens_the_store() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let store = directory.path().display().to_string();
+    dispatched(&["--store", &store, "config", "show"]).expect("config show opens no store");
+    let verbs: &[&[&str]] = &[
+        &["groom", "prepare", "--dry-run"],
+        &["groom", "check", "--batch", "groom-20261101T000000Z"],
+        &["groom", "publish", "--batch", "groom-20261101T000000Z"],
+        &["comments", "gather", "--dry-run"],
+        &["comments", "launches", "--snapshot", "nowhere"],
+        &["comments", "check", "--feedback", "nowhere.md"],
+        &["comments", "settle", "--snapshot", "nowhere"],
+    ];
+    for arguments in verbs {
+        let with_store: Vec<&str> = ["--store", store.as_str()]
+            .into_iter()
+            .chain(arguments.iter().copied())
+            .collect();
+        let error = dispatched(&with_store).expect_err("refused");
+        assert!(
+            matches!(&error, Error::Store(_)),
+            "{arguments:?}: {error:?}"
+        );
+    }
+    // `comments answer` refuses before it opens the store when it has nothing to launch.
+    let error = dispatched(&["--store", &store, "comments", "answer"]).expect_err("refused");
+    assert!(
+        matches!(&error, Error::Refused(message) if message.contains("`comments.launch_command` is not configured")),
+        "{error:?}"
+    );
+}

@@ -9,6 +9,7 @@ pub mod check;
 pub mod prepare;
 pub mod publish;
 pub mod selection;
+pub mod shared_boards;
 pub mod watermark;
 pub mod workload;
 pub mod world;
@@ -20,6 +21,7 @@ macro_rules! groom_journeys {
             across_boards::routed_and_moved_tickets_are_groomed_on_their_own_boards,
             across_boards::a_kinds_destination_and_its_routed_board_are_groomed_and_answered,
             across_boards::nothing_configured_lists_only_the_destination,
+            shared_boards::shared_boards_groom_only_filed_tickets_and_leave_unmapped_statuses_to_people,
             prepare::shards_carry_each_agents_task,
             prepare::nothing_to_select_answers_no_shard,
             prepare::a_zero_shard_size_is_refused,

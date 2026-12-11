@@ -63,23 +63,25 @@ pub fn name_all(world: &World, items: &[&str], reason: &str) {
 }
 
 /// The candidates an agent judges: no fix check decides them.
-const AGENT: [&str; 8] = [
+const AGENT: [&str; 9] = [
     "followups:c-reg",
     "followups:c-keep",
     "followups:c-person",
     "followups:c-commented",
+    "followups:c-edited",
     "followups:c-moved",
     "followups:c-late-comment",
     "followups:c-late-edit",
     "followups:c-late-move",
 ];
 /// The candidates of the fix-check kind.
-const CHECKED: [&str; 8] = [
+const CHECKED: [&str; 9] = [
     "followups:f-not",
     "followups:f-cannot",
     "followups:f-fixed",
     "followups:f-person",
     "followups:f-commented",
+    "followups:f-edited",
     "followups:f-moved",
     "followups:f-late-comment",
     "followups:f-late-edit",
@@ -111,12 +113,12 @@ fn commented_by(world: &World, item: &str, batch: &str) -> bool {
 /// `regressed` and a fix check's `not_fixed` reopen a ticket grooming closed, with a comment
 /// and a `regressed` record; `keep`, `cannot_tell` and `fixed` leave one closed with nothing
 /// posted; check refuses `regressed` on an open ticket and on one a person closed; a person's
-/// comment or status move before prepare, or a comment, an edited comment or a status move
-/// between check and publish, leaves the ticket closed and unchanged, listed
-/// `reopen-person-acted`.
+/// comment, edit of a comment made before grooming closed it, or status move before prepare, or a
+/// comment, an edited comment or a status move between check and publish, leaves the ticket
+/// closed and unchanged, listed `reopen-person-acted`.
 #[allow(
     clippy::too_many_lines,
-    reason = "sixteen candidates staged, refused, checked, acted on by a person and published"
+    reason = "nineteen candidates staged, refused, checked, acted on by a person and published"
 )]
 pub fn regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted(runner: &dyn Runner) {
     let world = World::new();
@@ -183,6 +185,21 @@ pub fn regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted(runn
                 "20261211T000000Z-1",
                 &ago(60),
                 "It still fails for me.",
+            );
+        }
+        if id.ends_with("-edited") {
+            // Made before grooming closed it, which `verified_at` (an hour ago) saw; edited since.
+            world.comment(
+                id,
+                "20261001T000000Z-1",
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T00:00:00Z",
+                "Seen on 2.3.",
+            );
+            world.edit_comment(
+                id,
+                "20261001T000000Z-1",
+                "Seen on 2.3, and on 2.4 after the fix.",
             );
         }
         if id.ends_with("-late-edit") {
@@ -278,8 +295,10 @@ pub fn regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted(runn
         .collect();
     for item in [
         "followups:c-commented",
+        "followups:c-edited",
         "followups:c-moved",
         "followups:f-commented",
+        "followups:f-edited",
         "followups:f-moved",
     ] {
         assert!(
@@ -378,11 +397,13 @@ pub fn regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted(runn
         .collect();
     for item in [
         "followups:c-commented",
+        "followups:c-edited",
         "followups:c-moved",
         "followups:c-late-comment",
         "followups:c-late-edit",
         "followups:c-late-move",
         "followups:f-commented",
+        "followups:f-edited",
         "followups:f-moved",
         "followups:f-late-comment",
         "followups:f-late-edit",

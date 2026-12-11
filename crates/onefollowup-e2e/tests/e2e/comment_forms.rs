@@ -51,6 +51,7 @@ fn example_form(batch: &str) -> String {
             root_cause: ROOT_CAUSE.to_owned(),
             reply: None,
             groom: None,
+            evidence: None,
         },
     )
     .expect("the example's template renders")

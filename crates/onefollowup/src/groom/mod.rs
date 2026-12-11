@@ -17,6 +17,7 @@
 //! .onefollowup/groom/
 //!   clones/<host>/<owner>/<name>/   each repository's blob-less clone (`groom.clones`)
 //!   <batch>/batch.json              what prepare listed, fetched and selected
+//!   <batch>/fix-checks.jsonl        each kind's fix check's answer, once per ticket
 //!   <batch>/snapshot.json           every groomable open ticket, for duplicate detection,
 //!                                   where the listed boards are one board group; else
 //!   <batch>/snapshot-<group>.json   each group's, `shared` or `private-<board>`
@@ -31,9 +32,11 @@
 //! Once publish ran, the batch holds only the plan, its `plan.md`, the receipts and the reports.
 
 pub mod check;
+pub mod fix_check;
 pub mod git;
 pub mod prepare;
 pub mod publish;
+pub mod reopen;
 pub mod select;
 
 use std::path::{Path, PathBuf};

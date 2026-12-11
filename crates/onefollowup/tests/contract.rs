@@ -64,6 +64,9 @@ fn groomed(ticket: &str, survivor: Option<&str>, left: Option<&str>) -> PlanEntr
         duplicate_of: survivor.map(str::to_owned),
         root_cause: duplicate.then(|| "the layout's save reads the window size twice".to_owned()),
         left_for_person: left.map(str::to_owned),
+        fix_check: false,
+        candidate: false,
+        new_evidence: None,
     }
 }
 
@@ -503,6 +506,8 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 selected: 2,
                 unchanged: 48,
                 protected: 1,
+                candidates: 0,
+                fix_checks: Vec::new(),
                 sources: [("followups", 49, 0, 2), ("accepted", 4, 3, 0)]
                     .into_iter()
                     .map(|(source, open, not_filed, selected)| SourceCount {
@@ -569,6 +574,8 @@ fn examples() -> BTreeMap<&'static str, Value> {
                         ),
                     )],
                     unresolved: Vec::new(),
+                    reopened: Vec::new(),
+                    edges: Vec::new(),
                 },
             })),
         ),

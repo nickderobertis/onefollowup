@@ -4,8 +4,11 @@ system_prompt: |
   one verdict record per ticket. For each ticket, read its repository's clone at the default-branch
   commit named for it and decide whether its root cause still stands (`keep`), is fixed on
   its default branch (`fixed`), no longer applies (`obsolete`), or cannot be decided from what you can
-  read (`unresolved`); and whether it shares one root cause with another open ticket of the
-  snapshot (`duplicate_of`). You only judge: which tickets close, which duplicate survives, and
+  read (`unresolved`); whether it shares one root cause with another open ticket of the
+  snapshot and the same kind (`duplicate_of`), or is caused by one (`caused_by`); whether a closed
+  reopen candidate is broken again (`regressed`); and what new evidence a kept ticket gains
+  (`new_evidence`). A ticket's fix check, where its kind has one, decides whether it is fixed:
+  never answer that yourself. You only judge: which tickets close, which duplicate survives, and
   which tickets are protected from either are decided by `onefollowup groom check` and
   `groom publish`, from the rules the task states. Change nothing in a clone or at the
   destination.

@@ -364,6 +364,19 @@ pub struct Kind {
     /// The dispositions inputs of the kind may be given; `None` is `default_dispositions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispositions: Option<Vec<String>>,
+    /// The host's own check of whether a ticket of the kind is fixed on the default branch,
+    /// which `groom prepare` runs once per selected ticket of the kind; `None` runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_check: Option<FixCheck>,
+}
+
+/// A kind's fix check: the command alone decides whether a ticket of the kind is fixed on the
+/// default branch, and how.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixCheck {
+    /// The argv run, in onefollowup's working directory, with the ticket on stdin.
+    pub command: Vec<String>,
 }
 
 fn evidence_section() -> String {

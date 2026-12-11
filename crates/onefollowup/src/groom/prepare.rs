@@ -24,16 +24,18 @@ use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, TASK, VERDICTS, git, select};
+use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, TASK, VERDICTS, fix_check, git, reopen, select};
 use crate::api::{GroomPrepareArgs, GroomPrepared, GroomShard};
 use crate::boards::{Boards, source_of};
-use crate::config::Settings;
+use crate::config::{DecidedBy, RelationStore, Settings};
 use crate::error::Error;
 use crate::formats::groom::{
-    BATCH_SCHEMA_VERSION, FetchedRepository, GroomBatch, GroomBoard, GroomRecord, GroomSnapshot,
-    HeldStatus, OverlapComment, Protection, SelectedTicket, Shard, SnapshotTicket, SourceCount,
-    content_digest, is_repository, record_key, render,
+    BATCH_SCHEMA_VERSION, FIX_CHECK_SCHEMA_VERSION, FetchedRepository, FixCheckRecord,
+    FixCheckRequest, FixOutcome, GroomBatch, GroomBoard, GroomRecord, GroomSnapshot, HeldEdge,
+    HeldStatus, OverlapComment, Protection, ReopenCandidate, SelectedTicket, Shard, SnapshotTicket,
+    SourceCount, content_digest, is_repository, record_key, render,
 };
+use crate::formats::markers;
 use crate::store::{ListedComment, Narrowing, Store, StoreComment, StoreItem};
 use crate::verify::template::{self, Located};
 use crate::work;
@@ -347,7 +349,7 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         }
     }
     let batch = format!("groom-{}", verified_at.format("%Y%m%dT%H%M%S%3fZ"));
-    select::Hook {
+    let named_candidates = select::Hook {
         groom: &groom,
         boards: &boards,
         batch: &batch,
@@ -357,19 +359,153 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         fetched: &fetched,
     }
     .run(&mut why)?;
-    let selected: Vec<(&StoreItem, Vec<String>)> = items
-        .iter()
-        .zip(why)
-        .filter(|(_, why)| !why.is_empty())
-        .collect();
+    let chosen: Vec<usize> = (0..items.len()).filter(|at| !why[*at].is_empty()).collect();
     for count in &mut counts {
-        count.selected = selected
+        count.selected = chosen
             .iter()
-            .filter(|(item, _)| source_of(&item.id) == count.source)
+            .filter(|at| source_of(&items[**at].id) == count.source)
             .count();
     }
 
+    // One batched read of the selected tickets and the hook's reopen candidates, with their
+    // comments; a dry run reads only the candidates, without comments, to settle them.
     let directory = groom.batch(&batch);
+    let candidate_ids: Vec<String> = named_candidates.iter().map(|(id, _)| id.clone()).collect();
+    let reading: Vec<String> = if args.dry_run {
+        candidate_ids.clone()
+    } else {
+        chosen
+            .iter()
+            .map(|at| items[*at].id.clone())
+            .chain(candidate_ids.iter().cloned())
+            .collect()
+    };
+    if !args.dry_run && !reading.is_empty() && directory.exists() {
+        // Two passes in one millisecond would share a batch id; this guard keeps the second
+        // from writing into the first's batch. Untested: provoking it needs two processes
+        // started in the same millisecond, a flaky race to stage for one line that refuses.
+        return Err(Error::Failed(format!(
+            "{}: the batch {batch} already exists; next: run `groom prepare` again",
+            directory.display()
+        )));
+    }
+    let read = if reading.is_empty() {
+        Vec::new()
+    } else {
+        store.read(&reading, !args.dry_run)?
+    };
+    let mut comments: BTreeMap<String, Vec<StoreComment>> = BTreeMap::new();
+    let mut candidates: Vec<(StoreItem, String)> = Vec::new();
+    for (id, one) in reading.iter().zip(read) {
+        comments.insert(id.clone(), one.comments.clone().unwrap_or_default());
+        let Some((_, reason)) = named_candidates.iter().find(|(named, _)| named == id) else {
+            continue;
+        };
+        candidates.push((candidate(&groom, &boards, id, one.item)?, reason.clone()));
+    }
+    // A candidate's repositories are fetched too, so its verdict's commit can be verified.
+    for (item, _) in &candidates {
+        for repository in item.repositories.iter().filter(|one| is_repository(one)) {
+            if fetched.contains_key(repository) {
+                continue;
+            }
+            let clone = git::clone_path(&clones, repository);
+            let commit = if scratch.is_some() {
+                git::fetch_temporary(groom.git(), repository, &clone)?
+            } else {
+                git::fetch(groom.git(), repository, &clone)?
+            };
+            fetched.insert(
+                repository.clone(),
+                FetchedRepository {
+                    repository: repository.clone(),
+                    clone: clone.display().to_string(),
+                    commit,
+                },
+            );
+        }
+    }
+
+    // Each selected ticket and candidate, with its reasons and kind.
+    let mut selected: Vec<Chosen<'_>> = chosen
+        .iter()
+        .map(|at| Chosen {
+            item: &items[*at],
+            reasons: why[*at].clone(),
+            kind: kinds[*at].clone(),
+            candidate: false,
+        })
+        .collect();
+    for (item, reason) in &candidates {
+        selected.push(Chosen {
+            item,
+            reasons: vec![reason.clone()],
+            kind: select::kind_of(&groom, item),
+            candidate: true,
+        });
+    }
+
+    // Each kind's fix check, once per selected ticket of the kind; a dry run lists them only.
+    let checked_at = stamp(&Utc::now());
+    let mut planned_checks: Vec<fix_check::Planned> = Vec::new();
+    let mut answers: BTreeMap<String, FixCheckRecord> = BTreeMap::new();
+    for one in &selected {
+        let Some(argv) = fix_check::command_of(&groom, &one.kind) else {
+            continue;
+        };
+        let Some(repository) = fix_check::repository_of(one.item, &fetched) else {
+            answers.insert(
+                one.item.id.clone(),
+                FixCheckRecord {
+                    schema_version: FIX_CHECK_SCHEMA_VERSION,
+                    ticket: one.item.id.clone(),
+                    repository: one.item.repositories.first().cloned().unwrap_or_default(),
+                    commit: String::new(),
+                    outcome: FixOutcome::CannotTell,
+                    evidence:
+                        "it names no repository prepare fetched, so its fix check was not run"
+                            .to_owned(),
+                    checked_at: checked_at.clone(),
+                },
+            );
+            continue;
+        };
+        planned_checks.push(fix_check::Planned {
+            ticket: one.item.id.clone(),
+            kind: one.kind.clone(),
+            repository: repository.repository.clone(),
+        });
+        if args.dry_run {
+            continue;
+        }
+        let request = FixCheckRequest {
+            schema_version: FIX_CHECK_SCHEMA_VERSION,
+            batch: batch.clone(),
+            ticket: one.item.id.clone(),
+            kind: one.kind.clone(),
+            repository: repository.repository.clone(),
+            commit: repository.commit.clone(),
+            clone: repository.clone.clone(),
+        };
+        answers.insert(
+            one.item.id.clone(),
+            fix_check::run(&groom, argv, &request, &checked_at),
+        );
+    }
+    let checks_decide = |one: &Chosen<'_>| {
+        fix_check::command_of(&groom, &one.kind).is_some()
+            && (one.candidate
+                || answers
+                    .get(&one.item.id)
+                    .is_some_and(|answer| answer.outcome == FixOutcome::Fixed))
+    };
+    // A ticket whose fix check decides it is asked of no agent: it is in no shard or snapshot.
+    let decided: BTreeSet<String> = selected
+        .iter()
+        .filter(|one| checks_decide(one))
+        .map(|one| one.item.id.clone())
+        .collect();
+
     let groups = boards.groups();
     let snapshot_of = |board: &str| {
         directory
@@ -383,9 +519,9 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
     // Each shard holds the tickets of one board, the boards in their listed order.
     let mut shards: Vec<Shard> = Vec::new();
     for board in boards.listed() {
-        let of_board: Vec<&(&StoreItem, Vec<String>)> = selected
+        let of_board: Vec<&Chosen<'_>> = selected
             .iter()
-            .filter(|(item, _)| source_of(&item.id) == board)
+            .filter(|one| source_of(&one.item.id) == board && !decided.contains(&one.item.id))
             .collect();
         for chunk in of_board.chunks(shard_size) {
             let shard = format!("{batch}-{}", shards.len() + 1);
@@ -395,34 +531,21 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
                 shard,
                 source: board.clone(),
                 snapshot: snapshot_of(board),
-                tickets: chunk.iter().map(|(item, _)| item.id.clone()).collect(),
+                tickets: chunk.iter().map(|one| one.item.id.clone()).collect(),
             });
         }
     }
-    let protected = selected
+    let protected = chosen
         .iter()
-        .filter(|(item, _)| {
+        .filter(|at| {
+            let item = &items[**at];
             groom.protection_on(source_of(&item.id), &item.status.category) == Protection::Claimed
         })
         .count();
 
-    if !args.dry_run && !shards.is_empty() {
-        // Two passes in one millisecond would share a batch id; this guard keeps the second
-        // from writing into the first's batch. Untested: provoking it needs two processes
-        // started in the same millisecond, a flaky race to stage for one line that refuses.
-        if directory.exists() {
-            return Err(Error::Failed(format!(
-                "{}: the batch {batch} already exists; next: run `groom prepare` again",
-                directory.display()
-            )));
-        }
-        let ids: Vec<String> = selected.iter().map(|(item, _)| item.id.clone()).collect();
-        let read = store.read(&ids, true)?;
-        let comments: BTreeMap<String, Vec<StoreComment>> = ids
-            .iter()
-            .cloned()
-            .zip(read.into_iter().map(|one| one.comments.unwrap_or_default()))
-            .collect();
+    if !args.dry_run && !selected.is_empty() {
+        let sharded: Vec<String> = shards.iter().flat_map(|one| one.tickets.clone()).collect();
+        let edges = edges(&groom, &store, &kinds, &selected, &sharded)?;
         let listed_boards: Vec<GroomBoard> = boards
             .listed()
             .iter()
@@ -438,6 +561,7 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             verified_at: &verified_at,
             overlap,
             items: &items,
+            kinds: &kinds,
             boards: &listed_boards,
             selected: &selected,
             activity: &activity,
@@ -445,6 +569,9 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             comments: &comments,
             marker: &marker,
             rechecked: &rechecked,
+            answers: &answers,
+            decided: &decided,
+            edges: &edges,
         };
         written.write(&shards)?;
     }
@@ -453,9 +580,10 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         schema_version: BATCH_SCHEMA_VERSION,
         batch,
         destination: destination.clone(),
-        selected: selected.len(),
-        unchanged: items.len() - selected.len(),
+        selected: chosen.len(),
+        unchanged: items.len() - chosen.len(),
         protected,
+        candidates: candidates.len(),
         sources: counts,
         shards: shards
             .into_iter()
@@ -466,9 +594,107 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
                 verdicts: PathBuf::from(shard.verdicts),
             })
             .collect(),
+        fix_checks: planned_checks,
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
     })
+}
+
+/// One ticket prepare selected — an open one, or a closed one the selection hook named — with
+/// why, and its kind.
+struct Chosen<'a> {
+    item: &'a StoreItem,
+    reasons: Vec<String>,
+    kind: String,
+    candidate: bool,
+}
+
+/// The closed ticket `id` the selection hook named, as prepare's batched read found it: a
+/// reopen candidate, or the pass's refusal.
+fn candidate(
+    groom: &Groom<'_>,
+    boards: &Boards,
+    id: &str,
+    item: Option<StoreItem>,
+) -> Result<StoreItem, Error> {
+    let group = boards.item_group(id).key();
+    let refuse =
+        |why: &str| select::refused_candidate(groom, &select::not_groomable(id, &group, why));
+    let Some(item) = item else {
+        return Err(refuse(": the store holds no such ticket"));
+    };
+    if OPEN_CATEGORIES.contains(&item.status.category.as_str()) {
+        return Err(refuse(
+            ": it is open and holds no follow-up record, which grooming acts on alone there",
+        ));
+    }
+    if boards.is_shared(source_of(id)) && !item.metadata.contains_key(&groom.follow_up_key()) {
+        return Err(refuse(
+            ": it is closed and holds no follow-up record, which grooming acts on alone on a shared board",
+        ));
+    }
+    Ok(item)
+}
+
+/// The edges each selected ticket a shard holds already has, as their `from`, of each relation
+/// an agent decides: read in one `task relations` call, made only when such a relation joins
+/// two kinds grooming reads.
+fn edges(
+    groom: &Groom<'_>,
+    store: &Store,
+    kinds: &[String],
+    selected: &[Chosen<'_>],
+    sharded: &[String],
+) -> Result<BTreeMap<String, Vec<HeldEdge>>, Error> {
+    let read: BTreeSet<&str> = kinds.iter().map(String::as_str).collect();
+    let relations: Vec<&crate::config::Relation> = groom
+        .config
+        .relations
+        .iter()
+        .filter(|relation| {
+            relation.decided_by == DecidedBy::Agent
+                && read.contains(relation.from.as_str())
+                && read.contains(relation.to.as_str())
+        })
+        .collect();
+    let ids: Vec<String> = selected
+        .iter()
+        .filter(|one| !one.candidate && sharded.contains(&one.item.id))
+        .filter(|one| relations.iter().any(|relation| relation.from == one.kind))
+        .map(|one| one.item.id.clone())
+        .collect();
+    if relations.is_empty() || ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut found = BTreeMap::new();
+    for held in store.relations(&ids)? {
+        let Some(one) = selected.iter().find(|one| one.item.id == held.item) else {
+            continue;
+        };
+        let mut edges = Vec::new();
+        for relation in relations
+            .iter()
+            .filter(|relation| relation.from == one.kind)
+        {
+            match relation.store {
+                RelationStore::Parent => edges.extend(held.parent.iter().map(|to| HeldEdge {
+                    relation: relation.name.clone(),
+                    to: to.clone(),
+                })),
+                RelationStore::Link => edges.extend(
+                    held.links
+                        .iter()
+                        .filter(|link| link.outgoing && link.link_type == relation.name)
+                        .map(|link| HeldEdge {
+                            relation: relation.name.clone(),
+                            to: link.other.clone(),
+                        }),
+                ),
+            }
+        }
+        found.insert(held.item.clone(), edges);
+    }
+    Ok(found)
 }
 
 /// What a batch is written from.
@@ -478,13 +704,32 @@ struct Written<'a> {
     verified_at: &'a DateTime<Utc>,
     overlap: Duration,
     items: &'a [StoreItem],
+    kinds: &'a [String],
     boards: &'a [GroomBoard],
-    selected: &'a [(&'a StoreItem, Vec<String>)],
+    selected: &'a [Chosen<'a>],
     activity: &'a BTreeMap<&'a str, Vec<&'a ListedComment>>,
     fetched: &'a BTreeMap<String, FetchedRepository>,
     comments: &'a BTreeMap<String, Vec<StoreComment>>,
     marker: &'a Regex,
     rechecked: &'a BTreeMap<String, (Vec<String>, select::Symptoms)>,
+    answers: &'a BTreeMap<String, FixCheckRecord>,
+    decided: &'a BTreeSet<String>,
+    edges: &'a BTreeMap<String, Vec<HeldEdge>>,
+}
+
+/// The declared fields of `item`'s follow-up record, each as text.
+fn fields_of(groom: &Groom<'_>, item: &StoreItem) -> BTreeMap<String, String> {
+    item.metadata
+        .get(&groom.follow_up_key())
+        .and_then(|record| record.get("fields"))
+        .and_then(Value::as_object)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Written<'_> {
@@ -495,7 +740,8 @@ impl Written<'_> {
             category: item.status.category.clone(),
             name: item.status.name.clone(),
         };
-        // One snapshot per board group, holding only the groomable tickets of its boards.
+        // One snapshot per board group, holding only the groomable tickets of its boards; a
+        // ticket its fix check decides is asked of no agent, so it is in none.
         let mut snapshots: Vec<(&str, GroomSnapshot)> = Vec::new();
         for board in self.boards {
             let at = match snapshots
@@ -522,8 +768,11 @@ impl Written<'_> {
             snapshot.tickets.extend(
                 self.items
                     .iter()
-                    .filter(|item| source_of(&item.id) == board.source)
-                    .map(|item| SnapshotTicket {
+                    .zip(self.kinds)
+                    .filter(|(item, _)| {
+                        source_of(&item.id) == board.source && !self.decided.contains(&item.id)
+                    })
+                    .map(|(item, kind)| SnapshotTicket {
                         ticket: item.id.clone(),
                         title: item.title.clone(),
                         status: held(item),
@@ -531,36 +780,65 @@ impl Written<'_> {
                         repositories: item.repositories.clone(),
                         created_at: item.created_at.clone(),
                         content: item.content.clone(),
+                        kind: kind.clone(),
+                        fields: fields_of(groom, item),
                     }),
             );
         }
         let since = *self.verified_at - self.overlap;
+        let namespace = &groom.config.namespace;
         let selected: Vec<SelectedTicket> = self
             .selected
             .iter()
-            .map(|(item, reasons)| SelectedTicket {
-                ticket: item.id.clone(),
-                title: item.title.clone(),
-                status: held(item),
-                protection: groom.protection_on(source_of(&item.id), &item.status.category),
-                repositories: item.repositories.clone(),
-                created_at: item.created_at.clone(),
-                content_digest: content_digest(&item.title, &item.content),
-                overlap_comments: self
-                    .activity
-                    .get(item.id.as_str())
-                    .into_iter()
-                    .flatten()
-                    .filter(|comment| {
-                        instant(&comment.updated_at)
-                            .is_some_and(|at| at > since && at <= *self.verified_at)
-                    })
-                    .map(|comment| OverlapComment {
-                        id: comment.id.clone(),
-                        edited_at: comment.updated_at.clone(),
-                    })
-                    .collect(),
-                reasons: reasons.clone(),
+            .map(|one| {
+                let item = one.item;
+                let comments = self.comments.get(&item.id).map_or(&[][..], Vec::as_slice);
+                let reopen = one.candidate.then(|| {
+                    let record = item
+                        .metadata
+                        .get(&record_key(namespace))
+                        .and_then(|value| GroomRecord::from_value(value).ok());
+                    ReopenCandidate {
+                        groomed: reopen::groomed(record.as_ref()),
+                        person_acted: record
+                            .as_ref()
+                            .and_then(|record| reopen::person_acted(groom, item, record, comments)),
+                        record,
+                    }
+                });
+                SelectedTicket {
+                    ticket: item.id.clone(),
+                    title: item.title.clone(),
+                    status: held(item),
+                    protection: groom.protection_on(source_of(&item.id), &item.status.category),
+                    repositories: item.repositories.clone(),
+                    created_at: item.created_at.clone(),
+                    content_digest: content_digest(&item.title, &item.content),
+                    overlap_comments: self
+                        .activity
+                        .get(item.id.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|comment| {
+                            instant(&comment.updated_at)
+                                .is_some_and(|at| at > since && at <= *self.verified_at)
+                        })
+                        .map(|comment| OverlapComment {
+                            id: comment.id.clone(),
+                            edited_at: comment.updated_at.clone(),
+                        })
+                        .collect(),
+                    reasons: one.reasons.clone(),
+                    kind: one.kind.clone(),
+                    url: item.url.clone(),
+                    fix_check: self.answers.contains_key(&item.id),
+                    reopen,
+                    edges: self.edges.get(&item.id).cloned().unwrap_or_default(),
+                    evidence_posted: comments
+                        .iter()
+                        .filter_map(|comment| markers::owner(&comment.body, namespace)?.evidence)
+                        .collect(),
+                }
             })
             .collect();
         let record = GroomBatch {
@@ -592,6 +870,10 @@ impl Written<'_> {
             let task = self.task(shard, &record, &persona)?;
             work::write_text(&PathBuf::from(&shard.task), &task)?;
         }
+        if !self.answers.is_empty() {
+            let lines: String = self.answers.values().map(FixCheckRecord::render).collect();
+            work::write_text(&directory.join(fix_check::FIX_CHECKS), &lines)?;
+        }
         work::write_text(&directory.join(BATCH_RECORD), &render(&record))?;
         Ok(())
     }
@@ -615,7 +897,7 @@ impl Written<'_> {
             .iter()
             .filter_map(|id| {
                 let selected = record.selected.iter().find(|one| &one.ticket == id)?;
-                let (item, _) = self.selected.iter().find(|(item, _)| &item.id == id)?;
+                let item = self.selected.iter().find(|one| &one.item.id == id)?.item;
                 let comments: Vec<&StoreComment> = self
                     .comments
                     .get(id)
@@ -628,30 +910,78 @@ impl Written<'_> {
                     .get(id)
                     .map(|(_, symptoms)| symptoms.clone())
                     .unwrap_or_default();
+                // A fix check's answer reaches only its own ticket's entry.
+                let fix_check = self.answers.get(id).map(|answer| {
+                    json!({
+                        "outcome": answer.outcome.as_str(),
+                        "evidence": answer.evidence,
+                        "repository": answer.repository,
+                        "commit": answer.commit,
+                    })
+                });
+                let reopen = selected.reopen.as_ref().map(|candidate| {
+                    json!({
+                        "groomed": candidate.groomed,
+                        "closed_by": candidate.record.as_ref().map(|one| one.batch.clone()),
+                        "closed_as": candidate.record.as_ref().map(|one| one.verdict.as_str()),
+                        "person_acted": candidate.person_acted,
+                    })
+                });
                 Some(json!({
                     "ticket": id,
                     "title": item.title,
                     "url": item.url,
                     "status": selected.status,
                     "protection": selected.protection,
+                    "kind": selected.kind,
                     "repositories": item.repositories,
                     "reasons": selected.reasons,
                     "content": item.content,
                     "comments": comments,
                     "symptoms": symptoms.shown,
                     "symptoms_hidden": symptoms.hidden,
+                    "fix_check": fix_check,
+                    "reopen": reopen,
+                    "edges": selected.edges,
                 }))
             })
             .collect();
         let named: BTreeSet<&str> = self
             .selected
             .iter()
-            .filter(|(item, _)| shard.tickets.contains(&item.id))
-            .flat_map(|(item, _)| item.repositories.iter().map(String::as_str))
+            .filter(|one| shard.tickets.contains(&one.item.id))
+            .flat_map(|one| one.item.repositories.iter().map(String::as_str))
             .collect();
         let repositories: Vec<&FetchedRepository> = named
             .into_iter()
             .filter_map(|repository| self.fetched.get(repository))
+            .collect();
+        let config = self.groom.config;
+        let kinds: Vec<Value> = config
+            .kinds
+            .iter()
+            .map(|kind| {
+                json!({
+                    "name": kind.name,
+                    "description": kind.description,
+                    "duplicates": kind.duplicates.same(),
+                    "fix_check": kind.fix_check.is_some(),
+                })
+            })
+            .collect();
+        let relations: Vec<Value> = config
+            .relations
+            .iter()
+            .filter(|relation| relation.decided_by == DecidedBy::Agent)
+            .map(|relation| {
+                json!({
+                    "name": relation.name,
+                    "from": relation.from,
+                    "to": relation.to,
+                    "cardinality": relation.cardinality,
+                    "store": relation.store,
+                })
+            })
             .collect();
         let located = Located::of(&self.groom.config.groom.task_template, |path| {
             self.groom.settings.path("groom", path)
@@ -669,6 +999,8 @@ impl Written<'_> {
                 "persona": persona,
                 "repositories": repositories,
                 "tickets": tickets,
+                "kinds": kinds,
+                "relations": relations,
             }),
         )?)
     }

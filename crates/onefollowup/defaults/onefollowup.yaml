@@ -247,6 +247,10 @@ kinds:
     # The shape checks a ticket is held to (README.md, "Checks"); a kind naming none keeps
     # `headings`, `title` and, for an estimated kind, `impact`.
     checks: [headings, title, impact, fix-units, evidence-prose, witnesses]
+    # The host's own check of whether a ticket of the kind is fixed on the default branch,
+    # `{command: [argv]}`, which `groom prepare` runs once per selected ticket (README.md,
+    # "Grooming"): none by default.
+    fix_check: null
 
 default_kind: root-cause
 

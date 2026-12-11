@@ -4,8 +4,11 @@
 //! the receipts and report `groom publish` writes; and the selection hook's stdin and stdout
 //! ([`SelectionRequest`], [`SelectionAnswer`], schema [`SELECTION_SCHEMA_VERSION`]).
 //!
-//! The batch, its snapshots and its plan are `schema_version` 2 ([`BATCH_SCHEMA_VERSION`]);
-//! every other record is `schema_version` 1 ([`SCHEMA_VERSION`]). Each refuses unknown keys. The `groom` record is the contract every
+//! The batch, its snapshots and its plan are `schema_version` 2 ([`BATCH_SCHEMA_VERSION`]), the
+//! verdict record `schema_version` 2 ([`VERDICT_SCHEMA_VERSION`]), and every other record
+//! `schema_version` 1 ([`SCHEMA_VERSION`]), a kind's fix check's stdin, stdout and
+//! `fix-checks.jsonl` line among them ([`FixCheckRequest`], [`FixCheckAnswer`],
+//! [`FixCheckRecord`]). Each refuses unknown keys. The `groom` record is the contract every
 //! later pass reads off the tickets, on any machine: `groom publish` writes it with
 //! [`GroomRecord`] and [`content_digest`], and nothing restates them.
 
@@ -17,8 +20,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::FormatError;
 
-/// The schema of the `groom` record, the verdict record, the receipts and the report.
+/// The schema of the `groom` record, the receipts and the report.
 pub const SCHEMA_VERSION: u64 = 1;
+
+/// The schema of the verdict record: 2 since it names a ticket's cause (`caused_by`), carries a
+/// kept ticket's `new_evidence`, and its `verdict` may be `regressed`.
+pub const VERDICT_SCHEMA_VERSION: u64 = 2;
 
 /// The schema of the batch, its snapshots and its plan: 2 since a batch lists several boards,
 /// each shard holds one board's tickets and each board group has its own snapshot.
@@ -53,16 +60,26 @@ pub enum GroomVerdict {
     Obsolete,
     /// The agent could not decide.
     Unresolved,
+    /// A ticket grooming closed is broken again on its repository's default branch: it is
+    /// reopened at the `proposal` role's status.
+    Regressed,
 }
 
 impl GroomVerdict {
     /// Every verdict, as the record spells it.
-    pub const ALL: [&'static str; 4] = ["keep", "fixed", "obsolete", "unresolved"];
+    pub const ALL: [&'static str; 5] = ["keep", "fixed", "obsolete", "unresolved", "regressed"];
 
     /// Whether the verdict closes the ticket: `fixed` or `obsolete`.
     #[must_use]
     pub const fn closes(self) -> bool {
         matches!(self, Self::Fixed | Self::Obsolete)
+    }
+
+    /// Whether the verdict rests on a default-branch commit it names: `fixed`, `obsolete` or
+    /// `regressed`.
+    #[must_use]
+    pub const fn names_commit(self) -> bool {
+        matches!(self, Self::Fixed | Self::Obsolete | Self::Regressed)
     }
 
     /// The verdict as the record spells it.
@@ -73,6 +90,7 @@ impl GroomVerdict {
             Self::Fixed => "fixed",
             Self::Obsolete => "obsolete",
             Self::Unresolved => "unresolved",
+            Self::Regressed => "regressed",
         }
     }
 }
@@ -106,7 +124,7 @@ impl Confidence {
 pub enum GroomRule {
     /// A verdict line is not one JSON object.
     VerdictRecord,
-    /// A verdict record is not schema 1.
+    /// A verdict record is not schema 2.
     SchemaVersion,
     /// A verdict record carries a key the record does not have.
     UnknownKey,
@@ -116,7 +134,8 @@ pub enum GroomRule {
     InvalidValue,
     /// A verdict's evidence is empty.
     EvidenceRequired,
-    /// A closing verdict names no deciding commit, or another verdict names one.
+    /// A `fixed`, `obsolete` or `regressed` verdict names no deciding commit, or another verdict
+    /// names one.
     DecidingCommit,
     /// A verdict names a duplicate and no root cause.
     RootCauseRequired,
@@ -126,6 +145,36 @@ pub enum GroomRule {
     DuplicateOfUnknown,
     /// A verdict names a duplicate on another board, in its board group or another.
     DuplicateAcrossBoards,
+    /// A verdict names a duplicate of another kind.
+    DuplicateCrossKind,
+    /// A verdict names a duplicate of a `same` kind whose listed fields differ from its own.
+    DuplicateFieldsDiffer,
+    /// A verdict's `caused_by` names a relation not configured, or one whose kinds are not the
+    /// ticket's and its cause's, or a cause that is no open ticket of its shard's snapshot.
+    CauseRelation,
+    /// A verdict's `caused_by` names a relation whose edges are derived from fields.
+    CauseDerived,
+    /// A verdict's `caused_by` names a `store: parent` relation joining two boards.
+    CauseAcrossSources,
+    /// A verdict's `caused_by` names a cause of another board group.
+    CauseAcrossGroups,
+    /// A verdict names both a cause and a duplicate.
+    CauseAndDuplicate,
+    /// A verdict's `caused_by` gives a second cause under a `many-to-one` relation.
+    CauseAlreadySet,
+    /// A verdict carries `new_evidence` and is not `keep`.
+    NewEvidenceKeepOnly,
+    /// A verdict decides what the ticket's fix check decides: `fixed` or `regressed`.
+    FixCheckDecides,
+    /// A verdict closes as `obsolete` a ticket its fix check answered `not_fixed`.
+    FixCheckNotFixed,
+    /// A `regressed` verdict on a ticket that is not a reopen candidate, or a reopen candidate
+    /// given a verdict other than `regressed` or `keep`.
+    ReopenNotCandidate,
+    /// A `regressed` verdict on a candidate whose groom record does not show grooming closed it.
+    ReopenNotGroomed,
+    /// A `regressed` verdict short of `high` confidence.
+    ReopenBelowBar,
     /// A verdict names a ticket its shard does not list.
     UnknownTicket,
     /// A shard's ticket has no verdict.
@@ -150,7 +199,7 @@ pub enum GroomRule {
 
 impl GroomRule {
     /// Every rule, in the order `README.md` states them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 35] = [
         Self::VerdictRecord,
         Self::SchemaVersion,
         Self::UnknownKey,
@@ -162,6 +211,20 @@ impl GroomRule {
         Self::DuplicateOfSelf,
         Self::DuplicateOfUnknown,
         Self::DuplicateAcrossBoards,
+        Self::DuplicateCrossKind,
+        Self::DuplicateFieldsDiffer,
+        Self::CauseRelation,
+        Self::CauseDerived,
+        Self::CauseAcrossSources,
+        Self::CauseAcrossGroups,
+        Self::CauseAndDuplicate,
+        Self::CauseAlreadySet,
+        Self::NewEvidenceKeepOnly,
+        Self::FixCheckDecides,
+        Self::FixCheckNotFixed,
+        Self::ReopenNotCandidate,
+        Self::ReopenNotGroomed,
+        Self::ReopenBelowBar,
         Self::UnknownTicket,
         Self::MissingVerdict,
         Self::DuplicateVerdict,
@@ -189,6 +252,20 @@ impl GroomRule {
             Self::DuplicateOfSelf => "duplicate-of-self",
             Self::DuplicateOfUnknown => "duplicate-of-unknown",
             Self::DuplicateAcrossBoards => "duplicate-across-boards",
+            Self::DuplicateCrossKind => "duplicate-cross-kind",
+            Self::DuplicateFieldsDiffer => "duplicate-fields-differ",
+            Self::CauseRelation => "cause-relation",
+            Self::CauseDerived => "cause-derived",
+            Self::CauseAcrossSources => "cause-across-sources",
+            Self::CauseAcrossGroups => "cause-across-groups",
+            Self::CauseAndDuplicate => "cause-and-duplicate",
+            Self::CauseAlreadySet => "cause-already-set",
+            Self::NewEvidenceKeepOnly => "new-evidence-keep-only",
+            Self::FixCheckDecides => "fix-check-decides",
+            Self::FixCheckNotFixed => "fix-check-not-fixed",
+            Self::ReopenNotCandidate => "reopen-not-candidate",
+            Self::ReopenNotGroomed => "reopen-not-groomed",
+            Self::ReopenBelowBar => "reopen-below-bar",
             Self::UnknownTicket => "unknown-ticket",
             Self::MissingVerdict => "missing-verdict",
             Self::DuplicateVerdict => "duplicate-verdict",
@@ -313,10 +390,21 @@ impl GroomRecord {
     }
 }
 
+/// The ticket a verdict names as its ticket's cause, and the relation joining them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausedBy {
+    /// The cause, a ticket id of the shard's snapshot.
+    pub ticket: String,
+    /// The configured relation the edge is of: its `from` the ticket's kind, its `to` the
+    /// cause's.
+    pub relation: String,
+}
+
 /// One verdict record, as a verifying agent writes it on one line of `verdicts.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerdictRecord {
-    /// [`SCHEMA_VERSION`].
+    /// [`VERDICT_SCHEMA_VERSION`].
     pub schema_version: u64,
     /// The ticket, as prepare listed it.
     pub ticket: String,
@@ -326,8 +414,8 @@ pub struct VerdictRecord {
     pub confidence: Confidence,
     /// What the verdict rests on.
     pub evidence: String,
-    /// The default-branch commit that fixed or obsoleted it, 40 hex; `None` for `keep` and
-    /// `unresolved`.
+    /// The default-branch commit that fixed, obsoleted or broke again it, 40 hex; `None` for
+    /// `keep` and `unresolved`.
     pub deciding_commit: Option<String>,
     /// The repository-relative paths the verdict rests on.
     pub evidence_paths: Vec<String>,
@@ -337,13 +425,17 @@ pub struct VerdictRecord {
     pub root_cause: Option<String>,
     /// The repository owning the seam, `host/owner/name`.
     pub seam_repository: Option<String>,
+    /// The ticket that causes it, and the relation, or `None`.
+    pub caused_by: Option<CausedBy>,
+    /// New evidence a `keep` posts on its ticket once, or `None`.
+    pub new_evidence: Option<String>,
 }
 
 /// One rule a verdict record breaks, and what is wrong.
 pub type Broken = (GroomRule, String);
 
 /// The keys a verdict record holds, every one required.
-pub const VERDICT_KEYS: [&str; 10] = [
+pub const VERDICT_KEYS: [&str; 12] = [
     "schema_version",
     "ticket",
     "verdict",
@@ -354,6 +446,8 @@ pub const VERDICT_KEYS: [&str; 10] = [
     "duplicate_of",
     "root_cause",
     "seam_repository",
+    "caused_by",
+    "new_evidence",
 ];
 
 /// Whether `text` is a full 40-hex commit id.
@@ -462,12 +556,12 @@ impl VerdictRecord {
             }
         }
         if let Some(schema) = map.get("schema_version")
-            && (schema.as_u64() != Some(SCHEMA_VERSION) || schema.is_f64())
+            && (schema.as_u64() != Some(VERDICT_SCHEMA_VERSION) || schema.is_f64())
         {
             broken.push((
                 GroomRule::SchemaVersion,
                 format!(
-                    "the verdict record is schema {schema}, and this reads schema {SCHEMA_VERSION}"
+                    "the verdict record is schema {schema}, and this reads schema {VERDICT_SCHEMA_VERSION}"
                 ),
             ));
         }
@@ -539,6 +633,36 @@ impl VerdictRecord {
                 format!("`seam_repository` is {value}, not `host/owner/name` or null"),
             ));
         }
+        if let Some(caused) = map.get("caused_by")
+            && !caused.is_null()
+        {
+            let line = |key: &str| {
+                caused
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|word| !word.trim().is_empty() && !word.contains('\n'))
+            };
+            let valid = caused
+                .as_object()
+                .is_some_and(|object| object.len() == 2 && line("ticket") && line("relation"));
+            if !valid {
+                broken.push((
+                    GroomRule::InvalidValue,
+                    format!(
+                        "`caused_by` is {caused}, not {{\"ticket\": <a ticket id>, \"relation\": <a relation name>}} or null"
+                    ),
+                ));
+            }
+        }
+        if let Some((value, word)) = text("new_evidence")
+            && !value.is_null()
+            && !word.is_some_and(|word| !word.trim().is_empty())
+        {
+            broken.push((
+                GroomRule::InvalidValue,
+                format!("`new_evidence` is {value}, not non-empty text or null"),
+            ));
+        }
     }
 
     /// Every rule between the record's fields it breaks.
@@ -552,7 +676,7 @@ impl VerdictRecord {
                 ),
             ));
         }
-        match (self.verdict.closes(), &self.deciding_commit) {
+        match (self.verdict.names_commit(), &self.deciding_commit) {
             (true, None) => broken.push((
                 GroomRule::DecidingCommit,
                 format!(
@@ -590,6 +714,35 @@ impl VerdictRecord {
                 GroomRule::DuplicateOfSelf,
                 "`duplicate_of` names the ticket itself".to_owned(),
             ));
+        }
+        if self.verdict == GroomVerdict::Regressed && self.confidence != Confidence::High {
+            broken.push((
+                GroomRule::ReopenBelowBar,
+                "a `regressed` verdict reopens a ticket grooming closed, which only `high` confidence does: raise the evidence to `high`, or answer `keep`".to_owned(),
+            ));
+        }
+        if self.new_evidence.is_some() && self.verdict != GroomVerdict::Keep {
+            broken.push((
+                GroomRule::NewEvidenceKeepOnly,
+                format!(
+                    "a `{}` verdict carries `new_evidence`, which only a `keep` posts: write `null`",
+                    self.verdict.as_str()
+                ),
+            ));
+        }
+        if let Some(caused) = &self.caused_by {
+            if caused.ticket == self.ticket {
+                broken.push((
+                    GroomRule::CauseRelation,
+                    "`caused_by` names the ticket itself".to_owned(),
+                ));
+            }
+            if self.duplicate_of.is_some() {
+                broken.push((
+                    GroomRule::CauseAndDuplicate,
+                    "a verdict names its ticket's cause in `caused_by` or the ticket it duplicates in `duplicate_of`, never both: a duplicate is folded into its survivor, and a symptom is linked to its cause and kept".to_owned(),
+                ));
+            }
         }
     }
 }
@@ -652,6 +805,51 @@ pub struct SelectedTicket {
     pub overlap_comments: Vec<OverlapComment>,
     /// Why it was selected.
     pub reasons: Vec<String>,
+    /// Its kind: its follow-up record's `kind`, else `default_kind`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// Where a person opens it. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Whether its kind declares a fix check, which prepare ran for it once and recorded in
+    /// `fix-checks.jsonl`. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_check: bool,
+    /// For a closed ticket the selection hook named: what prepare read of it as a reopen
+    /// candidate. Omitted for an open ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen: Option<ReopenCandidate>,
+    /// Each edge of a relation an agent decides it holds to another ticket as that edge's
+    /// `from`, as prepare's relations read found it. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<HeldEdge>,
+    /// The digest of the new evidence of each grooming comment on it whose marker carries one,
+    /// as prepare's comment read found it. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_posted: Vec<String>,
+}
+
+/// What prepare read of a closed ticket the selection hook named: a reopen candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenCandidate {
+    /// Its `groom` record, `None` when it holds none this reads.
+    pub record: Option<GroomRecord>,
+    /// Whether that record shows grooming closed it: a `fixed` or `obsolete` record at the
+    /// status category that verdict closes to.
+    pub groomed: bool,
+    /// What a person did to it since grooming closed it, as prepare read it, or `None`.
+    pub person_acted: Option<String>,
+}
+
+/// One edge a ticket holds as its `from`, of a relation an agent decides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldEdge {
+    /// The relation's name.
+    pub relation: String,
+    /// The other end, qualified.
+    pub to: String,
 }
 
 /// One shard of a batch.
@@ -717,6 +915,13 @@ pub struct SnapshotTicket {
     pub created_at: Option<String>,
     /// Its content.
     pub content: String,
+    /// Its kind: its follow-up record's `kind`, else `default_kind`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// Its follow-up record's declared fields, which a `same` kind's duplicates are compared
+    /// by. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
 }
 
 /// A grooming batch, as `groom prepare` wrote it: `batch.json`.
@@ -773,6 +978,32 @@ pub struct PlanEntry {
     pub root_cause: Option<String>,
     /// Why a person, not this pass, decides what its verdict asks, when it is left to one.
     pub left_for_person: Option<String>,
+    /// Whether its ticket's fix check, not an agent, decided its close or reopen: its outcome
+    /// is the one `fix-checks.jsonl` records. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fix_check: bool,
+    /// Whether it is a closed ticket the selection hook named, a reopen candidate. Omitted when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidate: bool,
+    /// New evidence its `keep` posts once. Omitted when none, or when the ticket already holds
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_evidence: Option<String>,
+}
+
+/// One edge a plan writes: a ticket's cause, by the relation an agent named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanEdge {
+    /// The ticket, the edge's `from`.
+    pub ticket: String,
+    /// Its cause, the edge's `to`.
+    pub cause: String,
+    /// The relation.
+    pub relation: String,
+    /// How the store holds it.
+    pub store: super::receipts::EdgeStore,
 }
 
 /// The rule of the survivor order that chose a cluster's survivor over the runner-up.
@@ -819,6 +1050,12 @@ pub struct GroomPlan {
     pub kept: Vec<PlanEntry>,
     /// Each ticket whose verdict is `unresolved`, kept and listed for the report.
     pub unresolved: Vec<PlanEntry>,
+    /// Each closed ticket reopened as `regressed`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopened: Vec<PlanEntry>,
+    /// Each edge written from a ticket to its cause. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<PlanEdge>,
 }
 
 /// A plan as the batch holds it.
@@ -912,6 +1149,9 @@ pub enum PublishAction {
     Record,
     /// Write nothing: check left it for a person, or its record names no repository.
     Keep,
+    /// Move it back from the closed status grooming left it at to the `proposal` role's status,
+    /// writing its `regressed` record, when its status read still admits it.
+    Reopen,
 }
 
 /// Where one ticket of a publish stands, as its receipt holds it.
@@ -930,6 +1170,8 @@ pub enum PublishOutcome {
     LeftForPerson,
     /// The destination refused its write; a later publish sends it again.
     Failed,
+    /// Its reopen landed with its record.
+    Reopened,
 }
 
 /// A grooming comment publish posted, as its answer said it landed.
@@ -973,6 +1215,27 @@ pub struct TicketReceipt {
     pub reason: Option<String>,
     /// Its evidence comment, once posted.
     pub comment: Option<PostedComment>,
+    /// For a close or reopen its fix check decided, that check's answer as `fix-checks.jsonl`
+    /// recorded it. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_check: Option<FixCheckRecord>,
+    /// For a reopen, the `groom` record grooming closed it with, as prepare read it. Omitted
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<GroomRecord>,
+    /// Its kind, as prepare read it. Omitted when empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
+/// One edge of a publish: what the plan asks, and what the store answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeReceipt {
+    /// The edge the plan writes.
+    pub edge: PlanEdge,
+    /// Its receipt, the verify loop's own; `None` until the store answered.
+    pub outcome: Option<super::receipts::RelateOutcome>,
 }
 
 /// One cluster's survivor in a publish.
@@ -1015,6 +1278,9 @@ pub struct GroomReceipts {
     pub tickets: Vec<TicketReceipt>,
     /// Every cluster's survivor.
     pub survivors: Vec<SurvivorReceipt>,
+    /// Every edge the plan writes. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<EdgeReceipt>,
 }
 
 /// One way a ticket read back differs from what publish's receipts say landed.
@@ -1095,8 +1361,12 @@ pub struct GroomReport {
     pub outcomes: Vec<ReportedTicket>,
     /// Every cluster's survivor, with the closed duplicates its comment names.
     pub survivors: Vec<SurvivorReceipt>,
-    /// Every ticket with a closing or duplicate verdict left open, for a person to decide.
+    /// Every ticket with a closing or duplicate verdict left open, or a reopen left closed,
+    /// for a person to decide.
     pub left_for_person: Vec<LeftForPerson>,
+    /// Every edge the plan wrote, with its receipt. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<EdgeReceipt>,
 }
 
 /// The schema of the selection hook's stdin and stdout.
@@ -1216,4 +1486,170 @@ impl SelectionAnswer {
         text.push('\n');
         text
     }
+}
+
+/// The schema of a kind's fix check's stdin and stdout, and of a `fix-checks.jsonl` line.
+pub const FIX_CHECK_SCHEMA_VERSION: u64 = 1;
+
+/// What a kind's fix check answers of one ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixOutcome {
+    /// The ticket is fixed on the default branch.
+    Fixed,
+    /// It is not.
+    NotFixed,
+    /// The check cannot tell, or did not answer: it changes nothing.
+    CannotTell,
+}
+
+impl FixOutcome {
+    /// The outcome as the documents spell it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::NotFixed => "not_fixed",
+            Self::CannotTell => "cannot_tell",
+        }
+    }
+}
+
+/// What `groom prepare` hands a kind's `fix_check` command on stdin, once per ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixCheckRequest {
+    /// [`FIX_CHECK_SCHEMA_VERSION`].
+    pub schema_version: u64,
+    /// The batch being prepared.
+    pub batch: String,
+    /// The ticket, qualified.
+    pub ticket: String,
+    /// Its kind.
+    pub kind: String,
+    /// The repository it is checked in, `host/owner/name`.
+    pub repository: String,
+    /// The default-branch commit prepare fetched of it, 40 hex.
+    pub commit: String,
+    /// The repository's clone, checked out nowhere: the path prepare fetched it into.
+    pub clone: String,
+}
+
+impl FixCheckRequest {
+    /// The format's name, as an error names it.
+    pub const FORMAT: &'static str = "fix check request";
+
+    /// Read a request.
+    ///
+    /// # Errors
+    ///
+    /// A request of another schema, or not of the shape.
+    pub fn parse(text: &str) -> Result<Self, FormatError> {
+        parse_schema(text, Self::FORMAT, FIX_CHECK_SCHEMA_VERSION)
+    }
+
+    /// The request as the command's stdin carries it: compact JSON, ending in a newline.
+    #[must_use]
+    pub fn render(&self) -> String {
+        line(self)
+    }
+}
+
+/// What a kind's `fix_check` command prints on stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixCheckAnswer {
+    /// [`FIX_CHECK_SCHEMA_VERSION`].
+    pub schema_version: u64,
+    /// Whether the ticket is fixed on the default branch.
+    pub outcome: FixOutcome,
+    /// What the answer rests on: non-empty text.
+    pub evidence: String,
+}
+
+impl FixCheckAnswer {
+    /// The format's name, as an error names it.
+    pub const FORMAT: &'static str = "fix check answer";
+
+    /// Read an answer: schema [`FIX_CHECK_SCHEMA_VERSION`], its evidence non-empty.
+    ///
+    /// # Errors
+    ///
+    /// An answer of another schema, not of the shape, or with empty evidence.
+    pub fn parse(text: &str) -> Result<Self, FormatError> {
+        let answer: Self = parse_schema(text, Self::FORMAT, FIX_CHECK_SCHEMA_VERSION)?;
+        if answer.evidence.trim().is_empty() {
+            return Err(FormatError::Malformed {
+                format: Self::FORMAT,
+                message: "`evidence` is empty: the answer states what it rests on".to_owned(),
+            });
+        }
+        Ok(answer)
+    }
+
+    /// The answer as a command prints it: compact JSON, ending in a newline.
+    #[must_use]
+    pub fn render(&self) -> String {
+        line(self)
+    }
+}
+
+/// One fix check's answer as prepare recorded it: one line of `groom/<batch>/fix-checks.jsonl`,
+/// the only place `groom check`, `plan.md` and `groom publish` read an outcome from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixCheckRecord {
+    /// [`FIX_CHECK_SCHEMA_VERSION`].
+    pub schema_version: u64,
+    /// The ticket, qualified.
+    pub ticket: String,
+    /// The repository it was checked in.
+    pub repository: String,
+    /// The default-branch commit it was checked at.
+    pub commit: String,
+    /// The outcome: the command's, or `cannot_tell` where it failed or did not answer.
+    pub outcome: FixOutcome,
+    /// What the outcome rests on: the command's evidence, or what failed.
+    pub evidence: String,
+    /// When prepare recorded it, RFC 3339.
+    pub checked_at: String,
+}
+
+impl FixCheckRecord {
+    /// The format's name, as an error names it.
+    pub const FORMAT: &'static str = "fix check record";
+
+    /// Read every line of a `fix-checks.jsonl`.
+    ///
+    /// # Errors
+    ///
+    /// A line of another schema, or not of the shape.
+    pub fn parse_lines(text: &str) -> Result<Vec<Self>, FormatError> {
+        text.lines()
+            .filter(|one| !one.trim().is_empty())
+            .map(|one| parse_schema(one, Self::FORMAT, FIX_CHECK_SCHEMA_VERSION))
+            .collect()
+    }
+
+    /// The record as one line of `fix-checks.jsonl`: compact JSON, ending in a newline.
+    #[must_use]
+    pub fn render(&self) -> String {
+        line(self)
+    }
+}
+
+/// `record` as compact JSON ending in a newline.
+fn line<T: Serialize>(record: &T) -> String {
+    let mut text = serde_json::to_string(record).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// The digest a kept ticket's new evidence is known by: `sha256:<hex>` over its text, leading
+/// and trailing whitespace ignored. Its grooming comment's marker carries it.
+#[must_use]
+pub fn evidence_digest(evidence: &str) -> String {
+    let hash = Sha256::digest(evidence.trim().as_bytes());
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("sha256:{hex}")
 }

@@ -416,6 +416,7 @@ fn render(
                     verdict: Some(verdict),
                 }),
                 groom: None,
+                evidence: None,
             }
             .render(namespace)
         };

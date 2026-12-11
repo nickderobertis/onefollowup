@@ -113,6 +113,16 @@ cases:
     key: 'kinds[0].duplicates.same'
     message: 'does not declare'
   - document: |
+      kinds: [{name: k, description: K, fix_check: {command: []}}]
+      default_kind: k
+    key: 'kinds[0].fix_check.command'
+    message: 'is an empty argv'
+  - document: |
+      kinds: [{name: k, description: K, fix_check: {run: [check]}}]
+      default_kind: k
+    key: 'kinds[0].fix_check.run'
+    message: 'unknown field'
+  - document: |
       kinds: [{name: k, description: K, priority: {model: guess}}]
       default_kind: k
     key: 'kinds[0].priority'

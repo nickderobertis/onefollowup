@@ -265,18 +265,16 @@ fn refused(world: &World, runner: &dyn Runner, problem: &str) {
     assert_eq!(batches(world), before, "no batch written");
 }
 
-/// A hook naming a closed ticket or one no board holds, exiting non-zero, or printing another
-/// document refuses the pass with no batch written; corrected, the pass goes on.
+/// A hook naming a ticket no board holds, exiting non-zero, or printing another document
+/// refuses the pass with no batch written; corrected, the pass goes on.
 pub fn a_hook_that_fails_or_misnames_refuses_the_pass(runner: &dyn Runner) {
     let world = recorded(HOOKED);
+    // A closed ticket of its own group is a reopen candidate (the reopen journey), and one no
+    // board holds is refused once prepare's batched read finds nothing.
     for (answered, problem) in [
         (
-            json!({"schema_version": 1, "selected": [{"ticket": "followups:old", "reason": "it regressed"}]}),
-            "named `followups:old`, which is not a groomable open ticket",
-        ),
-        (
             json!({"schema_version": 1, "selected": [{"ticket": "followups:nowhere", "reason": "it regressed"}]}),
-            "named `followups:nowhere`",
+            "named `followups:nowhere`, which is not a groomable open ticket of the board group `shared` it was run for, nor a closed ticket of it grooming may reopen: the store holds no such ticket",
         ),
         (
             json!({"schema_version": 2, "selected": []}),

@@ -55,7 +55,7 @@ fn verdict(
     seam: Option<&str>,
 ) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "ticket": t(ticket),
         "verdict": verdict,
         "confidence": confidence,
@@ -65,6 +65,8 @@ fn verdict(
         "duplicate_of": duplicate_of.map(t),
         "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
         "seam_repository": seam,
+        "caused_by": null,
+        "new_evidence": null,
     })
 }
 
@@ -660,15 +662,18 @@ const PLAN_MEMBERS: [&str; 6] = [
     "folds",
     "selected",
 ];
-const COUNTS: [&str; 6] = [
+const COUNTS: [&str; 9] = [
     "close",
     "fold",
     "left_for_person",
     "unresolved",
     "kept",
     "selected",
+    "reopen",
+    "link",
+    "new_evidence",
 ];
-const ENTRY_MEMBERS: [&str; 15] = [
+const ENTRY_MEMBERS: [&str; 19] = [
     "ticket",
     "title",
     "url",
@@ -684,6 +689,10 @@ const ENTRY_MEMBERS: [&str; 15] = [
     "reason",
     "survivor",
     "reasons",
+    "kind",
+    "new_evidence",
+    "decided_by_fix_check",
+    "fix_check",
 ];
 
 /// A `groom.plan_template` path printing `plan` as JSON renders every member README.md
@@ -710,8 +719,16 @@ fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
             "README.md documents `{name}`: {paragraph}"
         );
     };
-    let lists = ["closes", "folds", "left_for_person", "unresolved"];
+    let lists = [
+        "closes",
+        "folds",
+        "left_for_person",
+        "unresolved",
+        "reopens",
+        "new_evidence",
+    ];
     let mut top: Vec<&str> = PLAN_MEMBERS.to_vec();
+    top.push("links");
     top.extend(lists);
     let mut held: Vec<&str> = plan
         .as_object()
@@ -723,8 +740,16 @@ fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
     top.sort_unstable();
     top.dedup();
     assert_eq!(held, top, "every member of `plan`");
-    for name in PLAN_MEMBERS.iter().chain(&lists).chain(&COUNTS) {
+    for name in PLAN_MEMBERS
+        .iter()
+        .chain(&lists)
+        .chain(&COUNTS)
+        .chain(&["links"])
+    {
         documented(name);
+    }
+    for member in ["ticket", "cause", "relation", "store"] {
+        documented(member);
     }
     for count in COUNTS {
         assert!(plan["counts"][count].is_u64(), "counts.{count}: {plan:#}");
@@ -811,10 +836,10 @@ pub fn malformed_verdict_records_are_refused_by_rule(runner: &dyn Runner) {
             with("o1", "deciding_commit", Some(json!("abc123"))),
         ),
         (
-            "another schema",
+            "a schema-1 line",
             "o9",
             "schema-version",
-            with("o9", "schema_version", Some(json!(2))),
+            with("o9", "schema_version", Some(json!(1))),
         ),
         (
             "an unknown key",

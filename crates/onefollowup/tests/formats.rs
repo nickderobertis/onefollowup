@@ -365,6 +365,7 @@ fn comment_markers_round_trip() {
                 root_cause: root_cause.to_owned(),
                 reply: None,
                 groom: None,
+                evidence: None,
             },
         ),
         evidence_text
@@ -400,6 +401,7 @@ fn comment_markers_round_trip() {
                     root_cause: root_cause.to_owned(),
                     reply: Some(to.clone()),
                     groom: None,
+                    evidence: None,
                 },
             ),
             fixture(&format!("comment-markers/{path}")),
@@ -426,6 +428,7 @@ fn comment_markers_round_trip() {
             root_cause: root_cause.to_owned(),
             reply: None,
             groom: None,
+            evidence: None,
         }
         .render(NAMESPACE)
     );
@@ -779,6 +782,7 @@ fn an_outbox_written_by_the_library_round_trips() {
         root_cause: "export-dialog-drops-unicode".to_owned(),
         reply: None,
         groom: None,
+        evidence: None,
     };
     let body = shipped(
         "comment-evidence.md.j2",

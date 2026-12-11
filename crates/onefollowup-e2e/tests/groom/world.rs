@@ -596,7 +596,7 @@ pub fn verdict(
     duplicate_of: Option<&str>,
 ) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "ticket": World::qualified(id),
         "verdict": verdict,
         "confidence": confidence,
@@ -606,6 +606,8 @@ pub fn verdict(
         "duplicate_of": duplicate_of.map(World::qualified),
         "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
         "seam_repository": null,
+        "caused_by": null,
+        "new_evidence": null,
     })
 }
 
@@ -618,7 +620,7 @@ pub fn verdict_on(
     duplicate_of: Option<&str>,
 ) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "ticket": item,
         "verdict": verdict,
         "confidence": "high",
@@ -628,6 +630,8 @@ pub fn verdict_on(
         "duplicate_of": duplicate_of,
         "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
         "seam_repository": null,
+        "caused_by": null,
+        "new_evidence": null,
     })
 }
 

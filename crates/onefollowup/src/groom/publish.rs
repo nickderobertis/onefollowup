@@ -39,19 +39,25 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_MARKDOWN, PLAN_RECORD, batch_id, git};
+use super::{
+    BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_MARKDOWN, PLAN_RECORD, batch_id, fix_check, git,
+    reopen,
+};
 use crate::api::{GroomPublishArgs, GroomPublished};
 use crate::boards::source_of;
 use crate::config::{Settings, StatusRole};
 use crate::error::Error;
 use crate::formats::groom::{
-    BATCH_SCHEMA_VERSION, Confidence, GroomBatch, GroomReceipts, GroomRecord, GroomReport,
-    GroomVerdict, HeldStatus, LeftForPerson, Mismatch, PlanEntry, PlanRecord, PostedComment,
-    Protection, PublishAction, PublishOutcome, ReportedTicket, SCHEMA_VERSION, SnapshotTicket,
-    SurvivorReceipt, TicketReceipt, is_commit, parse, parse_schema, record_key, render,
+    BATCH_SCHEMA_VERSION, Confidence, EdgeReceipt, GroomBatch, GroomReceipts, GroomRecord,
+    GroomReport, GroomVerdict, HeldStatus, LeftForPerson, Mismatch, PlanEntry, PlanRecord,
+    PostedComment, Protection, PublishAction, PublishOutcome, ReportedTicket, SCHEMA_VERSION,
+    SnapshotTicket, SurvivorReceipt, TicketReceipt, evidence_digest, is_commit, parse,
+    parse_schema, record_key, render,
 };
 use crate::formats::markers::{CommentMarker, GroomMark};
-use crate::store::{CommentPost, HeldUpdate, ReadItem, Store, StoreItem};
+use crate::formats::receipts::{EdgeAction, EdgeStore, RelateOutcome};
+use crate::store::{CommentPost, EdgeWrite, HeldUpdate, ReadItem, Store, StoreItem};
+use crate::verify::publish::edge_receipt;
 use crate::verify::template::{self, Located};
 use crate::work;
 
@@ -62,13 +68,15 @@ pub const REPORT: &str = "report.md";
 /// A batch's report, as a record.
 pub const REPORT_RECORD: &str = "report.json";
 
-/// The files a published batch keeps: what a re-run reads, and its reports.
-const KEPT: [&str; 5] = [
+/// The files a published batch keeps: what a re-run reads, its reports, and the fix checks'
+/// answers its plan rests on.
+const KEPT: [&str; 6] = [
     PLAN_RECORD,
     PLAN_MARKDOWN,
     RECEIPTS_RECORD,
     REPORT,
     REPORT_RECORD,
+    fix_check::FIX_CHECKS,
 ];
 
 fn held(item: &StoreItem) -> HeldStatus {
@@ -103,15 +111,24 @@ fn first_receipts(
         .flat_map(|snapshot| &snapshot.tickets)
         .map(|ticket| (ticket.ticket.as_str(), ticket))
         .collect();
-    // Check plans only tickets of the snapshot; one it does not hold is refused here.
+    // Check plans only tickets of the snapshot, or tickets it selected that no agent was asked
+    // about; one it holds neither way is refused here.
     let describe = |ticket: &str| -> Result<(String, Option<String>, HeldStatus), Error> {
-        let one = listed.get(ticket).ok_or_else(|| {
-            Error::Failed(format!(
-                "{ticket} is planned and in none of the batch's snapshots; next: prepare and check the batch again"
-            ))
-        })?;
+        if let Some(one) = listed.get(ticket) {
+            return Ok((one.title.clone(), one.url.clone(), one.status.clone()));
+        }
+        let one = batch
+            .selected
+            .iter()
+            .find(|one| one.ticket == ticket)
+            .ok_or_else(|| {
+                Error::Failed(format!(
+                    "{ticket} is planned and in none of the batch's snapshots; next: prepare and check the batch again"
+                ))
+            })?;
         Ok((one.title.clone(), one.url.clone(), one.status.clone()))
     };
+    let answers = fix_check::recorded(directory)?;
     let git = groom.git();
     let outdated = |entry: &PlanEntry| -> Result<bool, Error> {
         let fetched = batch.repositories.iter().find(|one| {
@@ -119,9 +136,11 @@ fn first_receipts(
                 && Some(&one.commit) == entry.commit.as_ref()
         });
         match (fetched, &entry.deciding_commit) {
-            // Only a full commit id reaches git, so a plan's value is never read as an option.
+            // Only a full commit id reaches git, so a plan's value is never read as an option. A
+            // fix check's close is never definitely outdated: it closes no Todo ticket.
             (Some(fetched), Some(commit))
                 if entry.verdict.closes()
+                    && !entry.fix_check
                     && entry.confidence == Confidence::High
                     && is_commit(commit) =>
             {
@@ -160,8 +179,15 @@ fn first_receipts(
                 .iter()
                 .map(|entry| (PublishAction::Fold, entry)),
         )
+        .chain(
+            plan.plan
+                .reopened
+                .iter()
+                .map(|entry| (PublishAction::Reopen, entry)),
+        )
         .chain(plan.plan.kept.iter().map(|entry| {
-            let action = if entry.left_for_person.is_some() {
+            // A closed ticket grooming leaves closed is written nothing.
+            let action = if entry.left_for_person.is_some() || entry.candidate {
                 PublishAction::Keep
             } else {
                 PublishAction::Record
@@ -182,12 +208,37 @@ fn first_receipts(
         };
         let (outcome, reason) = match (action, &entry.left_for_person) {
             (PublishAction::Keep, Some(why)) => (PublishOutcome::LeftForPerson, Some(why.clone())),
+            (PublishAction::Keep, None) if entry.candidate => (
+                PublishOutcome::Kept,
+                Some(
+                    "it is a closed ticket the selection hook named, which grooming leaves closed"
+                        .to_owned(),
+                ),
+            ),
             (PublishAction::Keep, None) => (
                 PublishOutcome::Kept,
                 Some("its plan entry names no repository and commit to record".to_owned()),
             ),
             _ => (PublishOutcome::Pending, None),
         };
+        let fix_check = if entry.fix_check && action != PublishAction::Keep {
+            Some(answers.get(&entry.ticket).cloned().ok_or_else(|| {
+                Error::Failed(format!(
+                    "{} is planned on its fix check, and {} records no answer for it; next: prepare and check the batch again",
+                    entry.ticket,
+                    fix_check::FIX_CHECKS
+                ))
+            })?)
+        } else {
+            None
+        };
+        let closed = batch
+            .selected
+            .iter()
+            .find(|one| one.ticket == entry.ticket)
+            .and_then(|one| one.reopen.as_ref())
+            .and_then(|candidate| candidate.record.clone())
+            .filter(|_| action == PublishAction::Reopen);
         tickets.push(TicketReceipt {
             ticket: entry.ticket.clone(),
             title,
@@ -201,6 +252,14 @@ fn first_receipts(
             found: None,
             reason,
             comment: None,
+            fix_check,
+            closed,
+            kind: batch
+                .selected
+                .iter()
+                .find(|one| one.ticket == entry.ticket)
+                .map(|one| one.kind.clone())
+                .unwrap_or_default(),
         });
     }
     let survivors = plan
@@ -228,6 +287,15 @@ fn first_receipts(
         namespace: batch.namespace,
         tickets,
         survivors,
+        edges: plan
+            .plan
+            .edges
+            .iter()
+            .map(|edge| EdgeReceipt {
+                edge: edge.clone(),
+                outcome: None,
+            })
+            .collect(),
     })
 }
 
@@ -253,18 +321,33 @@ fn by_board<'a>(items: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<usize>
     boards
 }
 
-/// Whether `ticket` is a close or fold no receipt confirms.
+/// Whether `ticket` is a close, fold or reopen no receipt confirms.
 fn unconfirmed(ticket: &TicketReceipt) -> bool {
-    matches!(ticket.action, PublishAction::Close | PublishAction::Fold)
-        && matches!(
-            ticket.outcome,
-            PublishOutcome::Pending | PublishOutcome::Failed
-        )
+    matches!(
+        ticket.action,
+        PublishAction::Close | PublishAction::Fold | PublishAction::Reopen
+    ) && matches!(
+        ticket.outcome,
+        PublishOutcome::Pending | PublishOutcome::Failed
+    )
 }
 
-/// Whether `ticket` is owed its evidence comment.
+/// Whether `ticket` is owed its comment: its evidence once closed, its reopen comment once
+/// reopened, or its new evidence once recorded.
 fn owed_evidence(ticket: &TicketReceipt) -> bool {
-    ticket.outcome == PublishOutcome::Closed && ticket.comment.is_none()
+    ticket.comment.is_none()
+        && match ticket.outcome {
+            PublishOutcome::Closed | PublishOutcome::Reopened => true,
+            PublishOutcome::Recorded => ticket.entry.new_evidence.is_some(),
+            _ => false,
+        }
+}
+
+/// Whether `edge` is owed its write: never answered, or refused.
+fn owed_edge(edge: &EdgeReceipt) -> bool {
+    edge.outcome
+        .as_ref()
+        .is_none_or(|outcome| outcome.action == EdgeAction::Failed)
 }
 
 /// The grooming mark and batch of `body`'s marker line, when it is a grooming comment's.
@@ -290,8 +373,54 @@ impl Publishing<'_> {
         let statuses = &self.groom.config.statuses;
         match (ticket.action, ticket.entry.verdict) {
             (PublishAction::Fold, _) => "cancelled".to_owned(),
+            (PublishAction::Reopen, _) => statuses.proposal.category.clone(),
             (_, GroomVerdict::Fixed) => statuses.done.category.clone(),
             _ => statuses.cancelled.category.clone(),
+        }
+    }
+
+    /// Whether the status read `found`, with its `comments`, still admits `ticket`'s reopen:
+    /// it stands where grooming closed it, holding the record grooming closed it with, and no
+    /// person acted on it since; why not when it does not.
+    fn admits_reopen(&self, ticket: &TicketReceipt, read: &ReadItem) -> Result<(), String> {
+        let Some(found) = read.item.as_ref() else {
+            return Err("publish's status read found no such ticket".to_owned());
+        };
+        let key = record_key(&self.receipts.namespace);
+        let held = found.metadata.get(&key);
+        if ticket
+            .record
+            .as_ref()
+            .is_some_and(|record| held == Some(&record.to_value()))
+            && found.status.category == self.target(ticket)
+        {
+            return Ok(());
+        }
+        let Some(closed) = ticket.closed.as_ref() else {
+            return Err("its plan names no record grooming closed it with".to_owned());
+        };
+        if held != Some(&closed.to_value()) {
+            return Err(format!(
+                "{}: its groom record changed since grooming closed it in {}",
+                reopen::PERSON_ACTED,
+                closed.batch
+            ));
+        }
+        if found.status.category != ticket.listed.category
+            || found.status.name != ticket.listed.name
+        {
+            return Err(format!(
+                "{}: publish's status read found it `{}` ({}), not the `{}` grooming closed it to",
+                reopen::PERSON_ACTED,
+                found.status.name,
+                found.status.category,
+                ticket.listed.name
+            ));
+        }
+        let comments = read.comments.as_deref().unwrap_or_default();
+        match reopen::person_acted(self.groom, found, closed, comments) {
+            Some(acted) => Err(acted),
+            None => Ok(()),
         }
     }
 
@@ -433,8 +562,19 @@ impl Publishing<'_> {
             .iter()
             .filter(|one| one.comment.is_none())
             .count();
+        let edges = self
+            .receipts
+            .edges
+            .iter()
+            .filter(|one| owed_edge(one))
+            .count();
         // A batch whose every write and comment is receipted sends nothing.
-        if closes == 0 && records == 0 && owed == 0 && self.owed_survivors().is_empty() {
+        if closes == 0
+            && records == 0
+            && owed == 0
+            && edges == 0
+            && self.owed_survivors().is_empty()
+        {
             return Ok(());
         }
         // Each board written is admitted before the one status read, with its own share.
@@ -452,16 +592,20 @@ impl Publishing<'_> {
         for ticket in &to_read {
             count(ticket, 1, 0, 0);
         }
+        let mut new_evidence = 0;
         for one in &self.receipts.tickets {
             let record =
                 one.action == PublishAction::Record && one.outcome != PublishOutcome::Recorded;
             let close = unconfirmed(one);
+            // A record carrying new evidence is owed its comment once it lands.
+            let noted = record && one.entry.new_evidence.is_some();
+            new_evidence += usize::from(noted);
             if record || close || owed_evidence(one) {
                 count(
                     &one.ticket,
                     0,
                     usize::from(record || close),
-                    usize::from(close || owed_evidence(one)),
+                    usize::from(close || owed_evidence(one) || noted),
                 );
             }
         }
@@ -473,20 +617,30 @@ impl Publishing<'_> {
         {
             count(&one.ticket, 0, 0, 1);
         }
+        for one in self.receipts.edges.iter().filter(|one| owed_edge(one)) {
+            count(&one.edge.ticket, 0, 1, 0);
+        }
         debug_assert_eq!(
             boards.iter().map(|one| one.3).sum::<usize>(),
-            closes + owed + survivors
+            closes + owed + new_evidence + survivors
         );
         for (board, reads, updates, comments) in &boards {
             self.store.admit_batch(board, *reads, *updates, *comments)?;
         }
+        // A pass that plans a reopen reads its tickets' comments in the same status read, so a
+        // person's comment since grooming closed one leaves it to them.
+        let reopens = self
+            .receipts
+            .tickets
+            .iter()
+            .any(|one| one.action == PublishAction::Reopen && unconfirmed(one));
         let read: BTreeMap<String, ReadItem> = if to_read.is_empty() {
             BTreeMap::new()
         } else {
             to_read
                 .iter()
                 .cloned()
-                .zip(self.store.read(&to_read, rerun)?)
+                .zip(self.store.read(&to_read, rerun || reopens)?)
                 .collect()
         };
 
@@ -540,15 +694,18 @@ impl Publishing<'_> {
                 continue;
             }
             let found = read.get(&ticket.ticket).and_then(|one| one.item.as_ref());
-            let decided = match found {
-                None => Err(format!(
+            let decided = match (found, read.get(&ticket.ticket)) {
+                (Some(_), Some(one)) if ticket.action == PublishAction::Reopen => {
+                    self.admits_reopen(ticket, one)
+                }
+                (Some(item), _) => self.admits(ticket, item),
+                (None, _) => Err(format!(
                     "publish's status read found no such ticket{}",
                     read.get(&ticket.ticket)
                         .and_then(|one| one.error.as_deref())
                         .map(|why| format!(": {why}"))
                         .unwrap_or_default()
                 )),
-                Some(item) => self.admits(ticket, item),
             };
             let target = self.target(ticket);
             let ticket = &mut self.receipts.tickets[at];
@@ -596,19 +753,24 @@ impl Publishing<'_> {
                 let closes = ticket.action != PublishAction::Record;
                 match answer.outcome.as_str() {
                     "written" | "held" => {
-                        ticket.outcome = if closes {
-                            PublishOutcome::Closed
-                        } else {
-                            PublishOutcome::Recorded
+                        ticket.outcome = match ticket.action {
+                            PublishAction::Record => PublishOutcome::Recorded,
+                            PublishAction::Reopen => PublishOutcome::Reopened,
+                            _ => PublishOutcome::Closed,
                         };
                         ticket.reason = None;
                     }
                     "version-moved" if closes => {
                         ticket.outcome = PublishOutcome::LeftForPerson;
-                        ticket.reason = Some(
+                        ticket.reason = Some(if ticket.action == PublishAction::Reopen {
+                            format!(
+                                "{}: it changed after publish's status read, so its reopen was not written",
+                                reopen::PERSON_ACTED
+                            )
+                        } else {
                             "it changed after publish's status read, so its close was not written"
-                                .to_owned(),
-                        );
+                                .to_owned()
+                        });
                     }
                     _ => {
                         ticket.outcome = PublishOutcome::Failed;
@@ -625,6 +787,8 @@ impl Publishing<'_> {
                 self.receipts.tickets[at].comment = Some(comment);
             }
         }
+        self.save()?;
+        self.send_edges();
         self.save()?;
 
         let mut posts: Vec<CommentPost> = Vec::new();
@@ -684,11 +848,60 @@ impl Publishing<'_> {
         refused.map_or(Ok(()), Err)
     }
 
+    /// Write every edge owed, after the `update-many`: one `task parent set-many` of the
+    /// `store: parent` edges and one `task link add-many` of the `link` edges, each made only
+    /// when such an edge is owed — the verify loop's own store calls — each receipted as the
+    /// verify loop receipts an edge. It closes and folds neither ticket.
+    fn send_edges(&mut self) {
+        let owed: Vec<usize> = (0..self.receipts.edges.len())
+            .filter(|at| owed_edge(&self.receipts.edges[*at]))
+            .collect();
+        let write = |at: &usize| {
+            let edge = &self.receipts.edges[*at].edge;
+            EdgeWrite {
+                from: edge.ticket.clone(),
+                to: edge.cause.clone(),
+                link_type: edge.relation.clone(),
+            }
+        };
+        let of = |store: EdgeStore| -> Vec<usize> {
+            owed.iter()
+                .copied()
+                .filter(|at| self.receipts.edges[*at].edge.store == store)
+                .collect()
+        };
+        let (parents, links) = (of(EdgeStore::Parent), of(EdgeStore::Link));
+        let parent_writes: Vec<EdgeWrite> = parents.iter().map(write).collect();
+        let link_writes: Vec<EdgeWrite> = links.iter().map(write).collect();
+        let parents_answered =
+            (!parent_writes.is_empty()).then(|| self.store.set_parents(&parent_writes));
+        let links_answered = (!link_writes.is_empty()).then(|| self.store.add_links(&link_writes));
+        for (positions, answered) in [(parents, parents_answered), (links, links_answered)] {
+            for (index, at) in positions.into_iter().enumerate() {
+                let (action, error) = edge_receipt(answered.as_ref(), index);
+                let receipt = &mut self.receipts.edges[at];
+                receipt.outcome = Some(RelateOutcome {
+                    relation: receipt.edge.relation.clone(),
+                    store: receipt.edge.store,
+                    from: receipt.edge.ticket.clone(),
+                    to: receipt.edge.cause.clone(),
+                    to_card: Some(receipt.edge.cause.clone()),
+                    derived: false,
+                    action,
+                    error,
+                });
+            }
+        }
+    }
+
     /// Render every comment this run could post, before any store operation: a template that
     /// cannot render, or writes a marker itself, is refused before a ticket is closed.
     fn preflight(&self) -> Result<(), Error> {
         for ticket in &self.receipts.tickets {
-            if unconfirmed(ticket) || owed_evidence(ticket) {
+            let new_evidence = ticket.action == PublishAction::Record
+                && ticket.entry.new_evidence.is_some()
+                && ticket.comment.is_none();
+            if unconfirmed(ticket) || owed_evidence(ticket) || new_evidence {
                 self.evidence(ticket)?;
             }
         }
@@ -713,7 +926,12 @@ impl Publishing<'_> {
 
     /// A comment's whole body: the template rendered with `comment`, a blank line, and the
     /// marker as its last line.
-    fn body(&self, comment: &Value, mark: GroomMark) -> Result<String, Error> {
+    fn body(
+        &self,
+        comment: &Value,
+        mark: GroomMark,
+        evidence: Option<String>,
+    ) -> Result<String, Error> {
         let namespace = &self.receipts.namespace;
         let rendered = template::render(&self.located(), &json!({ "comment": comment }))?;
         let visible = rendered.trim_start_matches(['\n', '\r']).trim_end();
@@ -732,6 +950,7 @@ impl Publishing<'_> {
             root_cause: String::new(),
             reply: None,
             groom: Some(mark),
+            evidence,
         };
         Ok(format!("{visible}\n\n{}\n", marker.render(namespace)))
     }
@@ -740,9 +959,33 @@ impl Publishing<'_> {
         let entry = &ticket.entry;
         let (mark, verdict) = match (ticket.action, entry.verdict) {
             (PublishAction::Fold, _) => (GroomMark::Duplicate, "duplicate"),
+            (PublishAction::Reopen, _) => (GroomMark::Regressed, "regressed"),
+            (PublishAction::Record, _) => (GroomMark::Keep, "keep"),
             (_, GroomVerdict::Fixed) => (GroomMark::Fixed, "fixed"),
             _ => (GroomMark::Obsolete, "obsolete"),
         };
+        let digest = entry
+            .new_evidence
+            .as_deref()
+            .filter(|_| mark == GroomMark::Keep)
+            .map(evidence_digest);
+        // A fix check's answer reaches only its own ticket's comment.
+        let fix_check = ticket.fix_check.as_ref().map(|answer| {
+            json!({
+                "outcome": answer.outcome.as_str(),
+                "evidence": answer.evidence,
+                "repository": answer.repository,
+                "commit": answer.commit,
+            })
+        });
+        let closed = ticket.closed.as_ref().map(|record| {
+            json!({
+                "batch": record.batch,
+                "verdict": record.verdict.as_str(),
+                "repository": record.repository,
+                "commit": record.commit,
+            })
+        });
         let survivor = entry.duplicate_of.as_ref().map(|survivor| {
             let held = self
                 .receipts
@@ -770,8 +1013,13 @@ impl Publishing<'_> {
                 "evidence_paths": entry.evidence_paths,
                 "root_cause": entry.root_cause,
                 "survivor": survivor,
+                "fix_check": fix_check,
+                "closed": closed,
+                "new_evidence": entry.new_evidence,
+                "kind": ticket.kind,
             }),
             mark,
+            digest,
         )
     }
 
@@ -821,6 +1069,7 @@ impl Publishing<'_> {
                 "evidence": evidence,
             }),
             GroomMark::Survivor,
+            None,
         )
     }
 
@@ -831,6 +1080,7 @@ impl Publishing<'_> {
         for ticket in &self.receipts.tickets {
             let mut expect = Vec::new();
             match ticket.outcome {
+                PublishOutcome::Reopened => expect.push(Expect::Status(self.target(ticket))),
                 PublishOutcome::Closed => {
                     expect.push(Expect::Status(self.target(ticket)));
                     if let Some(survivor) = ticket
@@ -963,7 +1213,11 @@ impl Publishing<'_> {
             .tickets
             .iter()
             .filter(|one| one.outcome == PublishOutcome::LeftForPerson)
-            .filter(|one| one.entry.verdict.closes() || survivor_of(one).is_some())
+            .filter(|one| {
+                one.entry.verdict.closes()
+                    || one.entry.verdict == GroomVerdict::Regressed
+                    || survivor_of(one).is_some()
+            })
             .map(|one| LeftForPerson {
                 ticket: one.ticket.clone(),
                 title: one.title.clone(),
@@ -1000,6 +1254,7 @@ impl Publishing<'_> {
                 .collect(),
             survivors: self.receipts.survivors.clone(),
             left_for_person,
+            edges: self.receipts.edges.clone(),
         }
     }
 }
@@ -1024,11 +1279,12 @@ fn markdown(report: &GroomReport) -> String {
             .count()
     };
     let mut text = format!(
-        "# Grooming batch `{}`\n\nDestination `{}`: {} closed, {} closed as duplicates, {} recorded, {} left for a person, {} failed. The read-back confirmed {} ticket(s) and found {} mismatch(es).\n",
+        "# Grooming batch `{}`\n\nDestination `{}`: {} closed, {} closed as duplicates, {} reopened, {} recorded, {} left for a person, {} failed. The read-back confirmed {} ticket(s) and found {} mismatch(es).\n",
         report.batch,
         report.destination,
         count(PublishOutcome::Closed, Some(PublishAction::Close)),
         count(PublishOutcome::Closed, Some(PublishAction::Fold)),
+        count(PublishOutcome::Reopened, None),
         count(PublishOutcome::Recorded, None),
         report.left_for_person.len(),
         count(PublishOutcome::Failed, None),
@@ -1076,6 +1332,36 @@ fn markdown(report: &GroomReport) -> String {
                 one.ticket,
                 one.reason.as_deref().unwrap_or("refused")
             ));
+        }
+    }
+    if !report.edges.is_empty() {
+        text.push_str("\n## Cause links\n\n");
+        for one in &report.edges {
+            let outcome = one.outcome.as_ref().map_or_else(
+                || "not sent".to_owned(),
+                |outcome| match &outcome.error {
+                    Some(error) => format!("failed: {}", error.message),
+                    None => match outcome.action {
+                        EdgeAction::Exists => "already held".to_owned(),
+                        _ => "written".to_owned(),
+                    },
+                },
+            );
+            text.push_str(&format!(
+                "- `{}` caused by `{}` (`{}`): {outcome}\n",
+                one.edge.ticket, one.edge.cause, one.edge.relation
+            ));
+        }
+    }
+    let reopened: Vec<&ReportedTicket> = report
+        .outcomes
+        .iter()
+        .filter(|one| one.outcome == PublishOutcome::Reopened)
+        .collect();
+    if !reopened.is_empty() {
+        text.push_str("\n## Reopened\n\n");
+        for one in reopened {
+            text.push_str(&format!("- `{}` regressed: {}\n", one.ticket, one.title));
         }
     }
     let closed: Vec<&ReportedTicket> = report

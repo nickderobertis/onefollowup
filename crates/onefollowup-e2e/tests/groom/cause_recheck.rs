@@ -154,8 +154,8 @@ pub fn a_cause_whose_symptoms_all_closed_is_rechecked_and_never_closed_for_it(ru
     let ops = operations(&prepared);
     assert_eq!(
         ops.iter().filter(|(op, _)| op == "relations").count(),
-        1,
-        "one relations read of the open causes: {ops:?}"
+        2,
+        "one relations read of the open causes, and one of the selected symptoms' edges, the relations being an agent's to decide: {ops:?}"
     );
     let batch = prepared["batch"].as_str().expect("a batch").to_owned();
     assert!(

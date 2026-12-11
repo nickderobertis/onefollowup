@@ -1301,6 +1301,14 @@ pub struct GroomPrepared {
     pub sources: Vec<crate::formats::groom::SourceCount>,
     /// Each shard; `[]` when nothing is selected.
     pub shards: Vec<GroomShard>,
+    /// How many closed tickets the selection hook named, each a reopen candidate. Omitted when
+    /// none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub candidates: usize,
+    /// Each selected ticket a kind's fix check is run for — under `--dry-run`, would be run
+    /// for, and is not. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_checks: Vec<crate::groom::fix_check::Planned>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,

@@ -352,6 +352,13 @@ fn case(key: &str) -> Option<Case> {
             "/destination",
             [json!("f"), json!("e"), json!("s")],
         ),
+        "ticket_sources" => simple(
+            "ticket_sources: [f]",
+            ("ONEFOLLOWUP_TICKET_SOURCES", "[e]"),
+            "ticket_sources=[s]",
+            "/ticket_sources",
+            [json!(["f"]), json!(["e"]), json!(["s"])],
+        ),
         "namespace" => simple(
             "namespace: f",
             ("ONEFOLLOWUP_NAMESPACE", "e"),
@@ -542,6 +549,14 @@ fn every_key_resolves_flag_then_variable_then_file_then_default() {
         let directory = support::tempdir();
         let file = directory.path().join("onefollowup.yaml");
         std::fs::write(&file, format!("{}{}\n", case.base, case.file)).expect("written");
+        if *key == "ticket_sources" {
+            // Each layer's board is one the store declares: an undeclared one is refused.
+            std::fs::write(
+                directory.path().join("onetaskgraph.yaml"),
+                "sources:\n  f: {plugin: local-md, config: {root: f}}\n  e: {plugin: local-md, config: {root: e}}\n  s: {plugin: local-md, config: {root: s}}\n",
+            )
+            .expect("the store");
+        }
         let pointer = format!("/config{}", case.pointer);
         let source = format!("/sources/{key}");
 

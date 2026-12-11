@@ -287,6 +287,28 @@ pub fn an_unreachable_repository_fails_naming_it(runner: &dyn Runner) {
         ran.stderr
     );
     assert!(ran.stderr.contains("next:"), "{}", ran.stderr);
+
+    // A repository there with no commit: its origin's `HEAD` names no branch to verify at.
+    let empty = "github.com/example/empty";
+    let path = world.repository_path(empty);
+    std::fs::create_dir_all(&path).expect("the repository's directory");
+    world.git(&path, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::remove_file(world.ticket_path("lost")).expect("the first ticket removed");
+    world.ticket(
+        "empty",
+        "empty: a ticket about a repository with no commit",
+        "backlog",
+        &[empty],
+        "Its repository has no commit.",
+    );
+    let ran = runner.run(&world, &["groom", "prepare"]);
+    assert_eq!(ran.code, 1, "{}{}", ran.stderr, ran.stdout);
+    assert!(
+        ran.stderr
+            .contains("github.com/example/empty: its origin's `HEAD` names no branch"),
+        "{}",
+        ran.stderr
+    );
 }
 
 pub fn a_configured_task_template_and_persona_shape_the_task(runner: &dyn Runner) {

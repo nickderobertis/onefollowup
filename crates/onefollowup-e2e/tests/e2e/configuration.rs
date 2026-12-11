@@ -625,3 +625,40 @@ fn the_estimate_model_computes_each_priority_from_recorded_facts() {
     assert!(steady.contains("- Priority estimate: medium (severity with the workaround low; fires consistently; 3 occurrences; raised one level because it fires consistently and it has 2 or more occurrences)"), "raised once when both hold: {steady}");
     assert_eq!(record(&steady)["priority_estimate"], "medium");
 }
+
+#[test]
+fn a_disposition_that_does_not_settle_may_not_require_a_ticket() {
+    let config = "host_label: build-host-1
+dispositions:
+  - {name: filed, description: Filed., requires: [ticket]}
+  - {name: awaiting-fix, description: Not ready., requires: [ticket], settles: false}
+";
+    let world = World::new(&["followups"], config);
+    for verb in [&["kinds"][..], &["prepare", "--batch", BATCH][..]] {
+        let stderr = world.fails(2, verb, "");
+        assert!(
+            stderr.contains("configuration key `dispositions[1].settles`"),
+            "{verb:?}: {stderr}"
+        );
+        assert!(stderr.contains("files nothing"), "{verb:?}: {stderr}");
+    }
+
+    // Without `ticket` it loads, and `kinds` shows which disposition does not settle.
+    let mut world = World::new(
+        &["followups"],
+        &config.replace("requires: [ticket], settles", "requires: [reason], settles"),
+    );
+    let kinds = world.ok("kinds", &["kinds"], "");
+    let settles: Vec<(&str, bool)> = kinds["dispositions"]
+        .as_array()
+        .expect("dispositions")
+        .iter()
+        .map(|one| {
+            (
+                one["name"].as_str().unwrap_or_default(),
+                one["settles"].as_bool().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(settles, [("filed", true), ("awaiting-fix", false)]);
+}

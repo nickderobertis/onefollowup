@@ -97,9 +97,9 @@ fn kinds_prints_exactly_what_the_configuration_states() {
             {"name": "caused-by", "from": "client-error", "to": "root-cause", "cardinality": "many-to-many", "decided_by": "agent", "store": "link", "rollup": "max"}
         ],
         "dispositions": [
-            {"name": "filed", "description": "Filed as or on a ticket.", "requires": ["ticket"]},
-            {"name": "wont-fix", "description": "Not worth fixing.", "requires": ["reason"]},
-            {"name": "fixed-in-change", "description": "A change already fixed it.", "requires": ["change", "reason"]}
+            {"name": "filed", "description": "Filed as or on a ticket.", "requires": ["ticket"], "settles": true},
+            {"name": "wont-fix", "description": "Not worth fixing.", "requires": ["reason"], "settles": true},
+            {"name": "fixed-in-change", "description": "A change already fixed it.", "requires": ["change", "reason"], "settles": true}
         ],
         "default_dispositions": ["filed", "fixed-in-change"],
         "routes": [

@@ -56,5 +56,11 @@ mod loopback_comments;
 mod loopback_wire;
 #[path = "../../../onefollowup-e2e/tests/recorded_burn/mod.rs"]
 mod recorded_burn;
+// The e2e journeys of answers over several passes, run in process against this suite's world,
+// whose API is the e2e world's.
+#[path = "../../../onefollowup-e2e/tests/e2e/additive_dispositions.rs"]
+mod additive_dispositions;
 #[path = "../support/mod.rs"]
 mod support;
+#[path = "../../../onefollowup-e2e/tests/e2e/unsettled_dispositions.rs"]
+mod unsettled_dispositions;

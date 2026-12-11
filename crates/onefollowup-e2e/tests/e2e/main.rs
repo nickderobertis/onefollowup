@@ -2,6 +2,7 @@
 //! over onetaskgraph local-md sources, with the verifying agent played by scripted steps that
 //! run the agent's tools; and the budget runner every `budgets.yaml` entry names.
 
+mod additive_dispositions;
 mod adoption;
 mod answering;
 mod board_ownership;
@@ -71,6 +72,7 @@ mod telemetry;
 mod template_data;
 mod template_refusals;
 mod unchecked_resume;
+mod unsettled_dispositions;
 mod world;
 
 #[path = "../groom/mod.rs"]

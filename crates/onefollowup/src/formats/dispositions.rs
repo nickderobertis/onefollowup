@@ -45,6 +45,75 @@ pub struct DispositionEntry {
     pub dismissed: Vec<Dismissal>,
 }
 
+impl DispositionEntry {
+    /// Whether this answer adds root causes to `carried`, an earlier pass's answer to the same
+    /// input: it names the same disposition and kind, and every carried root cause plus at
+    /// least one more. Whether that disposition files a ticket is the caller's to hold.
+    #[must_use]
+    pub fn adds_to(&self, carried: &Self) -> bool {
+        self.draft == carried.draft
+            && self.disposition == carried.disposition
+            && self.kind == carried.kind
+            && carried
+                .root_causes
+                .iter()
+                .all(|root_cause| self.root_causes.contains(root_cause))
+            && self
+                .root_causes
+                .iter()
+                .any(|root_cause| !carried.root_causes.contains(root_cause))
+    }
+}
+
+/// One answer a batch holds, and whether an earlier pass gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The answer.
+    pub entry: DispositionEntry,
+    /// Whether it is carried from an earlier pass as it stands.
+    pub carried: bool,
+}
+
+/// Every answer a batch holds: each carried one, an addition to it (see
+/// [`DispositionEntry::adds_to`]) standing in its place where `files_ticket` says its
+/// disposition files a ticket, then every other written answer the carried ones do not
+/// already hold. A second answer to an input is kept beside the first, for `check` to refuse.
+#[must_use]
+pub fn answers(
+    carried: &[DispositionEntry],
+    written: &[DispositionEntry],
+    files_ticket: impl Fn(&str) -> bool,
+) -> Vec<Answer> {
+    let mut held: Vec<Answer> = carried
+        .iter()
+        .map(|entry| Answer {
+            entry: entry.clone(),
+            carried: true,
+        })
+        .collect();
+    for entry in written {
+        if carried.contains(entry) || held.iter().any(|one| one.entry == *entry) {
+            continue;
+        }
+        let added = held.iter_mut().find(|one| {
+            one.carried && files_ticket(&one.entry.disposition) && entry.adds_to(&one.entry)
+        });
+        match added {
+            Some(one) => {
+                *one = Answer {
+                    entry: entry.clone(),
+                    carried: false,
+                };
+            }
+            None => held.push(Answer {
+                entry: entry.clone(),
+                carried: false,
+            }),
+        }
+    }
+    held
+}
+
 /// A duplicate candidate an answer dismisses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

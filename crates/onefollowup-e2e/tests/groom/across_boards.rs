@@ -277,6 +277,62 @@ pub fn routed_and_moved_tickets_are_groomed_on_their_own_boards(runner: &dyn Run
         "the status read, one update-many per board written before any comment, and the \
          read-back across boards"
     );
+
+    // Straight after: a pass with nothing changed, then the batch's publish once more.
+    let again = world.json(runner, 0, &["groom", "prepare"]);
+    assert_eq!(
+        again["selected"], 0,
+        "nothing changed selects nothing: {again:#}"
+    );
+    let republished = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(republished["mismatched"], json!([]), "{republished:#}");
+    let journey = "grooming-across-boards";
+    runner.breakdown(
+        FULL_PASS,
+        journey,
+        &beyond_the_first(&[
+            ("prepare", &prepared),
+            ("check", &checked),
+            ("publish", &published),
+        ]),
+    );
+    runner.breakdown(
+        REPEAT_PASS,
+        journey,
+        &beyond_the_first(&[("prepare", &again), ("publish again", &republished)]),
+    );
+}
+
+/// The budget of one grooming pass's store operations, which [`Runner::breakdown`] adds to.
+const FULL_PASS: &str = "groom-pass-store-operations";
+/// The budget of a repeat grooming pass's store operations.
+const REPEAT_PASS: &str = "groom-repeat-pass-store-operations";
+
+/// What each board beyond the destination added to the verbs `printed`: its store operations,
+/// counted and named per board.
+fn beyond_the_first(printed: &[(&str, &Value)]) -> String {
+    let mut boards: Vec<(String, Vec<String>)> = Vec::new();
+    for (verb, printed) in printed {
+        for (op, source) in operations(printed) {
+            if source == DESTINATION {
+                continue;
+            }
+            let named = format!("{verb}: {op}");
+            match boards.iter_mut().find(|(board, _)| *board == source) {
+                Some((_, ops)) => ops.push(named),
+                None => boards.push((source, vec![named])),
+            }
+        }
+    }
+    let each = boards
+        .iter()
+        .map(|(board, ops)| format!("`{board}` adds {} ({})", ops.len(), ops.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "store operations each board beyond the first adds, the destination routing one \
+         repository to `routed` and `accepted` named in `ticket_sources`: {each}"
+    )
 }
 
 /// A kind whose `destination` is a board of its own, `bugs`, routing `LEDGER`'s tickets on to

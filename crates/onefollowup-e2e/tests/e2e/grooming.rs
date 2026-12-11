@@ -18,6 +18,10 @@ impl Runner for Binary {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }
     }
+
+    fn breakdown(&self, budget: &str, journey: &str, detail: &str) {
+        crate::telemetry::record_breakdown(budget, journey, detail);
+    }
 }
 
 crate::groom::groom_journeys!(Binary);

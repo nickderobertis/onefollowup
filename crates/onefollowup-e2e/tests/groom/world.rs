@@ -36,6 +36,10 @@ pub struct Ran {
 pub trait Runner {
     /// Run `onefollowup <args>` in `world`'s root with `world`'s environment.
     fn run(&self, world: &World, args: &[&str]) -> Ran;
+
+    /// Record `detail` beside the budget `budget`'s figure as what `journey` measured: the
+    /// e2e suite's budget telemetry, which its report adds unjudged; nothing elsewhere.
+    fn breakdown(&self, _budget: &str, _journey: &str, _detail: &str) {}
 }
 
 /// One journey's world.

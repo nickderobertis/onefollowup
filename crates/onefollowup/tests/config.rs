@@ -462,3 +462,46 @@ fn a_library_caller_typing_its_own_configuration_takes_the_estimate_lines_defaul
     let again: Vec<config::Check> = serde_json::from_value(written).expect("read back");
     assert_eq!(again, typed, "what is written reads back as it was");
 }
+
+/// `ticket_sources` names store sources: each must be one the store's configuration declares,
+/// and a name it does not is refused at load naming the key, the layer and the sources it does
+/// declare; with no store configuration to read, the refusal says so. Empty, it reads no store.
+#[test]
+fn ticket_sources_name_only_sources_the_store_declares() {
+    let (directory, inputs) = with_file("ticket_sources: [accepted]\n");
+    std::fs::write(
+        directory.path().join("onetaskgraph.yaml"),
+        "sources:\n  followups:\n    plugin: local-md\n    config:\n      root: followups-root\n  accepted:\n    plugin: local-md\n    config:\n      root: accepted-root\n",
+    )
+    .expect("the store");
+    let settings = config::resolve(&inputs).expect("a declared source resolves");
+    assert_eq!(settings.config().ticket_sources, ["accepted"]);
+
+    std::fs::write(
+        directory.path().join("onefollowup.yaml"),
+        "ticket_sources: [accepted, nowhere]\n",
+    )
+    .expect("the file");
+    let error = config::resolve(&inputs).expect_err("an undeclared source is refused");
+    assert_eq!(error.key, "ticket_sources");
+    assert_eq!(error.origin, file_origin(&directory));
+    assert!(
+        error.message.contains("`nowhere` is no source the store declares")
+            && error.message.contains("accepted, followups"),
+        "{error}"
+    );
+
+    let (directory, inputs) = with_file("ticket_sources: [accepted]\n");
+    let error = config::resolve(&inputs).expect_err("no store to read is refused");
+    assert_eq!(error.key, "ticket_sources");
+    assert_eq!(error.origin, file_origin(&directory));
+    assert!(
+        error
+            .message
+            .contains("the store that would declare them cannot be read"),
+        "{error}"
+    );
+
+    let (_directory, inputs) = with_file("ticket_sources: []\n");
+    config::resolve(&inputs).expect("no source named reads no store");
+}

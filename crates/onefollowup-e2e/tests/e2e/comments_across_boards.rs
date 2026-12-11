@@ -130,15 +130,18 @@ fn the_comment_pass_answers_routed_and_moved_tickets_on_their_own_boards() {
         .as_str()
         .expect("a feedback file")
         .to_owned();
-    let ran = crate::isolated::command(
-        world.root.join("bin/answer-batch"),
-        &world.root,
-        world.environment(),
-    )
-    .args([FILED_BY, feedback.as_str(), snapshot.as_str()])
-    .stdin(std::process::Stdio::null())
-    .output()
-    .expect("the answering agent runs");
+    // Through `sh`, as the binary starts a `#!` script: Windows runs no script by itself.
+    let script = crate::groom::world::shell_path(&world.root.join("bin/answer-batch"));
+    let ran = crate::isolated::command("sh", &world.root, world.environment())
+        .args([
+            script.as_str(),
+            FILED_BY,
+            feedback.as_str(),
+            snapshot.as_str(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("the answering agent runs");
     assert!(ran.status.success(), "{ran:?}");
     let checked = world.json(&Binary, 0, &["comments", "check", "--feedback", &feedback]);
     assert_eq!(checked["sound"], true, "{checked:#}");

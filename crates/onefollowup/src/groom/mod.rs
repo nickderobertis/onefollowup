@@ -6,11 +6,20 @@
 //! obsolete, and whether two tickets share one root cause. Selection, checking that judgement's
 //! evidence, clustering, choosing survivors and protecting claimed and accepted work are code.
 //!
+//! **It grooms every listed board** ([`crate::boards::Boards`]): the destinations, the boards
+//! their routes reach and the `ticket_sources`. Each board the store declares private is a
+//! board group of its own and every other board shares one: each shard holds one board's
+//! tickets, and its task names only its group's snapshot. On every board but the top-level
+//! destination grooming acts only on the open tickets holding the follow-up record, and a
+//! ticket there at a status no role maps (`unknown`) is claimed.
+//!
 //! ```text
 //! .onefollowup/groom/
 //!   clones/<host>/<owner>/<name>/   each repository's blob-less clone (`groom.clones`)
 //!   <batch>/batch.json              what prepare listed, fetched and selected
-//!   <batch>/snapshot.json           every open ticket, for duplicate detection
+//!   <batch>/snapshot.json           every groomable open ticket, for duplicate detection,
+//!                                   where the listed boards are one board group; else
+//!   <batch>/snapshot-<group>.json   each group's, `shared` or `private-<board>`
 //!   <batch>/<shard>/task.md         one shard's task
 //!   <batch>/<shard>/verdicts.jsonl  the verdicts its agent writes
 //!   <batch>/plan.json               what the latest passing check planned
@@ -29,7 +38,9 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, Settings, StatusRole};
 use crate::error::Error;
-use crate::formats::groom::Protection;
+use crate::formats::groom::{
+    BATCH_SCHEMA_VERSION, GroomBatch, GroomSnapshot, Protection, parse_schema,
+};
 use crate::store::Store;
 use crate::verify::context::store_directory;
 use crate::work::WORK_DIRECTORY;
@@ -38,8 +49,58 @@ use crate::work::WORK_DIRECTORY;
 pub const GROOM_DIRECTORY: &str = "groom";
 /// A batch's record.
 pub const BATCH_RECORD: &str = "batch.json";
-/// A batch's snapshot of every open ticket.
+/// A batch's snapshot of every groomable open ticket, where its boards are one group.
 pub const SNAPSHOT_RECORD: &str = "snapshot.json";
+
+/// The file a board group's snapshot is written to: [`SNAPSHOT_RECORD`] when the listed boards
+/// are `groups` groups of one, else `snapshot-<group>.json`.
+#[must_use]
+pub fn snapshot_file(group: &crate::boards::BoardGroup, groups: usize) -> String {
+    if groups <= 1 {
+        SNAPSHOT_RECORD.to_owned()
+    } else {
+        format!("snapshot-{}.json", group.key())
+    }
+}
+
+/// Every snapshot a batch's boards name, each once, read.
+///
+/// # Errors
+///
+/// A snapshot that cannot be read or is not schema 2.
+pub fn snapshots(record: &GroomBatch) -> Result<Vec<GroomSnapshot>, Error> {
+    let mut paths: Vec<&str> = Vec::new();
+    for board in &record.boards {
+        if !paths.contains(&board.snapshot.as_str()) {
+            paths.push(&board.snapshot);
+        }
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                Error::Failed(format!(
+                    "{path}: could not be read: {error}; next: prepare and check the batch again"
+                ))
+            })?;
+            Ok(parse_schema(
+                &text,
+                "grooming snapshot",
+                BATCH_SCHEMA_VERSION,
+            )?)
+        })
+        .collect()
+}
+
+/// The board group of each board a batch listed, by its source.
+#[must_use]
+pub fn groups_of(record: &GroomBatch) -> std::collections::BTreeMap<&str, &str> {
+    record
+        .boards
+        .iter()
+        .map(|board| (board.source.as_str(), board.group.as_str()))
+        .collect()
+}
 /// A batch's plan.
 pub const PLAN_RECORD: &str = "plan.json";
 /// A shard's task.
@@ -135,6 +196,24 @@ impl<'a> Groom<'a> {
         } else {
             self.store_directory.join(clones)
         }
+    }
+
+    /// The protection a ticket of the board `board` at the store category `category` has: by
+    /// the status roles, and claimed on a board other than the top-level destination at a
+    /// status no role maps (`unknown`), a status people keep there for themselves.
+    #[must_use]
+    pub fn protection_on(&self, board: &str, category: &str) -> Protection {
+        if board != self.config.destination && category == "unknown" {
+            Protection::Claimed
+        } else {
+            self.protection(category)
+        }
+    }
+
+    /// The metadata key the follow-up record onefollowup files a ticket with sits under.
+    #[must_use]
+    pub fn follow_up_key(&self) -> String {
+        format!("{}.follow-up", self.config.namespace)
     }
 
     /// The protection a ticket at the store category `category` has, by the status roles.

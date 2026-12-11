@@ -8,6 +8,9 @@
 store: null
 drafts_source: drafts
 destination: followups
+# Boards beside the destinations, and the boards their routes reach, that grooming and the
+# comment pass list: each a source the store declares, where people move tickets by hand.
+ticket_sources: []
 namespace: orchestrator
 # A batch id: word characters, dots, `@`, `+` and `-`, not dots alone — the shape
 # today's records hold where they say `run`.

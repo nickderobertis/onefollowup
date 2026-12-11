@@ -23,7 +23,8 @@ use onefollowup::api::{
 use onefollowup::cli::Cli;
 use onefollowup::config::StatusRole;
 use onefollowup::formats::groom::{
-    Confidence, GroomPlan, GroomRule, GroomVerdict, Mismatch, PlanEntry, Survivor, SurvivorRule,
+    Confidence, GroomPlan, GroomRule, GroomVerdict, Mismatch, PlanEntry, SourceCount, Survivor,
+    SurvivorRule,
 };
 use onefollowup::formats::outbox::StagedWrite;
 use onefollowup::formats::{HeldPriority, Level};
@@ -408,6 +409,8 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 launches: vec![Launch {
                     batch: BATCH.to_owned(),
                     feedback: feedback.clone(),
+                    group: None,
+                    snapshot: None,
                 }],
             })),
         ),
@@ -493,12 +496,21 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "groom prepare",
             json(to_value(GroomPrepared {
-                schema_version: 1,
+                schema_version: 2,
                 batch: GROOM.to_owned(),
                 destination: "followups".to_owned(),
                 selected: 2,
-                unchanged: 47,
+                unchanged: 48,
                 protected: 1,
+                sources: [("followups", 49, 0, 2), ("accepted", 4, 3, 0)]
+                    .into_iter()
+                    .map(|(source, open, not_filed, selected)| SourceCount {
+                        source: source.to_owned(),
+                        open,
+                        not_filed,
+                        selected,
+                    })
+                    .collect(),
                 shards: vec![GroomShard {
                     shard: format!("{GROOM}-1"),
                     task: PathBuf::from(format!(
@@ -509,17 +521,22 @@ fn examples() -> BTreeMap<&'static str, Value> {
                     )),
                     tickets: 2,
                 }],
-                store_operations: ["list", "comments-since", "read"]
-                    .into_iter()
-                    .zip([49, 3, 2])
-                    .map(|(op, items)| StoreOperation {
-                        op: op.to_owned(),
-                        source: "followups".to_owned(),
-                        destination: true,
-                        items,
-                        searches: None,
-                    })
-                    .collect(),
+                store_operations: [
+                    ("list", "followups", 49),
+                    ("list", "accepted", 4),
+                    ("comments-since", "followups", 3),
+                    ("comments-since", "accepted", 0),
+                    ("read", "followups", 2),
+                ]
+                .into_iter()
+                .map(|(op, source, items)| StoreOperation {
+                    op: op.to_owned(),
+                    source: source.to_owned(),
+                    destination: true,
+                    items,
+                    searches: None,
+                })
+                .collect(),
                 governed: Governed::default(),
             })),
         ),

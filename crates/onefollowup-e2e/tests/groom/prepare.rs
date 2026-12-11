@@ -68,7 +68,7 @@ pub fn shards_carry_each_agents_task(runner: &dyn Runner) {
     assert!(!world.batch(&dry_batch).exists());
 
     let printed = world.json(runner, 0, &["groom", "prepare", "--shard-size", "10"]);
-    assert_eq!(printed["schema_version"], 1);
+    assert_eq!(printed["schema_version"], 2);
     assert_eq!(printed["destination"], "followups");
     assert_eq!(
         printed["selected"], 42,

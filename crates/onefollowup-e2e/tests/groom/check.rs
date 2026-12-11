@@ -364,7 +364,7 @@ pub fn verdicts_are_held_to_the_rules_and_planned(runner: &dyn Runner) {
         &std::fs::read_to_string(batch.plan_path()).expect("a passing check writes the plan"),
     )
     .expect("JSON");
-    assert_eq!(written["schema_version"], 1);
+    assert_eq!(written["schema_version"], 2);
     assert_eq!(
         &written["plan"], plan,
         "plan.json holds the plan check answered"

@@ -485,12 +485,26 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "batch": "groom-20261121T090000000Z",
   "destination": "followups",
   "selected": 2,
-  "unchanged": 47,
+  "unchanged": 48,
   "protected": 1,
+  "sources": [
+    {
+      "source": "followups",
+      "open": 49,
+      "not_filed": 0,
+      "selected": 2
+    },
+    {
+      "source": "accepted",
+      "open": 4,
+      "not_filed": 3,
+      "selected": 0
+    }
+  ],
   "shards": [
     {
       "shard": "groom-20261121T090000000Z-1",
@@ -507,10 +521,22 @@ and `settled` is `null`, since nothing was settled.
       "items": 49
     },
     {
+      "op": "list",
+      "source": "accepted",
+      "destination": true,
+      "items": 4
+    },
+    {
       "op": "comments-since",
       "source": "followups",
       "destination": true,
       "items": 3
+    },
+    {
+      "op": "comments-since",
+      "source": "accepted",
+      "destination": true,
+      "items": 0
     },
     {
       "op": "read",
@@ -1674,7 +1700,8 @@ of the snapshot, or `null`); `root_cause` (one line, set exactly when `duplicate
 | `evidence-required` | Its `evidence` is empty. |
 | `deciding-commit` | A `fixed` or `obsolete` verdict names no `deciding_commit`, or another verdict names one. |
 | `root-cause-required` | It names `duplicate_of` and no `root_cause`. |
-| `duplicate-of-self`, `duplicate-of-unknown` | `duplicate_of` names the ticket itself, or no open ticket of the snapshot. |
+| `duplicate-of-self`, `duplicate-of-unknown` | `duplicate_of` names the ticket itself, or no groomable open ticket of the batch's snapshots. |
+| `duplicate-across-groups` | `duplicate_of` — or a plan's fold — joins two tickets of different board groups, naming both: nothing joins a private board's tickets to another board's. |
 | `unknown-ticket` | It names a ticket its shard does not list. |
 | `missing-verdict`, `duplicate-verdict` | A shard's ticket has no verdict record, or more than one. |
 | `low-confidence-close` | A `fixed` or `obsolete` verdict is `low` confidence. |

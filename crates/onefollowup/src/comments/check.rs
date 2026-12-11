@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::api::{CommentsCheckArgs, CommentsChecked, SCHEMA_VERSION};
-use crate::comments::{Pass, Snapshotted};
+use crate::comments::{GROUPS, Pass, Snapshotted, TICKETS_AT_LAUNCH};
 use crate::config::Settings;
 use crate::error::Error;
 use crate::formats::markers::FeedbackSnapshot;
@@ -85,14 +85,26 @@ pub fn hold(pass: &Pass<'_>, feedback: &Path) -> Result<Account, Error> {
                 feedback.display()
             ))
         })?;
-    let snapshotted = Snapshotted::read(Path::new(&snapshot.0))?;
+    // A feedback file of a launch by board group names its group's view of the snapshot,
+    // `<snapshot>/groups/<group>`: its comments are that view's, its tickets the view's copies.
+    let named = Path::new(&snapshot.0);
+    let grouped = named
+        .parent()
+        .filter(|parent| parent.file_name() == Some(std::ffi::OsStr::new(GROUPS)))
+        .and_then(Path::parent);
+    let (snapshotted, view) = match grouped {
+        Some(whole) => (Snapshotted::read(whole)?, Some(Snapshotted::read(named)?)),
+        None => (Snapshotted::read(named)?, None),
+    };
     let batch_id = feedback
         .parent()
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let batch = pass.batch(&batch_id)?;
-    let quoted = snapshotted
+    let quoted = view
+        .as_ref()
+        .unwrap_or(&snapshotted)
         .snapshot
         .selection
         .get(&batch_id)
@@ -198,7 +210,22 @@ pub fn hold(pass: &Pass<'_>, feedback: &Path) -> Result<Account, Error> {
         .collect();
     let mut changed = Vec::new();
     let mut rendered = Vec::new();
-    for ticket in batch.tickets()? {
+    let tickets = match &view {
+        Some(view) => {
+            let directory = view.directory.join(TICKETS_AT_LAUNCH).join(&batch_id);
+            let mut paths: Vec<PathBuf> = crate::comments::entries(&directory)?
+                .into_iter()
+                .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+                .collect();
+            paths.sort();
+            paths
+                .iter()
+                .map(|path| batch.ticket(&path.display().to_string()))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => batch.tickets()?,
+    };
+    for ticket in tickets {
         let at_launch = snapshotted.ticket_at_launch(&batch_id, &ticket.slug);
         let before = work::read_text(&at_launch)?;
         let now = work::read_text(&ticket.path)?;

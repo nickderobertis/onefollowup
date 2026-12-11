@@ -553,6 +553,14 @@ pub struct Launch {
     pub batch: String,
     /// Its feedback file.
     pub feedback: PathBuf,
+    /// The board group it answers, where the listed boards are more than one group: `shared`,
+    /// or `private-<board>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Its group's view of the snapshot, which its command is given as `{snapshot}`, where the
+    /// listed boards are more than one group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PathBuf>,
 }
 
 /// What `comments launches` planned.
@@ -1271,19 +1279,22 @@ pub struct GroomShard {
 /// What `groom prepare` selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroomPrepared {
-    /// [`crate::formats::groom::SCHEMA_VERSION`].
+    /// [`crate::formats::groom::BATCH_SCHEMA_VERSION`].
     pub schema_version: u64,
     /// `groom-<UTC stamp>`.
     pub batch: String,
     /// The destination source.
     pub destination: String,
-    /// How many open tickets it selected.
+    /// How many groomable open tickets it selected.
     pub selected: usize,
-    /// How many open tickets it left unselected.
+    /// How many groomable open tickets it left unselected.
     pub unchanged: usize,
     /// How many selected tickets are claimed (Queued, In Progress or In Review), never closed
     /// or folded.
     pub protected: usize,
+    /// Each listed board, in order: its open tickets, those holding no follow-up record on a
+    /// board other than the top-level destination, and those selected.
+    pub sources: Vec<crate::formats::groom::SourceCount>,
     /// Each shard; `[]` when nothing is selected.
     pub shards: Vec<GroomShard>,
     /// Each store operation it made.

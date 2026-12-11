@@ -36,15 +36,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_RECORD, SNAPSHOT_RECORD, batch_id, git};
+use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_RECORD, batch_id, git};
 use crate::api::{GroomPublishArgs, GroomPublished};
+use crate::boards::source_of;
 use crate::config::{Settings, StatusRole};
 use crate::error::Error;
 use crate::formats::groom::{
-    Confidence, GroomBatch, GroomReceipts, GroomRecord, GroomReport, GroomSnapshot, GroomVerdict,
-    HeldStatus, LeftForPerson, Mismatch, PlanEntry, PlanRecord, PostedComment, Protection,
-    PublishAction, PublishOutcome, ReportedTicket, SCHEMA_VERSION, SnapshotTicket, SurvivorReceipt,
-    TicketReceipt, is_commit, parse, record_key, render,
+    BATCH_SCHEMA_VERSION, Confidence, GroomBatch, GroomReceipts, GroomRecord, GroomReport,
+    GroomVerdict, HeldStatus, LeftForPerson, Mismatch, PlanEntry, PlanRecord, PostedComment,
+    Protection, PublishAction, PublishOutcome, ReportedTicket, SCHEMA_VERSION, SnapshotTicket,
+    SurvivorReceipt, TicketReceipt, is_commit, parse, parse_schema, record_key, render,
 };
 use crate::formats::markers::{CommentMarker, GroomMark};
 use crate::store::{CommentPost, HeldUpdate, ReadItem, Store, StoreItem};
@@ -85,18 +86,19 @@ fn first_receipts(
             ))
         })
     };
-    let batch: GroomBatch = parse(&read(BATCH_RECORD)?, "grooming batch")?;
-    let snapshot: GroomSnapshot = parse(&read(SNAPSHOT_RECORD)?, "grooming snapshot")?;
-    let listed: BTreeMap<&str, &SnapshotTicket> = snapshot
-        .tickets
+    let batch: GroomBatch =
+        parse_schema(&read(BATCH_RECORD)?, "grooming batch", BATCH_SCHEMA_VERSION)?;
+    let snapshots = super::snapshots(&batch)?;
+    let listed: BTreeMap<&str, &SnapshotTicket> = snapshots
         .iter()
+        .flat_map(|snapshot| &snapshot.tickets)
         .map(|ticket| (ticket.ticket.as_str(), ticket))
         .collect();
     // Check plans only tickets of the snapshot; one it does not hold is refused here.
     let describe = |ticket: &str| -> Result<(String, Option<String>, HeldStatus), Error> {
         let one = listed.get(ticket).ok_or_else(|| {
             Error::Failed(format!(
-                "{ticket} is planned and not in {SNAPSHOT_RECORD}; next: prepare and check the batch again"
+                "{ticket} is planned and in none of the batch's snapshots; next: prepare and check the batch again"
             ))
         })?;
         Ok((one.title.clone(), one.url.clone(), one.status.clone()))
@@ -228,6 +230,20 @@ struct Publishing<'a> {
     path: PathBuf,
 }
 
+/// The boards of `items`, in the order each is first named, each with the positions of its
+/// items: a batch write takes one board.
+fn by_board<'a>(items: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<usize>)> {
+    let mut boards: Vec<(String, Vec<usize>)> = Vec::new();
+    for (at, item) in items.enumerate() {
+        let board = source_of(item);
+        match boards.iter_mut().find(|(one, _)| one == board) {
+            Some((_, positions)) => positions.push(at),
+            None => boards.push((board.to_owned(), vec![at])),
+        }
+    }
+    boards
+}
+
 /// Whether `ticket` is a close or fold no receipt confirms.
 fn unconfirmed(ticket: &TicketReceipt) -> bool {
     matches!(ticket.action, PublishAction::Close | PublishAction::Fold)
@@ -290,7 +306,11 @@ impl Publishing<'_> {
                 found.status.name
             ));
         }
-        match (self.groom.protection(category), ticket.action) {
+        match (
+            self.groom
+                .protection_on(source_of(&ticket.ticket), category),
+            ticket.action,
+        ) {
             (Protection::Unprotected, _) => Ok(()),
             (Protection::Todo, PublishAction::Close) if ticket.definitely_outdated => Ok(()),
             (Protection::Todo, PublishAction::Close) => Err(format!(
@@ -341,8 +361,11 @@ impl Publishing<'_> {
 
     /// Read the status of every close no receipt confirms and, on a re-run, the comments of
     /// every ticket owed one, then send every write still owed, then every comment owed.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one send: admit, read, write each board, then comment on each board"
+    )]
     fn send(&mut self, rerun: bool) -> Result<(), Error> {
-        let destination = self.receipts.destination.clone();
         let to_read: Vec<String> = self
             .receipts
             .tickets
@@ -386,9 +409,49 @@ impl Publishing<'_> {
         if closes == 0 && records == 0 && owed == 0 && self.owed_survivors().is_empty() {
             return Ok(());
         }
-        let comments = closes + owed + survivors;
-        self.store
-            .admit_batch(&destination, to_read.len(), closes + records, comments)?;
+        // Each board written is admitted before the one status read, with its own share.
+        let mut boards: Vec<(String, usize, usize, usize)> = Vec::new();
+        let mut count = |ticket: &str, read: usize, write: usize, comment: usize| {
+            let board = source_of(ticket);
+            if let Some(held) = boards.iter_mut().find(|(one, ..)| one == board) {
+                held.1 += read;
+                held.2 += write;
+                held.3 += comment;
+            } else {
+                boards.push((board.to_owned(), read, write, comment));
+            }
+        };
+        for ticket in &to_read {
+            count(ticket, 1, 0, 0);
+        }
+        for one in &self.receipts.tickets {
+            let record =
+                one.action == PublishAction::Record && one.outcome != PublishOutcome::Recorded;
+            let close = unconfirmed(one);
+            if record || close || owed_evidence(one) {
+                count(
+                    &one.ticket,
+                    0,
+                    usize::from(record || close),
+                    usize::from(close || owed_evidence(one)),
+                );
+            }
+        }
+        for one in self
+            .receipts
+            .survivors
+            .iter()
+            .filter(|one| one.comment.is_none())
+        {
+            count(&one.ticket, 0, 0, 1);
+        }
+        debug_assert_eq!(
+            boards.iter().map(|one| one.3).sum::<usize>(),
+            closes + owed + survivors
+        );
+        for (board, reads, updates, comments) in &boards {
+            self.store.admit_batch(board, *reads, *updates, *comments)?;
+        }
         let read: BTreeMap<String, ReadItem> = if to_read.is_empty() {
             BTreeMap::new()
         } else {
@@ -482,9 +545,25 @@ impl Publishing<'_> {
                 }
             }
         }
-        if !updates.is_empty() {
-            let answers = self.store.update_many(&destination, &updates)?;
-            for (at, answer) in sent.iter().zip(answers) {
+        // Every board's writes before any board's comments; one board's refusal stops no other
+        // board's, and leaves its own writes unconfirmed for the next run.
+        let mut refused: Option<Error> = None;
+        for (board, positions) in by_board(updates.iter().map(|update| update.item.as_str())) {
+            let part: Vec<HeldUpdate> = positions.iter().map(|at| updates[*at].clone()).collect();
+            let answers = match self.store.update_many(&board, &part) {
+                Ok(answers) => answers,
+                Err(error) => {
+                    for at in &positions {
+                        let ticket = &mut self.receipts.tickets[sent[*at]];
+                        ticket.outcome = PublishOutcome::Failed;
+                        ticket.reason = Some(error.to_string());
+                    }
+                    refused.get_or_insert(error.into());
+                    continue;
+                }
+            };
+            let written: Vec<usize> = positions.iter().map(|at| sent[*at]).collect();
+            for (at, answer) in written.iter().zip(answers) {
                 let ticket = &mut self.receipts.tickets[*at];
                 let closes = ticket.action != PublishAction::Record;
                 match answer.outcome.as_str() {
@@ -546,26 +625,35 @@ impl Publishing<'_> {
             owners.push((true, at));
         }
         if posts.is_empty() {
-            return Ok(());
+            return refused.map_or(Ok(()), Err);
         }
-        let answers = self.store.add_comments(&destination, &posts)?;
-        for ((survivor, at), (answer, post)) in
-            owners.into_iter().zip(answers.into_iter().zip(posts))
-        {
-            let Some(comment) = answer.comment.filter(|_| answer.outcome == "written") else {
-                continue;
+        for (board, positions) in by_board(posts.iter().map(|post| post.item.as_str())) {
+            let part: Vec<CommentPost> = positions.iter().map(|at| posts[*at].clone()).collect();
+            let answers = match self.store.add_comments(&board, &part) {
+                Ok(answers) => answers,
+                Err(error) => {
+                    refused.get_or_insert(error.into());
+                    continue;
+                }
             };
-            let posted = Some(PostedComment {
-                id: comment.id,
-                body: post.body,
-            });
-            if survivor {
-                self.receipts.survivors[at].comment = posted;
-            } else {
-                self.receipts.tickets[at].comment = posted;
+            for (at, (answer, post)) in positions.iter().zip(answers.into_iter().zip(part)) {
+                let (survivor, owner) = owners[*at];
+                let Some(comment) = answer.comment.filter(|_| answer.outcome == "written") else {
+                    continue;
+                };
+                let posted = Some(PostedComment {
+                    id: comment.id,
+                    body: post.body,
+                });
+                if survivor {
+                    self.receipts.survivors[owner].comment = posted;
+                } else {
+                    self.receipts.tickets[owner].comment = posted;
+                }
             }
         }
-        self.save()
+        self.save()?;
+        refused.map_or(Ok(()), Err)
     }
 
     /// Render every comment this run could post, before any store operation: a template that
@@ -1033,7 +1121,7 @@ pub fn run(settings: &Settings, args: GroomPublishArgs) -> Result<GroomPublished
             plan_path.display()
         ))
     })?;
-    let plan: PlanRecord = parse(&text, "grooming plan")?;
+    let plan: PlanRecord = parse_schema(&text, "grooming plan", BATCH_SCHEMA_VERSION)?;
     if plan.batch != id {
         return Err(Error::Refused(format!(
             "{} is batch {}'s plan, not {id}'s; next: run `onefollowup groom check --batch {id}`",

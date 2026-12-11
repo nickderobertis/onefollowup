@@ -63,6 +63,10 @@ const SHIPPED: &[(&str, &str)] = &[
         "groom-comment.md.j2",
         include_str!("../../defaults/groom-comment.md.j2"),
     ),
+    (
+        "groom-plan.md.j2",
+        include_str!("../../defaults/groom-plan.md.j2"),
+    ),
 ];
 
 /// One expandable block in the authored form: `<details>` alone, `<summary>…</summary>`, a blank

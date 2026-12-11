@@ -23,16 +23,18 @@
 //!   <batch>/<shard>/task.md         one shard's task
 //!   <batch>/<shard>/verdicts.jsonl  the verdicts its agent writes
 //!   <batch>/plan.json               what the latest passing check planned
+//!   <batch>/plan.md                 that plan as a person reads it (`groom.plan_template`)
 //!   <batch>/receipts.json           what publish sent and heard back
 //!   <batch>/report.md, report.json  what publish did, each ticket left for a person among it
 //! ```
 //!
-//! Once publish ran, the batch holds only the plan, the receipts and the reports.
+//! Once publish ran, the batch holds only the plan, its `plan.md`, the receipts and the reports.
 
 pub mod check;
 pub mod git;
 pub mod prepare;
 pub mod publish;
+pub mod select;
 
 use std::path::{Path, PathBuf};
 
@@ -103,6 +105,8 @@ pub fn groups_of(record: &GroomBatch) -> std::collections::BTreeMap<&str, &str> 
 }
 /// A batch's plan.
 pub const PLAN_RECORD: &str = "plan.json";
+/// A batch's plan as a person reads it, beside [`PLAN_RECORD`].
+pub const PLAN_MARKDOWN: &str = "plan.md";
 /// A shard's task.
 pub const TASK: &str = "task.md";
 /// A shard's verdicts.

@@ -1063,6 +1063,14 @@ pub struct GroomSettings {
     /// and a survivor's consolidation — before the marker line onefollowup appends
     /// (`builtin:` names a shipped file).
     pub comment_template: String,
+    /// The template a passing `groom check` renders `plan.md` from, beside `plan.json`
+    /// (`builtin:` names a shipped file).
+    pub plan_template: String,
+    /// The selection hook: the argv `groom prepare` runs once per board group of the listed
+    /// boards, after its built-in selection, with that group's groomable open tickets on stdin;
+    /// each ticket its stdout names is selected too. `None` runs nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select_command: Option<Vec<String>>,
 }
 
 /// The placeholders `comments.launch_command` is given, each replaced wherever an argument

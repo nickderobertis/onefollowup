@@ -1,7 +1,8 @@
 //! The grooming pass's records: the `groom` record a groomed ticket carries in its metadata,
 //! with the digest it is compared by; the verdict record a verifying agent writes, one per line
 //! of a shard's `verdicts.jsonl`; the batch and plan `groom prepare` and `groom check` write; and
-//! the receipts and report `groom publish` writes.
+//! the receipts and report `groom publish` writes; and the selection hook's stdin and stdout
+//! ([`SelectionRequest`], [`SelectionAnswer`], schema [`SELECTION_SCHEMA_VERSION`]).
 //!
 //! The batch, its snapshots and its plan are `schema_version` 2 ([`BATCH_SCHEMA_VERSION`]);
 //! every other record is `schema_version` 1 ([`SCHEMA_VERSION`]). Each refuses unknown keys. The `groom` record is the contract every
@@ -1096,4 +1097,123 @@ pub struct GroomReport {
     pub survivors: Vec<SurvivorReceipt>,
     /// Every ticket with a closing or duplicate verdict left open, for a person to decide.
     pub left_for_person: Vec<LeftForPerson>,
+}
+
+/// The schema of the selection hook's stdin and stdout.
+pub const SELECTION_SCHEMA_VERSION: u64 = 1;
+
+/// One groomable open ticket as the selection hook is handed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionTicket {
+    /// Its qualified id.
+    pub id: String,
+    /// Its board, the source it was listed from.
+    pub board: String,
+    /// Its title.
+    pub title: String,
+    /// Its status when listed.
+    pub status: HeldStatus,
+    /// Its follow-up record's kind, else the configured `default_kind`.
+    pub kind: String,
+    /// Its repositories, `host/owner/name`.
+    pub repositories: Vec<String>,
+    /// Its `groom` record, `null` when it holds none this reads.
+    pub groom: Option<GroomRecord>,
+    /// The built-in reasons that already select it, `[]` when none.
+    pub selected: Vec<String>,
+}
+
+/// What `groom prepare` hands `groom.select_command` on stdin, once per board group: every
+/// groomable open ticket of that group's boards, each once, and the default-branch commit
+/// prepare fetched of each repository they name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionRequest {
+    /// [`SELECTION_SCHEMA_VERSION`].
+    pub schema_version: u64,
+    /// The batch being prepared.
+    pub batch: String,
+    /// The group's groomable open tickets.
+    pub tickets: Vec<SelectionTicket>,
+    /// Each repository those tickets name that prepare fetched, `host/owner/name` → 40 hex.
+    pub commits: BTreeMap<String, String>,
+}
+
+impl SelectionRequest {
+    /// The format's name, as an error names it.
+    pub const FORMAT: &'static str = "grooming selection request";
+
+    /// Read a request.
+    ///
+    /// # Errors
+    ///
+    /// A request of another schema, or not of the shape.
+    pub fn parse(text: &str) -> Result<Self, FormatError> {
+        parse_schema(text, Self::FORMAT, SELECTION_SCHEMA_VERSION)
+    }
+
+    /// The request as the hook's stdin carries it: compact JSON, ending in a newline.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut text = serde_json::to_string(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+}
+
+/// One ticket the selection hook selects, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSelection {
+    /// The ticket's qualified id, one of the request's.
+    pub ticket: String,
+    /// Why the host selects it: one non-empty line, recorded as `host: <reason>`.
+    pub reason: String,
+}
+
+/// What `groom.select_command` prints on stdout: each ticket it selects, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionAnswer {
+    /// [`SELECTION_SCHEMA_VERSION`].
+    pub schema_version: u64,
+    /// The tickets it selects; `[]` selects none.
+    pub selected: Vec<HostSelection>,
+}
+
+impl SelectionAnswer {
+    /// The format's name, as an error names it.
+    pub const FORMAT: &'static str = "grooming selection answer";
+
+    /// Read an answer: schema [`SELECTION_SCHEMA_VERSION`], each reason one non-empty line.
+    ///
+    /// # Errors
+    ///
+    /// An answer of another schema, not of the shape, or with an empty or multi-line reason.
+    pub fn parse(text: &str) -> Result<Self, FormatError> {
+        let answer: Self = parse_schema(text, Self::FORMAT, SELECTION_SCHEMA_VERSION)?;
+        if let Some(one) = answer
+            .selected
+            .iter()
+            .find(|one| one.reason.trim().is_empty() || one.reason.contains('\n'))
+        {
+            return Err(FormatError::Malformed {
+                format: Self::FORMAT,
+                message: format!(
+                    "the reason for `{}` is {:?}, not one non-empty line",
+                    one.ticket, one.reason
+                ),
+            });
+        }
+        Ok(answer)
+    }
+
+    /// The answer as a hook prints it: compact JSON, ending in a newline.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut text = serde_json::to_string(self).unwrap_or_default();
+        text.push('\n');
+        text
+    }
 }

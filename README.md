@@ -46,9 +46,9 @@ library is the `onefollowup` crate.
 | `comments check --feedback <F>` | Hold a feedback dispatch's response account to its snapshot, and its batch's tickets to changing only quoted issues' tickets; `sound` says whether it breaks no rule. |
 | `comments settle --snapshot <S> [--launched <BATCH>=<FEEDBACK>]...` | List this host's items once per board written, verify every reply in one batched read, send every ticket change in one `update-many` per board written — each held to the board's Host and Owning runs fields, carrying a person's edit of them into the record — record what did not certainly land, or was withheld, in `pending.json`, name every comment no verified reply answers in `unanswered`, and move the watermark (The comment pass, below). Without `--launched`, every batch the snapshot launched. |
 | `comments answer [--since <RFC3339>] [--dry-run]` | The comment pass in one verb: gather exactly as `comments gather`, plan the launches exactly as `comments launches --snapshot` that snapshot, run `comments.launch_command` once per launch — each batch's, or each batch and board group's — in the launch list's order, and settle exactly as `comments settle --snapshot` that snapshot — always, so a batch whose command exits non-zero, or cannot start, does not stop the others and its comments are named in `unanswered` with why. Exits 1, still printing its document — every batch's exit status, `failed` naming every failed batch, `unanswered` — while any batch failed or any comment is unanswered, naming each on stderr. Refused (exit 2) without `comments.launch_command`, before anything is gathered. `--dry-run` writes no file at all — no snapshot, no watermark, nothing under the working directory or the temporary directory — and prints what would be gathered: the comments selected per batch, each excluded with its reason, and each that would be unanswered; it launches and settles nothing. |
-| `groom prepare [--full] [--dry-run] [--shard-size <N>]` | List each listed board's open tickets with their bodies (Listed boards, under Grooming below), read every comment made or edited on them since the window start in one `comments_since` read per board, fetch a blob-less clone of each repository they name, select the tickets to verify (Grooming, below), read the selected tickets' comments in one batched read across boards, and write the batch under `.onefollowup/groom/<batch>/`: a snapshot of every open ticket of each board group and one task per shard of at most `--shard-size` (`groom.shard_size`) tickets of one board. Two store operations per listed board and one more: three on the destination alone. Its result's `sources` gives each board's `open`, `not_filed` and `selected` counts. `--full` selects every open ticket; `--dry-run` answers the same counts, makes no third read and writes nothing: the clones its counts are computed from are made in temporary storage (`TMPDIR`) and removed, so the configured clones and batches are left as they were. Nothing selected answers `"shards": []` and writes no batch. |
-| `groom check --batch <ID>` | Hold every shard's `verdicts.jsonl` to the verdict rules, plan the closes, duplicate folds and survivors (Grooming, below), and hold the batch's `plan.json`, as well as the plan computed, to the protection rules. With no problem standing it writes the plan to `plan.json`, what `groom publish` sends; while any stands it exits 2, still printing its document, and writes nothing. It makes no store operation. |
-| `groom publish --batch <B>` | Send what the batch's passing check planned, once the batch is admitted: one batched status read across boards of the tickets to close or fold, one `update-many` per board written carrying each close that read still admits, each duplicate close and every verified ticket's `groom` record, and one `comment add-many` per board written of the evidence comments on the tickets shown closed, then each survivor's consolidation comment (Grooming, below). Every outcome is receipted in `receipts.json`; run again, it sends only what no receipt confirms, and on a fully receipted batch nothing. Then one batched read-back of every ticket changed, `report.md` and `report.json` in the batch directory, and every other working file retired but `plan.json` and `receipts.json`. Exits 1, still printing its document, while a write the destination refused or a read-back mismatch stands. |
+| `groom prepare [--full] [--dry-run] [--shard-size <N>]` | List each listed board's open tickets with their bodies (Listed boards, under Grooming below), read every comment made or edited on them since the window start in one `comments_since` read per board, fetch a blob-less clone of each repository they name, select the tickets to verify (Grooming, below) — the built-in rules, then `groom.select_command` once per board group when configured, which only adds — read the selected tickets' comments in one batched read across boards, and write the batch under `.onefollowup/groom/<batch>/`: a snapshot of every open ticket of each board group and one task per shard of at most `--shard-size` (`groom.shard_size`) tickets of one board. Two store operations per listed board and one more: three on the destination alone; with a relation configured and an open ticket of its `to` kind, one `task relations` read and one batched read of the related tickets besides (Re-checking a cause, under Grooming below). Its result's `sources` gives each board's `open`, `not_filed` and `selected` counts. `--full` selects every open ticket; `--dry-run` runs the selection hook too and answers the same counts, makes no third read and writes nothing: the clones its counts are computed from are made in temporary storage (`TMPDIR`) and removed, so the configured clones and batches are left as they were. Nothing selected answers `"shards": []` and writes no batch. |
+| `groom check --batch <ID>` | Hold every shard's `verdicts.jsonl` to the verdict rules, plan the closes, duplicate folds and survivors (Grooming, below), and hold the batch's `plan.json`, as well as the plan computed, to the protection rules. With no problem standing it writes the plan to `plan.json`, what `groom publish` sends, and `plan.md` beside it, the plan as a person reads it; while any stands it exits 2, still printing its document, writes nothing and removes any `plan.md` an earlier check left. It makes no store operation. |
+| `groom publish --batch <B>` | Send what the batch's passing check planned, once the batch is admitted: one batched status read across boards of the tickets to close or fold, one `update-many` per board written carrying each close that read still admits, each duplicate close and every verified ticket's `groom` record, and one `comment add-many` per board written of the evidence comments on the tickets shown closed, then each survivor's consolidation comment (Grooming, below). Every outcome is receipted in `receipts.json`; run again, it sends only what no receipt confirms, and on a fully receipted batch nothing. Then one batched read-back of every ticket changed, `report.md` and `report.json` in the batch directory, and every other working file retired but `plan.json`, `plan.md` and `receipts.json`. Exits 1, still printing its document, while a write the destination refused or a read-back mismatch stands. |
 | `statuses` | Read the destination's statuses against the configured status roles. |
 | `kinds` | Print the effective kinds, relations, dispositions and routes, as the verifying agent reads them. |
 | `config show [--sources]` | Print the effective configuration as JSON; `--sources` names the layer each key came from. |
@@ -917,7 +917,7 @@ key, the layer its value came from.
 | `routes` | `[]` | Ordered routes (below). |
 | `hooks` | none | Commands run at named moments, and the `owner` a context file names (below). |
 | `snapshot` | `launchable_for: 24h` | How long a dry run's comment snapshot stays launchable. |
-| `groom` | `shard_size: 50`, `comment_overlap_seconds: 3600`, `max_age_days: 30`, `clones: .onefollowup/groom/clones`, `task_template: builtin:groom-task.md.j2`, `persona: builtin:groom-persona.yaml`, `comment_template: builtin:groom-comment.md.j2` | The grooming pass (Grooming, below): how many tickets one shard's task holds (at least 1); how far before a record's `verified_at` a comment is still read as possibly unseen, well past GitHub's roughly 30-second search-index lag; how many days a record stays current (at least 1); where each repository's blob-less clone is kept, a relative path read against the store's directory; the shard task's template and its persona; and the visible part of every comment `groom publish` posts, before the marker line onefollowup appends; each template a path or `builtin:`. |
+| `groom` | `shard_size: 50`, `comment_overlap_seconds: 3600`, `max_age_days: 30`, `clones: .onefollowup/groom/clones`, `task_template: builtin:groom-task.md.j2`, `persona: builtin:groom-persona.yaml`, `comment_template: builtin:groom-comment.md.j2`, `plan_template: builtin:groom-plan.md.j2`, no `select_command` | The grooming pass (Grooming, below): how many tickets one shard's task holds (at least 1); how far before a record's `verified_at` a comment is still read as possibly unseen, well past GitHub's roughly 30-second search-index lag; how many days a record stays current (at least 1); where each repository's blob-less clone is kept, a relative path read against the store's directory; the shard task's template and its persona; the visible part of every comment `groom publish` posts, before the marker line onefollowup appends; and the template a passing `groom check` renders `plan.md` from; each template a path or `builtin:`. `select_command` is the selection hook, an argv `groom prepare` runs once per board group (Incremental selection, under Grooming below); an empty one is refused. |
 | `comments` | none | `launch_command`: the argv `comments answer` runs once per launched batch, in onefollowup's working directory and environment, with `{"schema_version": 1, "batch", "feedback", "snapshot"}` on its stdin and, wherever an argument holds one, `{batch}` replaced with the batch, `{feedback}` with the path of the feedback file `comments launches` rendered for it, and `{snapshot}` with the snapshot directory. Its stdout and stderr are not printed; its exit code decides whether the pass settles. Without it `comments answer` is refused. |
 | `governor` | `enabled: true`, `floor_percent: 20`, `reserve_factor: 1`, `peak_window_seconds: 300`, `burn_history_seconds: 86400`, `min_peak_per_minute: {graphql: 40, core: 60}`, `sample_seconds: 30`, `max_content_writes_per_hour: 250`, `max_content_writes_per_minute: 40`, `state_dir: $XDG_STATE_HOME/onefollowup/governor` (else `~/.local/state/onefollowup/governor`) | How every destination call is paced against the quota its destination reports (The quota governor, below): the floor as a percentage of each window's limit, the factor on the reserve kept for others, the span others' peak burn is measured over and how long it is remembered, the least rate in points a minute others are ever assumed to spend each resource at (a resource not named, 0), the longest a reading is used before it is taken again, the most content-creating writes every onefollowup process on the host sends one backend kind in any rolling hour and minute (counts, at least 1: no backend reports GitHub's secondary content-creation limit; half its stated 500 and 80, leaving room for a second machine), and the absolute host-level directory every onefollowup process shares the governor's state in (`null` when neither `XDG_STATE_HOME` nor `HOME` names an absolute directory: the state is then the process's alone). `enabled: false` sends every call at once. |
 
@@ -1712,8 +1712,9 @@ content, for duplicate detection — `snapshot.json`, or with more than one grou
 `snapshot-<group>.json` per group — one `<batch>-<k>/task.md` per shard —
 `groom.task_template` rendered with its tickets and their comments, each repository's clone path
 and fetched default-branch commit, the snapshot's path, the verdict schema and the rules below — and the
-`verdicts.jsonl` beside it the agent writes. A passing check writes `plan.json`; publish writes
-`receipts.json`, `report.md` and `report.json`, and retires every other file of the batch. A repository
+`verdicts.jsonl` beside it the agent writes. A passing check writes `plan.json` and `plan.md`; publish writes
+`receipts.json`, `report.md` and `report.json`, and retires every other file of the batch but
+`plan.json` and `plan.md`. A repository
 `host/owner/name` is cloned from `https://host/owner/name.git` and verified at its default
 branch — the one its origin's `HEAD` names, read again on every fetch, so a repository whose
 default branch changes is followed; git's own `url.<base>.insteadOf` points that elsewhere.
@@ -1729,6 +1730,48 @@ created or edited later than its `verified_at`, or inside the overlap (later tha
 less `groom.comment_overlap_seconds`) with its id absent from the record's `overlap_comments` or
 held there with a different last-edited time. An older comment is compared by time, so is never
 new activity. A `protected` count is the selected tickets at a claimed status.
+
+**Re-checking a cause.** For each configured relation, whatever its `rollup` (which says only
+how priorities add up), an open ticket of its `to` kind is selected with the reason
+`symptoms-closed` when every ticket related to it by that relation — its children under a
+`parent` relation, each incoming link of the relation's name under a `link` one, each of the
+relation's `from` kind — is closed, at least one exists, and at least one closed after its
+`groom` record's `verified_at` (or it has no record). A symptom closed after that time is one
+whose own `groom` record was verified at or after it (grooming read it open then, and it is
+closed now), or whose source says it last changed after it; local-md says no such time, so
+there only grooming's own records tell. Prepare learns this from one `task relations` read of
+the open `to`-kind tickets and one batched read of their related tickets, made only when such a
+relation is configured. Grooming never closes a cause for this reason: the verifying agent
+judges it like any selected ticket, and once a pass has recorded it, the symptoms that pass
+weighed select it no more. Its task names, by title and link, only the symptoms on boards of the
+cause's own board group, and gives only the number of the rest.
+
+**The selection hook**, `groom.select_command`, an argv defaulting to none, lets a host add
+tickets it knows a change affects. `groom prepare`, `--dry-run` included, runs it once per board
+group of the listed boards (once for a host with no private board), after listing every board,
+fetching each repository and applying the built-in selection, in onefollowup's working directory
+and environment. A host's own command may read whatever it likes; running it per group is what
+keeps a reason written from one group's ticket away from another group's agent.
+
+- Its stdin is `{"schema_version": 1, "batch", "tickets": [{"id", "board", "title", "status",
+  "kind", "repositories", "groom", "selected"}], "commits": {"<host/owner/name>": "<40-hex>"}}`,
+  holding once each groomable open ticket of that group's boards. `board` is its source,
+  `status` its `{"category", "name"}`, `kind` its follow-up record's kind (else `default_kind`),
+  `groom` its groom record or `null`, and `selected` the built-in reasons that already select it
+  (`[]` when none); `commits` holds the fetched default-branch commit of each repository those
+  tickets name.
+- Its stdout is `{"schema_version": 1, "selected": [{"ticket", "reason"}]}`, each reason one
+  non-empty line. An invocation may name only groomable open tickets of its own group's boards.
+  Each ticket it names is selected, with `host: <reason>` added to its reasons, and that reason is
+  shown only in the task of the shard holding that ticket, and in `plan.md`. It only adds: a
+  ticket the built-in rules select stays selected whatever the hook says, and `--full` still
+  selects every open ticket.
+- Naming a ticket that is not a groomable open ticket of the invocation's own group, a non-zero
+  exit, or stdout that is not that document makes `groom prepare` exit 2, naming the command and
+  the problem, with no batch written.
+
+The batch records each selected ticket's reasons, and each shard's task shows them to the
+verifying agent.
 
 **The comment watermark** is derived on every pass and never stored: the `comments_since` read
 starts at the earliest `verified_at` among the open tickets holding a record, less the overlap,
@@ -1784,6 +1827,22 @@ what `snapshot.json` holds of it, its repositories and creation time, and is nev
 sends, so check holds it to the protection rules beside the plan it computes, and refuses one
 that breaks them without writing over it; once it is removed or corrected, check passes and
 writes its computed plan.
+
+**`plan.md`.** A passing `groom check` writes `plan.md` beside `plan.json`, rendered from the plan
+it computed with `groom.plan_template` (`builtin:groom-plan.md.j2` by default; a path or
+`builtin:` like every template), for a person — or a host's own approval step — to read before
+publishing. It opens with a count of each action (close, fold into a survivor, left for a person,
+unresolved, kept, selected), then lists, action by action and each ticket with its board: each
+close (verdict, confidence, deciding commit, evidence), each fold with its survivor, each ticket
+left for a person and why, each unresolved one, and each selected ticket's reasons, every ticket
+by title and link. The template is given `plan`: `batch`, `destination`, `counts` (`close`,
+`fold`, `left_for_person`, `unresolved`, `kept`, `selected`), and the lists `closes`, `folds`,
+`left_for_person`, `unresolved` — each entry's `ticket`, `title`, `url`, `board`, `verdict`,
+`confidence`, `evidence`, `evidence_paths`, `deciding_commit`, `repository`, `commit`,
+`root_cause`, `reason` (why it is left), `survivor` (`ticket`, `title`, `url`, `board`) and
+`reasons` — and `selected` (each selected ticket's `ticket`, `title`, `url`, `board` and
+`reasons`). A failing check writes none and removes a stale one. `groom publish` keeps it beside
+`plan.json` and `receipts.json`.
 
 **The `groom` record** is `groom publish`'s to write, through `onefollowup::formats::groom`:
 `<namespace>.groom` (`orchestrator.groom` by default) set to `{"schema_version": 1, "batch",
@@ -1898,6 +1957,8 @@ the batch id stands where they say `run`.
 | Outbox | 1 | `outbox/<batch>.json`: the staged writes `publish` sends. |
 | Groom record | 1 | A groomed ticket's `<namespace>.groom` metadata (Grooming, above), keyed `schema_version`. |
 | Verdict record | 1 | `groom/<batch>/<shard>/verdicts.jsonl`, one per line, keyed `schema_version`. |
+| Grooming selection request | 1 | `groom.select_command`'s stdin (Grooming, above), keyed `schema_version`. |
+| Grooming selection answer | 1 | `groom.select_command`'s stdout (Grooming, above), keyed `schema_version`. |
 | Grooming batch, snapshot and plan | 2 | `groom/<batch>/batch.json`, its snapshots (`snapshot.json`, or `snapshot-<group>.json` per board group) and `plan.json`, onefollowup's own working files, keyed `schema_version`. From 2: the batch's `boards` (`source`, `group`, `snapshot`) and each shard's `source` and `snapshot`, and the snapshot's `group` and `sources`; schema 1 is refused. |
 | Grooming receipts and report | 1 | `groom/<batch>/receipts.json`, what `groom publish` sent and heard back, and `report.json`, what it did, beside `report.md`; keyed `schema_version`. |
 | Governor state | 1 | `<governor.state_dir>/<backend kind>.json`: the quota governor's host-level state (The quota governor, above). A file of another schema, or one that cannot be read, is read as no history and replaced, never refused. |

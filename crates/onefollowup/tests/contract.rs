@@ -720,3 +720,93 @@ fn the_contract_document_states_every_grooming_rule_check_names() {
         "README.md's rule table names every rule `groom check` names, once"
     );
 }
+
+/// Every member name quoted in the README's code span that `opening` ends by opening: the keys
+/// a document it states holds.
+fn quoted_keys(opening: &str) -> std::collections::BTreeSet<String> {
+    let start = README.find(opening).expect("the document is stated") + opening.len();
+    let section = &README[start..];
+    let sentence = &section[..section.find('`').expect("the document ends")];
+    sentence
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|key| !key.starts_with('<'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every key `value` holds, its nested objects' and its lists' objects' among them.
+fn keys(value: &Value, found: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, member) in map {
+                found.insert(key.clone());
+                // `commits` is keyed by repository, and `groom` and `status` are records the
+                // README states elsewhere: only the document's own members are compared.
+                if key != "commits" && key != "groom" && key != "status" {
+                    keys(member, found);
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| keys(item, found)),
+        _ => {}
+    }
+}
+
+#[test]
+fn the_contract_document_states_the_selection_hooks_documents() {
+    use onefollowup::formats::groom::{
+        HeldStatus, HostSelection, SelectionAnswer, SelectionRequest, SelectionTicket,
+    };
+    let request = SelectionRequest {
+        schema_version: 1,
+        batch: GROOM.to_owned(),
+        tickets: vec![SelectionTicket {
+            id: "followups:1".to_owned(),
+            board: "followups".to_owned(),
+            title: "widgets: the save drops the size".to_owned(),
+            status: HeldStatus {
+                category: "backlog".to_owned(),
+                name: "Backlog".to_owned(),
+            },
+            kind: "root-cause".to_owned(),
+            repositories: vec!["github.com/example/widgets".to_owned()],
+            groom: None,
+            selected: Vec::new(),
+        }],
+        commits: BTreeMap::from([(
+            "github.com/example/widgets".to_owned(),
+            "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        )]),
+    };
+    assert_eq!(
+        SelectionRequest::parse(&request.render()).expect("it reads back"),
+        request
+    );
+    let mut written = std::collections::BTreeSet::new();
+    keys(&to_value(&request).expect("JSON"), &mut written);
+    assert_eq!(
+        quoted_keys("Its stdin is `"),
+        written,
+        "README.md states the selection hook's stdin as `SelectionRequest` writes it"
+    );
+    let answer = SelectionAnswer {
+        schema_version: 1,
+        selected: vec![HostSelection {
+            ticket: "followups:1".to_owned(),
+            reason: "measured regressed".to_owned(),
+        }],
+    };
+    assert_eq!(
+        SelectionAnswer::parse(&answer.render()).expect("it reads back"),
+        answer
+    );
+    let mut read = std::collections::BTreeSet::new();
+    keys(&to_value(&answer).expect("JSON"), &mut read);
+    assert_eq!(
+        quoted_keys("Its stdout is `"),
+        read,
+        "README.md states the selection hook's stdout as `SelectionAnswer` reads it"
+    );
+}

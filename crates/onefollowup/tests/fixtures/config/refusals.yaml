@@ -278,6 +278,14 @@ cases:
     key: 'groom.comment_template'
     message: 'names no shipped template'
   - document: |
+      groom: {plan_template: builtin:no-such-plan.md.j2}
+    key: 'groom.plan_template'
+    message: 'names no shipped template'
+  - document: |
+      groom: {select_command: []}
+    key: 'groom.select_command'
+    message: 'is an empty argv'
+  - document: |
       batch_id_pattern: '('
     key: 'batch_id_pattern'
     message: 'not a regular expression'

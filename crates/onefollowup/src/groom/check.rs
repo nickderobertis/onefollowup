@@ -15,7 +15,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{BATCH_RECORD, Groom, PLAN_RECORD, batch_id, git};
+use serde_json::{Value, json};
+
+use super::{BATCH_RECORD, Groom, PLAN_MARKDOWN, PLAN_RECORD, batch_id, git};
 use crate::api::{GroomCheckArgs, GroomChecked, GroomProblem};
 use crate::boards::source_of;
 use crate::config::Settings;
@@ -25,6 +27,7 @@ use crate::formats::groom::{
     PlanRecord, Protection, SelectedTicket, SnapshotTicket, Survivor, SurvivorRule, VerdictRecord,
     is_commit, parse_schema, render,
 };
+use crate::verify::template::{self, Located};
 use crate::work;
 
 /// A verdict that broke no rule, with the repository its closing commit was verified in.
@@ -633,10 +636,13 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
     }
     let checked = GroomChecked {
         batch: id.to_owned(),
-        problems: batch.problems,
+        problems: std::mem::take(&mut batch.problems),
         plan: planned,
     };
+    let markdown_path = directory.join(PLAN_MARKDOWN);
     if !checked.problems.is_empty() {
+        // A failing check leaves no `plan.md`: one a person reads describes a passing plan.
+        work::remove(&markdown_path)?;
         return Err(Error::Unpassed {
             message: format!(
                 "the grooming batch {id} breaks {} rule(s): {}; next: correct each verdict record named, then run `groom check --batch {id}` again",
@@ -655,6 +661,10 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
             answer: Box::new(checked),
         });
     }
+    let markdown = readable(&groom, &batch, &checked.plan).inspect_err(|_| {
+        // Best effort: the render's own refusal is what the caller reads.
+        let _ignored = work::remove(&markdown_path);
+    })?;
     work::write_text(
         &plan_path,
         &render(&PlanRecord {
@@ -663,7 +673,122 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
             plan: checked.plan.clone(),
         }),
     )?;
+    work::write_text(&markdown_path, &markdown)?;
     Ok(checked)
+}
+
+/// One ticket as `plan.md` names it: by title and link, with its board.
+fn named(batch: &Batch<'_>, ticket: &str) -> Value {
+    let listed = batch.open.get(ticket);
+    json!({
+        "ticket": ticket,
+        "title": listed.map_or(ticket, |one| one.title.as_str()),
+        "url": listed.and_then(|one| one.url.clone()),
+        "board": source_of(ticket),
+    })
+}
+
+/// A plan entry as `plan.md` lists it: its ticket named, its verdict and why it was selected.
+fn described(batch: &Batch<'_>, entry: &PlanEntry) -> Value {
+    let mut value = named(batch, &entry.ticket);
+    let reasons = batch
+        .selected(&entry.ticket)
+        .map(|one| one.reasons.clone())
+        .unwrap_or_default();
+    if let Value::Object(map) = &mut value {
+        for (key, member) in [
+            ("verdict", json!(entry.verdict.as_str())),
+            ("confidence", json!(entry.confidence.as_str())),
+            ("evidence", json!(entry.evidence)),
+            ("evidence_paths", json!(entry.evidence_paths)),
+            ("deciding_commit", json!(entry.deciding_commit)),
+            ("repository", json!(entry.repository)),
+            ("commit", json!(entry.commit)),
+            ("root_cause", json!(entry.root_cause)),
+            ("reason", json!(entry.left_for_person)),
+            (
+                "survivor",
+                entry
+                    .duplicate_of
+                    .as_deref()
+                    .map_or(Value::Null, |survivor| named(batch, survivor)),
+            ),
+            ("reasons", json!(reasons)),
+        ] {
+            map.insert(key.to_owned(), member);
+        }
+    }
+    value
+}
+
+/// `plan.md`: `groom.plan_template` rendered with the plan check computed, for a person.
+fn readable(groom: &Groom<'_>, batch: &Batch<'_>, plan: &GroomPlan) -> Result<String, Error> {
+    let list = |entries: &mut dyn Iterator<Item = &PlanEntry>| -> Vec<Value> {
+        entries.map(|entry| described(batch, entry)).collect()
+    };
+    let closes = list(&mut plan.fixed.iter().chain(&plan.obsolete));
+    let folds = list(&mut plan.duplicates.iter());
+    let left: Vec<Value> = plan
+        .kept
+        .iter()
+        .filter(|entry| entry.left_for_person.is_some())
+        .map(|entry| {
+            let mut value = described(batch, entry);
+            // A duplicate left for a person names the survivor check chose for its cluster.
+            if let Some(survivor) = plan
+                .survivors
+                .iter()
+                .find(|one| one.members.contains(&entry.ticket) && one.ticket != entry.ticket)
+                && let Value::Object(map) = &mut value
+            {
+                map.insert("survivor".to_owned(), named(batch, &survivor.ticket));
+            }
+            value
+        })
+        .collect();
+    let unresolved = list(&mut plan.unresolved.iter());
+    let kept = plan
+        .kept
+        .iter()
+        .filter(|entry| entry.left_for_person.is_none())
+        .count();
+    let selected: Vec<Value> = batch
+        .record
+        .selected
+        .iter()
+        .map(|one| {
+            let mut value = named(batch, &one.ticket);
+            if let Value::Object(map) = &mut value {
+                map.insert("reasons".to_owned(), json!(one.reasons));
+            }
+            value
+        })
+        .collect();
+    let located = Located::of(&groom.config.groom.plan_template, |path| {
+        groom.settings.path("groom", path)
+    });
+    Ok(template::render(
+        &located,
+        &json!({
+            "plan": {
+                "batch": batch.record.batch,
+                "destination": batch.record.destination,
+                "counts": {
+                    "close": closes.len(),
+                    "fold": folds.len(),
+                    "left_for_person": left.len(),
+                    "unresolved": unresolved.len(),
+                    "kept": kept,
+                    "selected": selected.len(),
+                },
+                "closes": closes,
+                "folds": folds,
+                "left_for_person": left,
+                "unresolved": unresolved,
+                "selected": selected,
+            },
+        }),
+    )?)
 }
 
 #[cfg(test)]

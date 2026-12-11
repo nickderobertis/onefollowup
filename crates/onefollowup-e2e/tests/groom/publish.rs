@@ -274,8 +274,14 @@ pub fn publish_closes_what_its_status_read_admits_and_leaves_the_rest(runner: &d
     kept.sort();
     assert_eq!(
         kept,
-        ["plan.json", "receipts.json", "report.json", "report.md"],
-        "publish retires every other working file"
+        [
+            "plan.json",
+            "plan.md",
+            "receipts.json",
+            "report.json",
+            "report.md"
+        ],
+        "publish retires every other working file, keeping plan.md beside plan.json"
     );
 
     // Another process changes what landed; publish run again sends nothing and reports each.

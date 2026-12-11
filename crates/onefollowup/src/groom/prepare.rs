@@ -4,7 +4,10 @@
 //! **Two store operations per listed board, then one**: each board's open-item listing (every
 //! page of its tasks at an open status category, bodies included) and one `comments_since` read
 //! of every comment made or edited on its open tickets since the window start; then one batched
-//! read across boards of the selected tickets' comments. `--dry-run` skips the last. On a shared
+//! read across boards of the selected tickets' comments. `--dry-run` skips the last. With a
+//! relation configured and an open ticket of its `to` kind, one `task relations` read and one
+//! batched read of the related tickets besides; then the selection hook, once per board group
+//! (see [`super::select`]). On a shared
 //! board only tickets holding a follow-up record are groomed; each shard is one board's, and each
 //! board group gets a snapshot of its own (see [`crate::boards`]).
 //!
@@ -21,7 +24,7 @@ use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, TASK, VERDICTS, git};
+use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, TASK, VERDICTS, git, select};
 use crate::api::{GroomPrepareArgs, GroomPrepared, GroomShard};
 use crate::boards::{Boards, source_of};
 use crate::config::Settings;
@@ -59,7 +62,7 @@ fn grooming_marker(namespace: &str) -> Regex {
 /// One open ticket as prepare reads it.
 struct Open<'a> {
     item: &'a StoreItem,
-    record: Option<Result<GroomRecord, String>>,
+    record: Option<&'a Result<GroomRecord, String>>,
     activity: Vec<&'a ListedComment>,
 }
 
@@ -77,7 +80,7 @@ fn reasons(
     if full {
         reasons.push("`--full` verifies every open ticket".to_owned());
     }
-    let record = match &open.record {
+    let record = match open.record {
         None => {
             reasons.push("it holds no groom record".to_owned());
             return Ok(reasons);
@@ -315,14 +318,14 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         );
     }
 
-    let mut selected: Vec<(&StoreItem, Vec<String>)> = Vec::new();
-    for (item, record) in items.iter().zip(records) {
+    let mut why: Vec<Vec<String>> = Vec::new();
+    for (item, record) in items.iter().zip(&records) {
         let open = Open {
             item,
-            record,
+            record: record.as_ref(),
             activity: activity.get(item.id.as_str()).cloned().unwrap_or_default(),
         };
-        let why = reasons(
+        why.push(reasons(
             groom.git(),
             &open,
             &fetched,
@@ -330,11 +333,35 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             overlap,
             max_age,
             args.full,
-        )?;
-        if !why.is_empty() {
-            selected.push((item, why));
+        )?);
+    }
+    // A cause whose every symptom has closed, then the host's own selection: each only adds.
+    let kinds: Vec<String> = items
+        .iter()
+        .map(|item| select::kind_of(&groom, item))
+        .collect();
+    let rechecked = select::symptoms_closed(&groom, &store, &boards, &items, &records, &kinds)?;
+    for (at, item) in items.iter().enumerate() {
+        if let Some((reasons, _)) = rechecked.get(&item.id) {
+            why[at].extend(reasons.iter().cloned());
         }
     }
+    let batch = format!("groom-{}", verified_at.format("%Y%m%dT%H%M%S%3fZ"));
+    select::Hook {
+        groom: &groom,
+        boards: &boards,
+        batch: &batch,
+        items: &items,
+        records: &records,
+        kinds: &kinds,
+        fetched: &fetched,
+    }
+    .run(&mut why)?;
+    let selected: Vec<(&StoreItem, Vec<String>)> = items
+        .iter()
+        .zip(why)
+        .filter(|(_, why)| !why.is_empty())
+        .collect();
     for count in &mut counts {
         count.selected = selected
             .iter()
@@ -342,7 +369,6 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             .count();
     }
 
-    let batch = format!("groom-{}", verified_at.format("%Y%m%dT%H%M%S%3fZ"));
     let directory = groom.batch(&batch);
     let groups = boards.groups();
     let snapshot_of = |board: &str| {
@@ -418,6 +444,7 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             fetched: &fetched,
             comments: &comments,
             marker: &marker,
+            rechecked: &rechecked,
         };
         written.write(&shards)?;
     }
@@ -457,6 +484,7 @@ struct Written<'a> {
     fetched: &'a BTreeMap<String, FetchedRepository>,
     comments: &'a BTreeMap<String, Vec<StoreComment>>,
     marker: &'a Regex,
+    rechecked: &'a BTreeMap<String, (Vec<String>, select::Symptoms)>,
 }
 
 impl Written<'_> {
@@ -595,6 +623,11 @@ impl Written<'_> {
                     .flatten()
                     .filter(|comment| !self.marker.is_match(&comment.body))
                     .collect();
+                let symptoms = self
+                    .rechecked
+                    .get(id)
+                    .map(|(_, symptoms)| symptoms.clone())
+                    .unwrap_or_default();
                 Some(json!({
                     "ticket": id,
                     "title": item.title,
@@ -605,6 +638,8 @@ impl Written<'_> {
                     "reasons": selected.reasons,
                     "content": item.content,
                     "comments": comments,
+                    "symptoms": symptoms.shown,
+                    "symptoms_hidden": symptoms.hidden,
                 }))
             })
             .collect();

@@ -256,6 +256,7 @@ mod tests {
             path: None,
             repositories: Vec::new(),
             created_at: None,
+            updated_at: None,
         };
         ListedTask {
             item: task.id.clone(),

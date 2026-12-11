@@ -1840,7 +1840,8 @@ ticket in that moment is overwritten.
 never sent, refused, or its answer lost — is re-read in the same order before the writes still
 sent, and left for a person unless that read still admits it; a read finding the ticket at its
 planned close holding this batch's record confirms a close whose answer was lost. The re-run's
-read also reads the comments of every ticket owed one, so a comment whose answer was lost is
+read also reads the comments of every ticket owed one, a survivor whose duplicates' closes that
+read may confirm included, so a comment whose answer was lost is
 receipted rather than posted again: a closed ticket gets its comment once, a survivor its
 consolidation comment once. Every close is sent before any comment about it, so no ticket is
 ever open with a comment saying it was closed, and a closed ticket lacks its comment only until

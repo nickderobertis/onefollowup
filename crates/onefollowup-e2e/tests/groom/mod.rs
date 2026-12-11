@@ -50,6 +50,7 @@ macro_rules! groom_journeys {
             publish::publish_closes_what_its_status_read_admits_and_leaves_the_rest,
             publish::publish_refuses_a_batch_no_check_passed,
             publish::a_refused_close_is_sent_again_by_the_rerun,
+            publish::a_rerun_receipts_what_landed_with_its_answer_lost,
             publish::a_ticket_under_review_is_claimed_and_never_closed_or_folded,
             watermark::a_partial_publish_leaves_the_refused_ticket_selected,
             watermark::an_abandoned_batch_moves_no_record,

@@ -21,8 +21,9 @@
 //!
 //! **A re-run reads only `plan.json` and `receipts.json`**, which hold every record and comment
 //! it writes from: it sends only what no receipt confirms, re-reading the status of every close
-//! no receipt confirms (in the same order) and the comments of every ticket owed one, so a
-//! comment that landed with its answer lost is not posted twice. A close whose answer was lost is
+//! no receipt confirms (in the same order) and the comments of every ticket owed one — a
+//! survivor whose duplicates' closes that read may yet confirm included — so a comment that
+//! landed with its answer lost is not posted twice. A close whose answer was lost is
 //! confirmed by that read finding the ticket at its planned close holding this batch's record.
 //! Every close is sent before any comment about it, so no ticket is ever open with a comment
 //! saying it was closed.
@@ -350,6 +351,25 @@ impl Publishing<'_> {
             .collect()
     }
 
+    /// The survivors this send may come to owe a consolidation comment: none yet posted, and a
+    /// duplicate folded into it closed or still to be confirmed — a superset of
+    /// [`Self::owed_survivors`] taken before the status read settles what it does not confirm,
+    /// so a re-run reads every survivor whose comment may have landed with its answer lost.
+    fn survivors_to_read(&self) -> Vec<usize> {
+        self.receipts
+            .survivors
+            .iter()
+            .enumerate()
+            .filter(|(_, survivor)| survivor.comment.is_none())
+            .filter(|(_, survivor)| {
+                self.folded_into(&survivor.ticket)
+                    .iter()
+                    .any(|one| one.outcome == PublishOutcome::Closed || unconfirmed(one))
+            })
+            .map(|(at, _)| at)
+            .collect()
+    }
+
     fn folded_into(&self, survivor: &str) -> Vec<&TicketReceipt> {
         self.receipts
             .tickets
@@ -375,7 +395,7 @@ impl Publishing<'_> {
             .filter(|one| unconfirmed(one) || (rerun && owed_evidence(one)))
             .map(|one| one.ticket.clone())
             .chain(
-                self.owed_survivors()
+                self.survivors_to_read()
                     .into_iter()
                     .filter(|_| rerun)
                     .map(|at| self.receipts.survivors[at].ticket.clone()),

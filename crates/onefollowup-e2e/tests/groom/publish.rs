@@ -570,3 +570,83 @@ pub fn a_ticket_under_review_is_claimed_and_never_closed_or_folded(runner: &dyn 
         );
     }
 }
+
+/// A publish whose answers were lost — its closes and comments landed, its receipts say
+/// neither — is re-run: the status read finds each close standing at its planned status with
+/// this batch's record and confirms it, and the comments read finds each grooming comment of
+/// this batch already on its ticket and receipts it, so no comment is posted twice.
+pub fn a_rerun_receipts_what_landed_with_its_answer_lost(runner: &dyn Runner) {
+    let world = World::new();
+    world.repository(WIDGETS, &[("src/a.rs", "a\n"), ("src/b.rs", "b\n")]);
+    let fix = world.commit(WIDGETS, &[("src/a.rs", "a fixed\n")], "fix the save");
+    for (id, status) in [
+        ("l-fixed", "backlog"),
+        ("l-dup", "backlog"),
+        ("l-surv", "todo"),
+    ] {
+        world.ticket(
+            id,
+            &format!("widgets: ticket {id}"),
+            status,
+            &[WIDGETS],
+            &format!("The body of {id}."),
+        );
+    }
+    let batch = world
+        .checked(runner, |id| match id {
+            "l-fixed" => verdict(id, "fixed", "high", Some(&fix), &["src/a.rs"], None),
+            "l-dup" => verdict(id, "keep", "high", None, &["src/b.rs"], Some("l-surv")),
+            _ => keep(id, &["src/b.rs"]),
+        })
+        .expect("a batch");
+    let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(published["mismatched"], json!([]), "{published:#}");
+    let landed: Vec<Vec<String>> = ["l-fixed", "l-dup", "l-surv"]
+        .iter()
+        .map(|id| world.comments(id))
+        .collect();
+    assert!(
+        landed.iter().all(|comments| comments.len() == 1),
+        "{landed:?}"
+    );
+
+    // Every answer lost: no close confirmed, no comment receipted.
+    let path = world.batch(&batch).join("receipts.json");
+    let mut receipts: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("receipts")).expect("JSON");
+    for ticket in receipts["tickets"].as_array_mut().expect("tickets") {
+        if ticket["outcome"] == "closed" {
+            ticket["outcome"] = json!("pending");
+            ticket["found"] = Value::Null;
+        }
+        ticket["comment"] = Value::Null;
+    }
+    for survivor in receipts["survivors"].as_array_mut().expect("survivors") {
+        survivor["comment"] = Value::Null;
+        survivor["named"] = json!([]);
+    }
+    std::fs::write(&path, receipts.to_string()).expect("the answers lost");
+
+    let rerun = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(rerun["mismatched"], json!([]), "{rerun:#}");
+    assert_eq!(world.status("l-fixed"), "done");
+    assert_eq!(world.status("l-dup"), "cancelled");
+    let again: Vec<Vec<String>> = ["l-fixed", "l-dup", "l-surv"]
+        .iter()
+        .map(|id| world.comments(id))
+        .collect();
+    assert_eq!(again, landed, "no comment is posted twice");
+    let receipted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("receipts")).expect("JSON");
+    for ticket in receipted["tickets"].as_array().expect("tickets") {
+        if ticket["ticket"] == World::qualified("l-surv") {
+            continue;
+        }
+        assert_eq!(ticket["outcome"], "closed", "{ticket:#}");
+        assert!(ticket["comment"]["id"].is_string(), "{ticket:#}");
+    }
+    assert!(
+        receipted["survivors"][0]["comment"]["id"].is_string(),
+        "{receipted:#}"
+    );
+}

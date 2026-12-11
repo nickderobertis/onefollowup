@@ -1,8 +1,8 @@
 # Grooming shard {{ shard }}
 
 {{ persona.system_prompt }}
-This shard is one of batch `{{ batch }}`, over the destination `{{ destination }}`. Write your
-verdicts to:
+This shard is one of batch `{{ batch }}`, over the board `{{ board }}` (the destination is
+`{{ destination }}`). Write your verdicts to:
 
     {{ verdicts }}
 
@@ -21,8 +21,8 @@ code there, and use `git log`, `git show` and `git merge-base --is-ancestor` for
 {% endfor %}
 ## Other open tickets
 
-Every open ticket of the destination, these among them, is in the snapshot below, with its
-title, status, repositories and content. Read it to find a ticket that shares one root cause
+Every open ticket this shard's boards may share a root cause with, these among them, is in the
+snapshot below, with its title, status, repositories and content. Read it to find a ticket that shares one root cause
 with one of yours, and name it in `duplicate_of`:
 
     {{ snapshot }}

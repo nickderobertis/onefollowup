@@ -1,10 +1,12 @@
-//! `groom prepare`: list a destination's open tickets, fetch each repository they name, select
-//! the tickets to verify, and write the batch the verifying agents work from.
+//! `groom prepare`: list every listed board's open tickets, fetch each repository they name,
+//! select the tickets to verify, and write the batch the verifying agents work from.
 //!
-//! **Three store operations**: the open-item listing (every page of the destination's tasks at
-//! an open status category, bodies included), one `comments_since` read of every comment made or edited on
-//! an open ticket since the window start, and one batched read of the selected tickets'
-//! comments. `--dry-run` skips the last.
+//! **Two store operations per listed board, then one**: each board's open-item listing (every
+//! page of its tasks at an open status category, bodies included) and one `comments_since` read
+//! of every comment made or edited on its open tickets since the window start; then one batched
+//! read across boards of the selected tickets' comments. `--dry-run` skips the last. On a shared
+//! board only tickets holding a follow-up record are groomed; each shard is one board's, and each
+//! board group gets a snapshot of its own (see [`crate::boards`]).
 //!
 //! **The comment window is derived on every pass, never stored**: it opens at the earliest
 //! `verified_at` among the open tickets' records, less `groom.comment_overlap_seconds`, floored

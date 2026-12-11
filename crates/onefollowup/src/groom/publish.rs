@@ -1,13 +1,15 @@
 //! `groom publish`: send what the batch's passing check planned, receipt every outcome, read
 //! back every ticket it changed, and report.
 //!
-//! **Three store operations of writes and reads, then one read-back.** One batched status read
-//! of the tickets to close or fold, made once [`Store::admit_batch`] admitted the batch, so no
-//! governor wait falls between that read and the closes; one `update-many` carrying every close
-//! the read still admits, every duplicate close and every verified ticket's `groom` record; one
-//! `comment add-many` built from that write's receipts — each closed ticket's evidence comment,
-//! then each survivor's consolidation comment naming only the duplicates shown closed. Then one
-//! batched read of every ticket changed.
+//! **A status read, the writes per board, then one read-back.** One batched status read across
+//! boards of the tickets to close or fold, made once [`Store::admit_batch`] admitted the batch,
+//! so no governor wait falls between that read and the closes; one `update-many` per board
+//! written — the store takes one source per batch write — carrying every close the read still
+//! admits, every duplicate close and every verified ticket's `groom` record, every board's before
+//! any comment, a board whose writes are refused stopping no other's; one `comment add-many` per
+//! board written built from those writes' receipts — each closed ticket's evidence comment, then
+//! each survivor's consolidation comment naming only the duplicates shown closed. Then one
+//! batched read across boards of every ticket changed.
 //!
 //! **Protection is decided by the status read**, by onefollowup's status roles: a ticket still
 //! at a non-claimable open status (the proposal or deferred role's, or one no role maps) is

@@ -1,5 +1,7 @@
 //! `comments launches`: claim a snapshot once and write one feedback file per batch it selected
-//! comments for, from the snapshot alone — no destination read.
+//! comments for, from the snapshot alone — no destination read. When the listed boards form more
+//! than one board group, one per batch and group instead, each rendered from a view of the
+//! snapshot holding only that group's items, so no group's text reaches another's dispatch.
 //!
 //! Refused, with nothing written, for a snapshot already launched; for a dry run's snapshot
 //! older than `snapshot.launchable_for`; and for a snapshot whose gathering preceded the launch

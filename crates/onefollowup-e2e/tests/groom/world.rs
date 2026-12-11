@@ -64,6 +64,7 @@ impl World {
         std::fs::write(root.join("onetaskgraph.yaml"), store).expect("the store");
         std::fs::write(root.join("onefollowup.yaml"), "{}\n").expect("the configuration");
         std::fs::create_dir_all(root.join("home/config")).expect("home");
+        std::fs::create_dir_all(root.join("bin")).expect("bin");
         std::fs::create_dir_all(root.join("repos")).expect("repos");
         std::fs::create_dir_all(root.join("tmp")).expect("a temporary directory");
         // A `file:` URL with forward slashes: git's configuration reads a backslash in a quoted
@@ -102,7 +103,10 @@ impl World {
             ),
             (
                 "PATH".to_owned(),
-                crate::isolated::search_path(None, crate::isolated::UNIX_TOOLS),
+                crate::isolated::search_path(
+                    Some(&self.root.join("bin")),
+                    crate::isolated::UNIX_TOOLS,
+                ),
             ),
             ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
             (
@@ -178,21 +182,155 @@ impl World {
 
     /// The path of the destination's ticket `id`.
     pub fn ticket_path(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{DESTINATION}-root/tasks/{id}.md"))
+        self.board_path(DESTINATION, id)
+    }
+
+    /// The path of the ticket `id` of the local-md board `board`.
+    pub fn board_path(&self, board: &str, id: &str) -> PathBuf {
+        self.root.join(format!("{board}-root/tasks/{id}.md"))
     }
 
     /// Write the destination's ticket `id`, as a person or another batch left it.
     pub fn ticket(&self, id: &str, title: &str, status: &str, repositories: &[&str], body: &str) {
+        self.board_ticket(DESTINATION, id, title, status, repositories, body, None);
+    }
+
+    /// Write the ticket `id` of the board `board`, as a person or another batch left it, its
+    /// metadata holding `record` as its follow-up record when given: a ticket onefollowup
+    /// filed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each part of a ticket's file a journey sets"
+    )]
+    pub fn board_ticket(
+        &self,
+        board: &str,
+        id: &str,
+        title: &str,
+        status: &str,
+        repositories: &[&str],
+        body: &str,
+        record: Option<&Value>,
+    ) {
         let repositories = if repositories.is_empty() {
             String::new()
         } else {
             format!("repositories: [{}]\n", repositories.join(", "))
         };
+        let metadata = record.map_or_else(String::new, |record| {
+            format!("metadata:\n  {NAMESPACE}.follow-up: {record}\n")
+        });
+        let path = self.board_path(board, id);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the board's tasks");
         std::fs::write(
-            self.ticket_path(id),
-            format!("---\ntitle: {title:?}\nstatus: {status}\npriority: low\n{repositories}---\n{body}\n"),
+            path,
+            format!("---\ntitle: {title:?}\nstatus: {status}\npriority: low\n{repositories}{metadata}---\n{body}\n"),
         )
         .expect("a ticket");
+    }
+
+    /// Replace the store with `sources`, a store's `sources:` entries beside `drafts` and the
+    /// destination, each a local-md board rooted at `<name>-root` that `onetaskgraph.yaml`
+    /// declares; and the configuration with `config`.
+    pub fn boards(&self, destination: &str, sources: &str, config: &str) {
+        let mut store = String::from(
+            "sources:\n  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n",
+        );
+        store.push_str(&format!(
+            "  {DESTINATION}:\n    plugin: local-md\n    config:\n      root: {DESTINATION}-root\n{destination}"
+        ));
+        store.push_str(sources);
+        std::fs::write(self.root.join("onetaskgraph.yaml"), store).expect("the store");
+        std::fs::write(self.root.join("onefollowup.yaml"), config).expect("the configuration");
+    }
+
+    /// Write an executable shell script `name` on the world's `PATH`.
+    pub fn script(&self, name: &str, body: &str) {
+        let path = self.root.join("bin").join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("a script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+    }
+
+    /// The item `item` (`<board>:<id>`) and its comments as the store reads them now.
+    pub fn read_item(&self, item: &str) -> ReadItem {
+        self.store()
+            .read(&[item.to_owned()], true)
+            .expect("the item reads")
+            .remove(0)
+    }
+
+    /// The item `item`'s status category as the store reads it now.
+    pub fn status_of(&self, item: &str) -> String {
+        self.read_item(item)
+            .item
+            .expect("the item is there")
+            .status
+            .category
+    }
+
+    /// The item `item`'s comments' bodies as the store reads them now.
+    pub fn comments_of(&self, item: &str) -> Vec<String> {
+        self.read_item(item)
+            .comments
+            .expect("its comments read")
+            .into_iter()
+            .map(|comment| comment.body)
+            .collect()
+    }
+
+    /// The item `item`'s `groom` record as the store reads it now.
+    pub fn groom_record_of(&self, item: &str) -> Option<Value> {
+        self.read_item(item)
+            .item
+            .expect("the item is there")
+            .metadata
+            .get(&record_key(NAMESPACE))
+            .cloned()
+    }
+
+    /// The text of the item `item`'s file.
+    pub fn item_text(&self, item: &str) -> String {
+        let (board, id) = item.split_once(':').expect("a qualified id");
+        std::fs::read_to_string(self.board_path(board, id)).expect("the item is there")
+    }
+
+    /// Add a person's comment `comment` to the item `item`, created and last edited at `at`.
+    pub fn comment_on(&self, item: &str, comment: &str, at: &str, body: &str) {
+        let (board, id) = item.split_once(':').expect("a qualified id");
+        let path = self.board_path(board, id);
+        let mut text = std::fs::read_to_string(&path).expect("the item is there");
+        if !text.contains("\n## Comments\n") {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("\n## Comments\n");
+        }
+        text.push_str(&format!(
+            "\n<!-- onetaskgraph:comment id=\"{comment}\" author=\"person\" created_at=\"{at}\" updated_at=\"{at}\" -->\n### person — {at}\n\n{body}\n\n<!-- /onetaskgraph:comment -->\n"
+        ));
+        std::fs::write(path, text).expect("the comment is written");
+    }
+
+    /// Play the verifying agents of `batch` over any boards: write each shard's
+    /// `verdicts.jsonl`, one record per ticket, from `verdict` given its qualified id.
+    pub fn verdicts_on(&self, batch: &str, verdict: impl Fn(&str) -> Value) {
+        for shard in self.batch_record(batch)["shards"]
+            .as_array()
+            .expect("shards")
+        {
+            let mut text = String::new();
+            for ticket in shard["tickets"].as_array().expect("tickets") {
+                text.push_str(&verdict(ticket.as_str().expect("an id")).to_string());
+                text.push('\n');
+            }
+            std::fs::write(shard["verdicts"].as_str().expect("a path"), text)
+                .expect("verdicts written");
+        }
     }
 
     /// The text of the destination's ticket `id`.
@@ -465,6 +603,55 @@ pub fn verdict(
         "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
         "seam_repository": null,
     })
+}
+
+/// A verdict record on the item `item` (`<board>:<id>`), naming `duplicate_of` qualified.
+pub fn verdict_on(
+    item: &str,
+    verdict: &str,
+    commit: Option<&str>,
+    paths: &[&str],
+    duplicate_of: Option<&str>,
+) -> Value {
+    json!({
+        "schema_version": 1,
+        "ticket": item,
+        "verdict": verdict,
+        "confidence": "high",
+        "evidence": format!("{item}: read what {} rests on at main", paths.join(", ")),
+        "deciding_commit": commit,
+        "evidence_paths": paths,
+        "duplicate_of": duplicate_of,
+        "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
+        "seam_repository": null,
+    })
+}
+
+/// The follow-up record of a ticket the batch `batch` filed about `root_cause` in
+/// `repository`, as this host (`host_label`) filed it: the record verify's publish writes.
+pub fn filed_record(batch: &str, root_cause: &str, repository: &str, host: &str) -> Value {
+    json!({
+        "schema": 14,
+        "root_cause": root_cause,
+        "repository": repository,
+        "created_by_run": batch,
+        "owning_runs": [batch],
+        "drafts": [format!("drafts:{batch}/drafts/x")],
+        "basis": {repository: "0123456789abcdef0123456789abcdef01234567"},
+        "verified_at": "2026-10-01T11:30:00Z",
+        "host": host,
+        "priority_estimate": "medium",
+        "board_estimate": "medium",
+        "frequency": "intermittent",
+    })
+}
+
+/// The body of a ticket filed about `cause`, its evidence `evidence`, estimating `medium`
+/// from one occurrence.
+pub fn filed_body(cause: &str, evidence: &str) -> String {
+    format!(
+        "## Root cause\n\n{cause}\n\n## Impact\n\n**Who is affected.** Users.\n**What it costs them.** Time.\n**What it costs the product owner.** Support.\n**Cost of the workaround.**\n- Applying it: none\n- Side effects on the outcome: none\n- Discovery: free\n\n- Severity: high\n- Workaround: retry the export\n- Severity with the workaround: medium\n- Priority estimate: medium (severity with the workaround medium; fires intermittently; 1 occurrence; not raised)\n\n## Evidence\n\n{evidence}\n"
+    )
 }
 
 /// A `keep` verdict on `id`, resting on `paths`.

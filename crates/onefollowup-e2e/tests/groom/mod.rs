@@ -4,6 +4,7 @@
 //! [`groom_journeys!`] with it; everything else — the world, its git repositories, its local-md
 //! destination and every assertion — is shared.
 
+pub mod across_boards;
 pub mod check;
 pub mod prepare;
 pub mod publish;
@@ -16,6 +17,9 @@ pub mod world;
 macro_rules! groom_journeys {
     ($runner:expr) => {
         $crate::groom::groom_journeys!(@each $runner;
+            across_boards::routed_and_moved_tickets_are_groomed_on_their_own_boards,
+            across_boards::a_kinds_destination_and_its_routed_board_are_groomed_and_answered,
+            across_boards::nothing_configured_lists_only_the_destination,
             prepare::shards_carry_each_agents_task,
             prepare::nothing_to_select_answers_no_shard,
             prepare::a_zero_shard_size_is_refused,

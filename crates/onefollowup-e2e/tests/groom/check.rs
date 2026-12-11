@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::world::{Runner, World};
+use super::world::{Runner, World, keep};
 
 const WIDGETS: &str = "github.com/example/widgets";
 const GADGETS: &str = "github.com/example/gadgets";
@@ -863,6 +863,37 @@ pub fn a_batch_not_prepared_is_refused(runner: &dyn Runner) {
         "{}",
         ran.stderr
     );
+
+    // A prepared batch whose verdicts, or whose plan, cannot be read as a file fails naming it.
+    world.repository(WIDGETS, &[("src/a.rs", "a\n")]);
+    world.ticket("w1", "widgets: w1", "backlog", &[WIDGETS], "The body.");
+    let prepared = world.json(runner, 0, &["groom", "prepare"]);
+    let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+    let verdicts = world.batch_record(&batch)["shards"][0]["verdicts"]
+        .as_str()
+        .expect("a path")
+        .to_owned();
+    for unreadable in [
+        std::path::PathBuf::from(&verdicts),
+        world.batch(&batch).join("plan.json"),
+    ] {
+        std::fs::create_dir_all(&unreadable).expect("a directory where a file is read");
+        let ran = runner.run(&world, &["groom", "check", "--batch", &batch]);
+        assert_eq!(ran.code, 1, "{}", ran.stderr);
+        assert!(
+            ran.stderr.contains(&format!(
+                "{}: could not be read",
+                unreadable
+                    .file_name()
+                    .expect("a file name")
+                    .to_string_lossy()
+            )),
+            "{}",
+            ran.stderr
+        );
+        std::fs::remove_dir(&unreadable).expect("removed");
+        world.verdicts(&batch, |id| keep(id, &["src/a.rs"]));
+    }
 }
 
 pub fn an_unchanged_duplicate_target_wins_by_seam_repository(runner: &dyn Runner) {

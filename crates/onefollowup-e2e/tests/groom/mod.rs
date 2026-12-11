@@ -6,8 +6,10 @@
 
 pub mod across_boards;
 pub mod board_groups;
+pub mod by_kind;
 pub mod cause_recheck;
 pub mod check;
+pub mod fix_check;
 pub mod prepare;
 pub mod publish;
 pub mod selection;
@@ -54,6 +56,10 @@ macro_rules! groom_journeys {
             selection_hook::the_hook_runs_per_board_group_and_keeps_each_reason_to_its_group,
             cause_recheck::a_cause_whose_symptoms_all_closed_is_rechecked_and_never_closed_for_it,
             cause_recheck::without_a_relation_prepare_reads_no_relations,
+            by_kind::kinds_hold_duplicates_and_causes_and_publish_writes_each_edge_once,
+            by_kind::without_a_relation_grooming_reads_and_writes_no_edges,
+            fix_check::a_kinds_fix_check_runs_once_and_decides_what_it_can,
+            fix_check::a_fix_checks_fixed_leaves_protected_tickets_to_a_person,
             cause_recheck::a_rechecked_causes_task_names_only_its_own_groups_symptoms,
             publish::publish_closes_what_its_status_read_admits_and_leaves_the_rest,
             publish::publish_refuses_a_batch_no_check_passed,

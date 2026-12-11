@@ -579,6 +579,35 @@ pub fn a_board_refusing_its_writes_stops_no_other_board(runner: &dyn Runner) {
         .collect();
     folded.sort_unstable();
     assert_eq!(folded, ["routed:r-also", "routed:r-dup"], "{checked:#}");
+    // A plan.json edited to fold across boards is refused, and kept, until corrected.
+    let plan_path = world.batch(&batch).join("plan.json");
+    let saved = std::fs::read_to_string(&plan_path).expect("the plan");
+    let mut edited: Value = serde_json::from_str(&saved).expect("JSON");
+    for entry in edited["plan"]["duplicates"]
+        .as_array_mut()
+        .expect("duplicates")
+    {
+        entry["duplicate_of"] = json!("followups:d-fixed");
+    }
+    std::fs::write(&plan_path, edited.to_string()).expect("the plan edited");
+    let across = world.json(runner, 2, &["groom", "check", "--batch", &batch]);
+    let named: Vec<String> = across["problems"]
+        .as_array()
+        .expect("problems")
+        .iter()
+        .filter(|one| one["rule"] == "duplicate-across-boards")
+        .map(Value::to_string)
+        .collect();
+    assert_eq!(named.len(), 2, "{across:#}");
+    assert!(
+        named
+            .iter()
+            .all(|one| one.contains("followups:d-fixed") && one.contains("routed:r-")),
+        "each refusal names both tickets: {named:?}"
+    );
+    std::fs::write(&plan_path, &saved).expect("the plan corrected");
+    let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(checked["problems"], json!([]), "{checked:#}");
 
     for item in FOLDED {
         inline_metadata(&world, item);

@@ -486,7 +486,9 @@ fn ticket_sources_name_only_sources_the_store_declares() {
     assert_eq!(error.key, "ticket_sources");
     assert_eq!(error.origin, file_origin(&directory));
     assert!(
-        error.message.contains("`nowhere` is no source the store declares")
+        error
+            .message
+            .contains("`nowhere` is no source the store declares")
             && error.message.contains("accepted, followups"),
         "{error}"
     );

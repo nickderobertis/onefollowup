@@ -397,6 +397,12 @@ pub fn publish_refuses_a_batch_no_check_passed(runner: &dyn Runner) {
     std::fs::remove_file(&batch_json).expect("removed");
     refused(&checked, 1, "batch.json: could not be read");
     std::fs::write(&batch_json, held).expect("restored");
+    // Nor can one whose snapshot is gone.
+    let snapshot = world.batch(&checked).join("snapshot.json");
+    let held = std::fs::read_to_string(&snapshot).expect("snapshot.json");
+    std::fs::remove_file(&snapshot).expect("removed");
+    refused(&checked, 1, "snapshot.json: could not be read");
+    std::fs::write(&snapshot, held).expect("restored");
 
     // A comment template writing a marker itself is refused before any ticket is closed.
     std::fs::write(

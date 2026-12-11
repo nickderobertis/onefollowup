@@ -123,8 +123,8 @@ pub enum GroomRule {
     DuplicateOfSelf,
     /// A verdict names a duplicate that is no open ticket of the snapshot.
     DuplicateOfUnknown,
-    /// A verdict names a duplicate in another board group.
-    DuplicateAcrossGroups,
+    /// A verdict names a duplicate on another board, in its board group or another.
+    DuplicateAcrossBoards,
     /// A verdict names a ticket its shard does not list.
     UnknownTicket,
     /// A shard's ticket has no verdict.
@@ -160,7 +160,7 @@ impl GroomRule {
         Self::RootCauseRequired,
         Self::DuplicateOfSelf,
         Self::DuplicateOfUnknown,
-        Self::DuplicateAcrossGroups,
+        Self::DuplicateAcrossBoards,
         Self::UnknownTicket,
         Self::MissingVerdict,
         Self::DuplicateVerdict,
@@ -187,7 +187,7 @@ impl GroomRule {
             Self::RootCauseRequired => "root-cause-required",
             Self::DuplicateOfSelf => "duplicate-of-self",
             Self::DuplicateOfUnknown => "duplicate-of-unknown",
-            Self::DuplicateAcrossGroups => "duplicate-across-groups",
+            Self::DuplicateAcrossBoards => "duplicate-across-boards",
             Self::UnknownTicket => "unknown-ticket",
             Self::MissingVerdict => "missing-verdict",
             Self::DuplicateVerdict => "duplicate-verdict",

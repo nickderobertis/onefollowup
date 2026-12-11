@@ -59,19 +59,17 @@ impl Batch<'_> {
         self.record.open.get(ticket).copied()
     }
 
-    /// The board group of the ticket `ticket`.
-    fn group(&self, ticket: &str) -> Option<&str> {
-        self.groups.get(source_of(ticket)).copied()
-    }
-
-    /// Why a duplicate link from `ticket` to `other` crosses board groups, when it does.
-    fn across_groups(&self, ticket: &str, other: &str) -> Option<String> {
-        let (one, two) = (self.group(ticket), self.group(other));
+    /// Why a duplicate link from `ticket` to `other` crosses boards, when it does: the store
+    /// closes a duplicate only into a survivor on its own board, and a board group's boards
+    /// share no fold either.
+    fn across_boards(&self, ticket: &str, other: &str) -> Option<String> {
+        let (one, two) = (source_of(ticket), source_of(other));
         (one != two).then(|| {
+            let group = |board: &str| self.groups.get(board).copied().unwrap_or("none");
             format!(
-                "`{ticket}` (board group `{}`) and `{other}` (board group `{}`) are in different board groups, which nothing joins: each private board is groomed on its own",
-                one.unwrap_or("none"),
-                two.unwrap_or("none")
+                "`{ticket}` (board `{one}`, board group `{}`) and `{other}` (board `{two}`, board group `{}`) are on different boards, and the store closes a duplicate only into a ticket of its own board",
+                group(one),
+                group(two)
             )
         })
     }
@@ -214,11 +212,11 @@ fn verdicts<'a>(batch: &mut Batch<'a>) -> Result<Vec<Judged<'a>>, Error> {
                 continue;
             }
             if let Some(other) = &verdict.duplicate_of
-                && let Some(why) = batch.across_groups(&ticket, other)
+                && let Some(why) = batch.across_boards(&ticket, other)
             {
                 batch.problem(
                     Some(&ticket),
-                    GroomRule::DuplicateAcrossGroups,
+                    GroomRule::DuplicateAcrossBoards,
                     format!("`duplicate_of` names `{other}`: {why}"),
                 );
                 continue;
@@ -538,12 +536,12 @@ fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Er
         if let Some(why) = entry
             .duplicate_of
             .as_deref()
-            .and_then(|other| batch.across_groups(ticket, other))
+            .and_then(|other| batch.across_boards(ticket, other))
         {
             batch.problem(
                 Some(ticket),
-                GroomRule::DuplicateAcrossGroups,
-                format!("{what} folds `{ticket}` across board groups: {why}"),
+                GroomRule::DuplicateAcrossBoards,
+                format!("{what} folds `{ticket}` across boards: {why}"),
             );
         }
         match batch.protection(ticket) {

@@ -1699,8 +1699,10 @@ destination is the one board, with the same store calls as before.
 **Board groups.** Each listed board declared `visibility: private` in the store is a group of
 its own; every other listed board shares one group. Each shard holds one board's tickets, each
 group has its own snapshot, and a shard's task names only its group's: no text of one group's
-tickets reaches another group's task or snapshot. A duplicate across groups is refused
-(`duplicate-across-groups`); one between two boards of the shared group is planned as any other.
+tickets reaches another group's task or snapshot. A duplicate across boards is refused
+(`duplicate-across-boards`), whether the two boards share a group or not: the store closes a
+duplicate only into a ticket of its own board. One between two tickets of one board is planned
+as any other.
 
 **The batch**, `.onefollowup/groom/<batch>/` (`<batch>` is `groom-<UTC stamp>`), holds
 `batch.json` (what prepare listed, fetched and selected, each board with its group and snapshot,
@@ -1758,7 +1760,7 @@ of the snapshot, or `null`); `root_cause` (one line, set exactly when `duplicate
 | `deciding-commit` | A `fixed` or `obsolete` verdict names no `deciding_commit`, or another verdict names one. |
 | `root-cause-required` | It names `duplicate_of` and no `root_cause`. |
 | `duplicate-of-self`, `duplicate-of-unknown` | `duplicate_of` names the ticket itself, or no groomable open ticket of the batch's snapshots. |
-| `duplicate-across-groups` | `duplicate_of` — or a plan's fold — joins two tickets of different board groups, naming both: nothing joins a private board's tickets to another board's. |
+| `duplicate-across-boards` | `duplicate_of` — or a plan's fold — joins two tickets of different boards, in one board group or two, naming both: the store closes a duplicate only into a ticket of its own board, and nothing joins a private board's tickets to another board's. |
 | `unknown-ticket` | It names a ticket its shard does not list. |
 | `missing-verdict`, `duplicate-verdict` | A shard's ticket has no verdict record, or more than one. |
 | `low-confidence-close` | A `fixed` or `obsolete` verdict is `low` confidence. |

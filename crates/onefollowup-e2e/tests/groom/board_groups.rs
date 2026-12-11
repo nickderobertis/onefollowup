@@ -1,8 +1,8 @@
 //! Board groups: each listed board the store declares `visibility: private` is a group of its
 //! own, and every other listed board shares one. No text of one group's tickets — titles,
 //! bodies, comments, related tickets — reaches another group's grooming task or snapshot, nor
-//! any file a comment-pass launch is handed or pointed to; a duplicate across groups is refused,
-//! and one between two shared boards is planned.
+//! any file a comment-pass launch is handed or pointed to; a duplicate across boards is refused,
+//! across groups or within one, and one between two tickets of one board is planned.
 //!
 //! Every board's text carries a token of its own (`zqfollowups`, `zqaccepted`, `zqvaulta`,
 //! `zqvaultb`) that no id, path or repository name holds, so a leak is a token found where it
@@ -136,8 +136,8 @@ fn holds_none(text: &str, tokens: &[&str], what: &str) {
 /// One grooming batch over a shared destination and `accepted`, and the private `vault-a` and
 /// `vault-b`, each ticket's comment distinctive: every shard is one board's, each shared task
 /// and its snapshot hold no private board's text, each private task and its snapshot no other
-/// board's; a duplicate across groups is refused naming both tickets, and one between the two
-/// shared boards is planned.
+/// board's; a duplicate across boards — across groups, or between the two shared boards — is
+/// refused naming both tickets, and one between two tickets of one board is planned.
 #[allow(
     clippy::too_many_lines,
     reason = "four boards' tickets filed, then each shard's task and snapshot read and checked"
@@ -211,22 +211,30 @@ pub fn each_private_board_is_groomed_apart(runner: &dyn Runner) {
         "followups:f-one" => verdict_on(item, "keep", None, &["src/a.rs"], Some("vault-a:va-one")),
         _ => keep(item),
     });
-    let refused = world.json(runner, 2, &["groom", "check", "--batch", &batch]);
-    let across: Vec<&Value> = refused["problems"]
-        .as_array()
-        .expect("problems")
-        .iter()
-        .filter(|one| one["rule"] == "duplicate-across-groups")
-        .collect();
-    assert_eq!(across.len(), 1, "{refused:#}");
-    let named = across[0].to_string();
-    assert!(
-        named.contains("followups:f-one") && named.contains("vault-a:va-one"),
-        "the refusal names both tickets: {named}"
-    );
+    // A fold across groups, and one across two boards of the shared group: the store closes a
+    // duplicate only into a ticket of its own board, so both are refused naming both tickets.
+    for other in ["vault-a:va-one", "accepted:a-one"] {
+        world.verdicts_on(&batch, |item| match item {
+            "followups:f-one" => verdict_on(item, "keep", None, &["src/a.rs"], Some(other)),
+            _ => keep(item),
+        });
+        let refused = world.json(runner, 2, &["groom", "check", "--batch", &batch]);
+        let across: Vec<&Value> = refused["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .filter(|one| one["rule"] == "duplicate-across-boards")
+            .collect();
+        assert_eq!(across.len(), 1, "{refused:#}");
+        let named = across[0].to_string();
+        assert!(
+            named.contains("followups:f-one") && named.contains(other),
+            "the refusal names both tickets: {named}"
+        );
+    }
 
     world.verdicts_on(&batch, |item| match item {
-        "followups:f-one" => verdict_on(item, "keep", None, &["src/a.rs"], Some("accepted:a-one")),
+        "followups:f-one" => verdict_on(item, "keep", None, &["src/a.rs"], Some("followups:f-two")),
         _ => keep(item),
     });
     let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
@@ -245,8 +253,8 @@ pub fn each_private_board_is_groomed_apart(runner: &dyn Runner) {
     pair.sort_unstable();
     assert_eq!(
         pair,
-        ["accepted:a-one", "followups:f-one"],
-        "a fold between two shared boards is planned: {checked:#}"
+        ["followups:f-one", "followups:f-two"],
+        "a fold between two tickets of one board is planned: {checked:#}"
     );
 }
 

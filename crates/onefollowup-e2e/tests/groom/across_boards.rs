@@ -483,3 +483,176 @@ pub fn nothing_configured_lists_only_the_destination(runner: &dyn Runner) {
     );
     assert!(world.batch(batch).join("snapshot.json").is_file());
 }
+
+/// Rewrite the item `item`'s follow-up metadata onto one line — as another tool might leave it —
+/// which local-md refuses to set a key of: every write to it is refused until a person tidies it
+/// back ([`tidy`]).
+fn inline_metadata(world: &World, item: &str) {
+    let (board, id) = item.split_once(':').expect("a qualified id");
+    let text = world.item_text(item);
+    let from = format!("metadata:\n  {NAMESPACE}.follow-up: ");
+    assert!(text.contains(&from), "{item} holds its record: {text}");
+    let (head, rest) = text.split_once(&from).expect("the record");
+    let (record, tail) = rest.split_once('\n').expect("a line");
+    std::fs::write(
+        world.board_path(board, id),
+        format!("{head}metadata: {{{NAMESPACE}.follow-up: {record}}}\n{tail}"),
+    )
+    .expect("edited");
+}
+
+/// Undo [`inline_metadata`], as a person tidying the item would.
+fn tidy(world: &World, item: &str) {
+    let (board, id) = item.split_once(':').expect("a qualified id");
+    let text = world.item_text(item);
+    let from = format!("metadata: {{{NAMESPACE}.follow-up: ");
+    let (head, rest) = text.split_once(&from).expect("the one-line record");
+    // The record is JSON on one line; the flow mapping's own `}` closes that line.
+    let (record, tail) = rest
+        .split_once("}\n")
+        .expect("the one-line record ends its line");
+    std::fs::write(
+        world.board_path(board, id),
+        format!("{head}metadata:\n  {NAMESPACE}.follow-up: {record}\n{tail}"),
+    )
+    .expect("tidied");
+}
+
+/// A destination routing `LEDGER`'s tickets to `routed`, where the routed board refuses the
+/// fold writes publish sends it: the destination's close still lands with its evidence comment,
+/// the folded tickets are neither closed nor commented on — so no ticket carries a comment about
+/// a close that was never receipted, the survivor's consolidation included — and once a person
+/// tidies them the re-run sends only the routed board's writes and then the comments still owed.
+#[allow(
+    clippy::too_many_lines,
+    reason = "a publish refused on one of two boards, then its re-run"
+)]
+pub fn a_board_refusing_its_writes_stops_no_other_board(runner: &dyn Runner) {
+    const FOLDED: [&str; 2] = ["routed:r-dup", "routed:r-also"];
+    let world = World::new();
+    world.boards(
+        "    routes:\n      - repositories: [\"github.com/example/ledger\"]\n        to: routed\n",
+        "  routed:\n    plugin: local-md\n    config:\n      root: routed-root\n",
+        &format!("host_label: {HOST}\n"),
+    );
+    world.repository(WIDGETS, &[("src/a.rs", "a\n")]);
+    world.repository(LEDGER, &[("src/close.rs", "close\n")]);
+    let fix = world.commit(WIDGETS, &[("src/a.rs", "a fixed\n")], "fix a");
+    world.ticket(
+        "d-fixed",
+        "widgets: the save loses the size",
+        "backlog",
+        &[WIDGETS],
+        "Seen once.",
+    );
+    // The survivor is at Todo, which a fold never closes, so the cluster folds into it.
+    for (item, status, cause) in [
+        ("routed:r-surv", "todo", "the-close-double-counts"),
+        ("routed:r-dup", "backlog", "the-close-counts-refunds-twice"),
+        ("routed:r-also", "backlog", "the-close-repeats-refunds"),
+    ] {
+        filed(
+            &world,
+            item,
+            status,
+            LEDGER,
+            cause,
+            &filed_body(cause, "Seen once."),
+        );
+    }
+    let prepared = world.json(runner, 0, &["groom", "prepare"]);
+    let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+    world.verdicts_on(&batch, |item| match item {
+        "followups:d-fixed" => verdict_on(item, "fixed", Some(&fix), &["src/a.rs"], None),
+        "routed:r-dup" | "routed:r-also" => {
+            verdict_on(item, "keep", None, &["src/close.rs"], Some("routed:r-surv"))
+        }
+        _ => verdict_on(item, "keep", None, &["src/close.rs"], None),
+    });
+    let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(checked["problems"], json!([]), "{checked:#}");
+    let mut folded: Vec<&str> = checked["plan"]["duplicates"]
+        .as_array()
+        .expect("duplicates")
+        .iter()
+        .map(|entry| entry["ticket"].as_str().expect("an id"))
+        .collect();
+    folded.sort_unstable();
+    assert_eq!(folded, ["routed:r-also", "routed:r-dup"], "{checked:#}");
+
+    for item in FOLDED {
+        inline_metadata(&world, item);
+    }
+    let refused = world.json(runner, 1, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(world.status_of("followups:d-fixed"), "done");
+    assert_eq!(
+        world.comments_of("followups:d-fixed").len(),
+        1,
+        "the destination's close and its evidence comment land"
+    );
+    for item in FOLDED {
+        assert_eq!(
+            world.status_of(item),
+            "backlog",
+            "{item}'s fold was refused"
+        );
+        assert!(
+            world.comments_of(item).is_empty(),
+            "{item} carries no comment about a close never receipted"
+        );
+    }
+    assert!(
+        world.comments_of("routed:r-surv").is_empty(),
+        "the survivor's comment waits for its duplicates' closes"
+    );
+    let ops = operations(&refused);
+    for written in [DESTINATION, "routed"] {
+        assert!(
+            ops.contains(&("update-many".to_owned(), written.to_owned())),
+            "{written}'s writes were sent: {ops:?}"
+        );
+    }
+    assert!(
+        !ops.contains(&("comment-add-many".to_owned(), "routed".to_owned())),
+        "no comment is sent to the routed board: {ops:?}"
+    );
+    let markdown =
+        std::fs::read_to_string(refused["report"].as_str().expect("a path")).expect("report.md");
+    assert!(
+        markdown.contains("## Failed")
+            && FOLDED
+                .iter()
+                .all(|item| markdown.contains(&format!("`{item}`"))),
+        "{markdown}"
+    );
+
+    for item in FOLDED {
+        tidy(&world, item);
+    }
+    let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(published["mismatched"], json!([]), "{published:#}");
+    let ops = operations(&published);
+    assert!(
+        !ops.contains(&("update-many".to_owned(), DESTINATION.to_owned()))
+            && !ops.contains(&("comment-add-many".to_owned(), DESTINATION.to_owned())),
+        "the destination's receipted writes and comment are not sent again: {ops:?}"
+    );
+    assert!(
+        ops.contains(&("update-many".to_owned(), "routed".to_owned())),
+        "{ops:?}"
+    );
+    assert_eq!(
+        world.comments_of("followups:d-fixed").len(),
+        1,
+        "the destination's comment is not posted again"
+    );
+    for item in FOLDED {
+        assert_eq!(world.status_of(item), "cancelled", "{item}");
+        assert_eq!(world.comments_of(item).len(), 1, "{item}'s comment, once");
+    }
+    let survivor = world.comments_of("routed:r-surv");
+    assert_eq!(survivor.len(), 1, "{survivor:?}");
+    for item in FOLDED {
+        assert!(survivor[0].contains(item), "{}", survivor[0]);
+    }
+}

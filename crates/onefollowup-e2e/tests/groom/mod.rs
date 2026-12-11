@@ -22,6 +22,7 @@ macro_rules! groom_journeys {
             across_boards::routed_and_moved_tickets_are_groomed_on_their_own_boards,
             across_boards::a_kinds_destination_and_its_routed_board_are_groomed_and_answered,
             across_boards::nothing_configured_lists_only_the_destination,
+            across_boards::a_board_refusing_its_writes_stops_no_other_board,
             board_groups::each_private_board_is_groomed_apart,
             board_groups::each_private_boards_comments_are_answered_apart,
             shared_boards::shared_boards_groom_only_filed_tickets_and_leave_unmapped_statuses_to_people,

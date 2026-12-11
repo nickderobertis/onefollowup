@@ -69,6 +69,10 @@ cases:
     key: 'dispositions'
     message: 'catalogues no disposition'
   - document: |
+      dispositions: [{name: d, description: D, requires: [reason, ticket], settles: false}]
+    key: 'dispositions[0].settles'
+    message: 'files nothing'
+  - document: |
       kinds: [{name: k, description: K, identity: x}]
       default_kind: k
     key: 'kinds[0].identity'

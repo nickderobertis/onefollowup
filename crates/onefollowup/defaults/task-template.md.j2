@@ -15,7 +15,7 @@
     fields           map name -> {description}: the fields a ticket records.
     relations        list of {name, description}: the relations a ticket may carry to
                      another item (for `onefollowup ticket relate`).
-    dispositions     list of {name, description, requires}.
+    dispositions     list of {name, description, requires, settles}.
     statuses         map role -> {category, description, protected, selected}.
     rubric           the policy's rubric ({levels, areas, guidance, impact_lines,
                      no_workaround, impact_parts, workaround_costs}).
@@ -114,6 +114,7 @@ Every draft and input takes exactly one of these:
 {% for disposition in dispositions -%}
 - **`{{ disposition.name }}`**: {{ disposition.description | trim }}
   {%- if disposition.requires %} Requires: {% for r in disposition.requires %}`{{ r }}`{% if not loop.last %}, {% endif %}{% endfor %}.{% endif %}
+  {%- if not disposition.settles %} Does not settle: the input stays open for the batch's next pass.{% endif %}
 {% endfor %}
 ## What to do, in order
 
@@ -261,7 +262,18 @@ staged on it, or it is listed in the answer's `dismissed` as
 `{"item": "<the candidate's id>", "reason": "<one sentence: why its root cause differs>"}`. A `reason` is one or two sentences, in your words, of
 why it became this. Every answer the file already holds was given by an earlier pass and is
 carried forward as it stands: never change, remove or re-answer one, and add answers only
-for what it does not answer yet.
+for what it does not answer yet. The one change an earlier answer takes is an **addition**:
+where its disposition requires a ticket, rewrite it with the same disposition and kind and
+every root cause it names plus each new one this batch files for the same input.
+{%- set unsettling = dispositions | rejectattr("settles") | map(attribute="name") | list %}
+{%- if unsettling %}
+
+**{% for d in unsettling %}`{{ d }}`{% if not loop.last %}, {% endif %}{% endfor %} {% if unsettling | length == 1 %}does{% else %}do{% endif %} not settle an input.**
+Give one to an input whose root cause is not ready to file yet: `check` holds it to what it
+requires, the answer is never carried, and the batch's next pass asks for the input again,
+when it may take any answer. While any input's answer does not settle, `onefollowup settle`
+closes nothing and the batch stays open.
+{%- endif %}
 
 **`onefollowup check` is what says the answers are complete.** It refuses each draft or input
 that is unanswered or answered twice, whose kind or disposition is unknown or not allowed

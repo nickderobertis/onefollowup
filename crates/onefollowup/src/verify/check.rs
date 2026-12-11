@@ -18,7 +18,9 @@ use crate::api::{BatchArgs, Checked, Problem, RefusedWrite, SCHEMA_VERSION};
 use crate::config::{Duplicates, Requirement, Settings};
 use crate::error::Error;
 use crate::formats::batch::{BatchState, Input};
-use crate::formats::dispositions::{CarriedDispositions, DispositionEntry, Dispositions};
+use crate::formats::dispositions::{
+    self, Answer, CarriedDispositions, DispositionEntry, Dispositions,
+};
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::verify::context::Batch;
 use crate::verify::relations::{Graph, Scope};
@@ -203,18 +205,20 @@ fn answers(
     let config = batch.config;
     let carried: Option<CarriedDispositions> = work::read(&batch.work.carried(&batch.batch))?;
     let written: Option<Dispositions> = work::read(&batch.work.dispositions(&batch.batch))?;
-    let mut entries: Vec<DispositionEntry> = carried
-        .map(|carried| carried.dispositions)
-        .unwrap_or_default();
-    // An earlier pass's answers stand as they are, so the duplicate rule holds only new ones.
-    let carried_count = entries.len();
-    for entry in written.iter().flat_map(|written| &written.dispositions) {
-        if !entries.contains(entry) {
-            entries.push(entry.clone());
-        }
-    }
-    let mut by_input: BTreeMap<&str, Vec<&DispositionEntry>> = BTreeMap::new();
-    for entry in &entries {
+    // An earlier pass's answers stand as they are, so the duplicate rule holds only new ones,
+    // an addition among them.
+    let entries = dispositions::answers(
+        carried
+            .as_ref()
+            .map_or(&[][..], |carried| &carried.dispositions),
+        written
+            .as_ref()
+            .map_or(&[][..], |written| &written.dispositions),
+        |name| config.files_ticket(name),
+    );
+    let mut by_input: BTreeMap<&str, Vec<&Answer>> = BTreeMap::new();
+    for answer in &entries {
+        let entry = &answer.entry;
         if !state.inputs.iter().any(|input| input.id == entry.draft) {
             problems.push(problem(
                 &entry.draft,
@@ -222,7 +226,7 @@ fn answers(
             ));
             continue;
         }
-        by_input.entry(&entry.draft).or_default().push(entry);
+        by_input.entry(&entry.draft).or_default().push(answer);
     }
     let staged_slugs: Vec<String> = all_writes(state, outbox)
         .filter_map(|write| match write {
@@ -254,8 +258,8 @@ fn answers(
             ));
             continue;
         }
-        let entry = given[0];
-        let carried = entries[..carried_count].contains(entry);
+        let entry = &given[0].entry;
+        let carried = given[0].carried;
         let Some(kind_name) = &entry.kind else {
             problems.push(problem(
                 &input.id,
@@ -270,11 +274,7 @@ fn answers(
             ));
             continue;
         };
-        let Some(disposition) = config
-            .dispositions
-            .iter()
-            .find(|one| one.name == entry.disposition)
-        else {
+        let Some(disposition) = config.disposition(&entry.disposition) else {
             problems.push(problem(
                 &input.id,
                 format!(

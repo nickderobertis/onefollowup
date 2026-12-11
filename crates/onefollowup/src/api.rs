@@ -417,6 +417,10 @@ pub struct Settled {
     /// a whole call — that keeps its publish open; empty when the batch settled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<UnresolvedWrite>,
+    /// Each input whose latest answer names a disposition that does not settle, by qualified
+    /// id: while any is, `settle` closes nothing and the batch stays open for another pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsettled: Vec<String>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,

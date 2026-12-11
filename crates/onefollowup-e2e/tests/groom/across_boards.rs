@@ -17,8 +17,9 @@ pub const FILED_BY: &str = "nightly-2026-11-01";
 pub const HOST: &str = "groom-host";
 
 /// The answering agent of the comment pass, as a shell script `answer-batch <batch> <feedback>
-/// <snapshot>`: for each comment its feedback file quotes, in order, it posts the reply the file
-/// shapes on the comment's item — on whichever board it is — and records it in the account.
+/// <snapshot>`: it records its arguments and standard input under `calls/<pid>/`, then for each
+/// comment its feedback file quotes, in order, posts the reply the file shapes on the comment's
+/// item — on whichever board it is — and records it in the account.
 /// Where `edit` names a line of the ticket's file, it replaces it with `edit`'s second part: a
 /// ticket change settle writes.
 pub fn answering_agent(world: &World, edit: Option<(&str, &str)>) {
@@ -33,7 +34,11 @@ pub fn answering_agent(world: &World, edit: Option<(&str, &str)>) {
     world.script(
         "answer-batch",
         &format!(
-            r#"fb="$2"
+            r#"call="{root}/calls/$$"
+mkdir -p "$call"
+printf '%s\n' "$@" > "$call/args"
+cat > "$call/stdin"
+fb="$2"
 stem=$(basename "$fb" .md)
 work="{root}/tmp/$stem"
 mkdir -p "$work"
@@ -94,7 +99,7 @@ pub fn sources(printed: &Value) -> Vec<(String, u64, u64, u64)> {
 }
 
 /// The board of every shard of `batch` holds every ticket of it, each shard one board's.
-fn one_board_per_shard(world: &World, batch: &str) -> Vec<String> {
+pub fn one_board_per_shard(world: &World, batch: &str) -> Vec<String> {
     let mut boards = Vec::new();
     for shard in world.batch_record(batch)["shards"]
         .as_array()

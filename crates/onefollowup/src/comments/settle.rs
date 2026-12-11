@@ -550,11 +550,24 @@ pub fn settle(
                 ..HeldUpdate::default()
             });
         }
-        if let Some(launch) = results
-            .iter_mut()
-            .find(|launch| launch.batch == write.batch)
+        // Counted on the launch that quoted the item — its board group's, when a batch launched
+        // once per group — and otherwise on the batch's first.
+        if let Some(at) = accounts
+            .iter()
+            .position(|account| {
+                account.batch == write.batch
+                    && account
+                        .quoted
+                        .iter()
+                        .any(|one| one.issue == write.update.item)
+            })
+            .or_else(|| {
+                results
+                    .iter()
+                    .position(|launch| launch.batch == write.batch)
+            })
         {
-            launch.writes += 1;
+            results[at].writes += 1;
         }
     }
     if !drafts.is_empty() {

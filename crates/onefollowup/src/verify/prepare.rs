@@ -17,7 +17,7 @@ use crate::config::{DecidedBy, Duplicates, PriorityModel, Settings};
 use crate::error::Error;
 use crate::formats::Versioned;
 use crate::formats::batch::{BatchState, Input, Read};
-use crate::formats::dispositions::{CarriedDispositions, DispositionEntry, Dispositions};
+use crate::formats::dispositions::{self, CarriedDispositions, DispositionEntry, Dispositions};
 use crate::formats::draft::DraftRecord;
 use crate::formats::existing_tickets::ExistingTickets;
 use crate::store::{Search, SearchIn, Store};
@@ -155,17 +155,30 @@ fn drafts(
     Ok((inputs, project))
 }
 
-/// Every answer the batch already holds: the carried ones, then the answers file's.
+/// Every settling answer the batch already holds — the carried ones, each addition in its
+/// place, then the answers file's — and the answers file without the answers that do not
+/// settle, so this pass asks for those inputs again.
 fn answers(batch: &Batch<'_>) -> Result<(Vec<DispositionEntry>, Option<Dispositions>), Error> {
+    let config = batch.config;
     let carried: Option<CarriedDispositions> = work::read(&batch.work.carried(&batch.batch))?;
-    let written: Option<Dispositions> = work::read(&batch.work.dispositions(&batch.batch))?;
-    let mut entries = carried
-        .map(|carried| carried.dispositions)
-        .unwrap_or_default();
-    for entry in written.iter().flat_map(|written| &written.dispositions) {
-        if !entries.contains(entry) {
-            entries.push(entry.clone());
-        }
+    let mut written: Option<Dispositions> = work::read(&batch.work.dispositions(&batch.batch))?;
+    let entries = dispositions::answers(
+        carried
+            .as_ref()
+            .map_or(&[][..], |carried| &carried.dispositions),
+        written
+            .as_ref()
+            .map_or(&[][..], |written| &written.dispositions),
+        |name| config.files_ticket(name),
+    )
+    .into_iter()
+    .map(|answer| answer.entry)
+    .filter(|entry| config.settles(&entry.disposition))
+    .collect();
+    if let Some(written) = &mut written {
+        written
+            .dispositions
+            .retain(|entry| config.settles(&entry.disposition));
     }
     Ok((entries, written))
 }

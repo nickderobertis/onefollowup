@@ -97,6 +97,28 @@ pub struct Config {
     pub groom: GroomSettings,
 }
 
+impl Config {
+    /// The catalogued disposition `name`.
+    #[must_use]
+    pub fn disposition(&self, name: &str) -> Option<&Disposition> {
+        self.dispositions.iter().find(|one| one.name == name)
+    }
+
+    /// Whether the catalogued disposition `name` files a ticket: it requires `ticket`.
+    #[must_use]
+    pub fn files_ticket(&self, name: &str) -> bool {
+        self.disposition(name)
+            .is_some_and(|one| one.requires.contains(&Requirement::Ticket))
+    }
+
+    /// Whether an answer given the disposition `name` settles its input: an uncatalogued one
+    /// does, since `check` refuses it before anything else reads it.
+    #[must_use]
+    pub fn settles(&self, name: &str) -> bool {
+        self.disposition(name).is_none_or(|one| one.settles)
+    }
+}
+
 /// A status role: what a ticket's status means to the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -835,6 +857,15 @@ pub struct Disposition {
     pub description: String,
     /// What an input given it carries.
     pub requires: Vec<Requirement>,
+    /// Whether an answer given it settles its input. One that does not is never carried to
+    /// the batch's next pass, which asks for the input again, and keeps `settle` from closing
+    /// the batch; it files nothing, so it may not require `ticket`.
+    #[serde(default = "settles")]
+    pub settles: bool,
+}
+
+fn settles() -> bool {
+    true
 }
 
 /// What a disposition requires an input to carry.

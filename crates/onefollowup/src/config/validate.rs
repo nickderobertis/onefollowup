@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use super::types::{
     CONTEXT_FILE, Cardinality, Config, DecidedBy, Duplicates, GovernorSettings, PriorityModel,
-    RelationStore, Rollup,
+    RelationStore, Requirement, Rollup,
 };
 use crate::store;
 
@@ -161,6 +161,14 @@ pub fn validate(config: &Config) -> Result<(), Refusal> {
         );
     }
     unique(catalogue.iter().copied(), "dispositions")?;
+    for (index, disposition) in config.dispositions.iter().enumerate() {
+        if !disposition.settles && disposition.requires.contains(&Requirement::Ticket) {
+            return refuse(
+                format!("dispositions[{index}].settles"),
+                "is `false` while `requires` names `ticket`: an answer that does not settle its input files nothing, so drop `ticket` or let it settle".to_owned(),
+            );
+        }
+    }
     if let Some(defaults) = &config.default_dispositions {
         subset(defaults, &catalogue, "default_dispositions")?;
     }

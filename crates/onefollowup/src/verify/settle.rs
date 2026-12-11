@@ -17,6 +17,7 @@ use crate::api::{
 use crate::config::CONTEXT_FILE;
 use crate::config::Settings;
 use crate::error::Error;
+use crate::formats::dispositions::{self, CarriedDispositions, Dispositions};
 use crate::formats::outbox::StagedWrite;
 use crate::formats::pending::{PendingEntry, PendingState};
 use crate::formats::receipts::{BoundaryDetail, BoundarySurface, Outcome, Receipt};
@@ -116,6 +117,46 @@ fn holds(pending: &[PendingEntry], entry: &PendingEntry) -> bool {
 pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
     let batch = Batch::new(settings, &args.batch)?;
     hook::check_owner(&batch, batch.config.hooks.batch_settled.as_ref())?;
+    let unsettled = unsettled(&batch)?;
+    if !unsettled.is_empty() {
+        let message = format!(
+            "batch `{}` is not settled: {} {} a disposition that does not settle — {}; nothing was read back or closed out, no hook ran and nothing was retired, so the batch stays open; next: run `onefollowup prepare --batch {}`, which asks for {} again, answer {} once {} root cause is ready, then run `onefollowup check`, `onefollowup publish` and `onefollowup settle --batch {}`",
+            batch.batch,
+            unsettled.len(),
+            if unsettled.len() == 1 {
+                "input is answered with"
+            } else {
+                "inputs are answered with"
+            },
+            unsettled.join(", "),
+            batch.batch,
+            if unsettled.len() == 1 { "it" } else { "each" },
+            if unsettled.len() == 1 { "it" } else { "each" },
+            if unsettled.len() == 1 {
+                "its"
+            } else {
+                "each one's"
+            },
+            batch.batch
+        );
+        return Err(Error::Unresolved {
+            message,
+            answer: Box::new(Settled {
+                schema_version: SCHEMA_VERSION,
+                batch: batch.batch.clone(),
+                read_back: 0,
+                confirmed: 0,
+                hook: None,
+                retired: Vec::new(),
+                pending: 0,
+                needs_attention: true,
+                unresolved: Vec::new(),
+                unsettled,
+                store_operations: Vec::new(),
+                governed: crate::api::Governed::default(),
+            }),
+        });
+    }
     let mut state = batch.state()?;
     let journal = journal::read(&batch)?;
     let mut pending = landing::pending(&batch)?;
@@ -318,6 +359,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         pending: pending_count,
         needs_attention,
         unresolved,
+        unsettled: Vec::new(),
         store_operations: Vec::new(),
         governed: crate::api::Governed::default(),
     };
@@ -439,6 +481,29 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
         settled.governed = crate::api::Governed::of(store);
     }
     Ok(settled)
+}
+
+/// Each input whose latest answer does not settle it, by qualified id, sorted.
+fn unsettled(batch: &Batch<'_>) -> Result<Vec<String>, Error> {
+    let config = batch.config;
+    let carried: Option<CarriedDispositions> = work::read(&batch.work.carried(&batch.batch))?;
+    let written: Option<Dispositions> = work::read(&batch.work.dispositions(&batch.batch))?;
+    let mut inputs: Vec<String> = dispositions::answers(
+        carried
+            .as_ref()
+            .map_or(&[][..], |carried| &carried.dispositions),
+        written
+            .as_ref()
+            .map_or(&[][..], |written| &written.dispositions),
+        |name| config.files_ticket(name),
+    )
+    .into_iter()
+    .filter(|answer| !config.settles(&answer.entry.disposition))
+    .map(|answer| answer.entry.draft)
+    .collect();
+    inputs.sort();
+    inputs.dedup();
+    Ok(inputs)
 }
 
 /// `terms`, each in backticks, joined by commas.

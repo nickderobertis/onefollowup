@@ -339,6 +339,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 pending: 0,
                 needs_attention: false,
                 unresolved: Vec::new(),
+                unsettled: Vec::new(),
                 store_operations: Vec::new(),
                 governed: Governed::default(),
             })),

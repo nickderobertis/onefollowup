@@ -12,12 +12,12 @@ use super::world::{Runner, World, ago, shell_path};
 
 const WIDGETS: &str = "github.com/example/widgets";
 /// The configuration running [`hook`].
-const HOOKED: &str = "groom:\n  select_command: [select-hook]\n";
+pub const HOOKED: &str = "groom:\n  select_command: [select-hook]\n";
 
 /// The selection hook as a shell script `select-hook`: it keeps each invocation's stdin under
 /// `calls/`, then fails when `answers/exit` exists, else prints `answers/<board>.json` for the
 /// first board whose ticket its stdin holds, else `answers/default.json`, else selects nothing.
-fn hook(world: &World) {
+pub fn hook(world: &World) {
     let root = shell_path(&world.root);
     let boards = BOARDS.map(|(board, _)| board).join(" ");
     world.script(
@@ -41,7 +41,7 @@ echo '{{"schema_version": 1, "selected": []}}'"#
 
 /// Make the hook answer `answer` for the invocation holding a ticket of `board`, or for every
 /// invocation (`default`).
-fn answer(world: &World, board: &str, answer: &Value) {
+pub fn answer(world: &World, board: &str, answer: &Value) {
     std::fs::write(
         world.root.join(format!("answers/{board}.json")),
         answer.to_string(),

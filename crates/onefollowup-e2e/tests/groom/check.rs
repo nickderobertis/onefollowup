@@ -2,7 +2,8 @@
 //! named by rule and ticket at exit 2 with no plan written, and once corrected a plan that keeps
 //! each cluster's survivor by the priority order, drops closing members from clusters, leaves
 //! protected tickets' closing and duplicate verdicts for a person, and closes a
-//! definitely-outdated Todo ticket. A `plan.json` breaking the protection rules is refused and
+//! definitely-outdated Todo ticket, with the `plan.md` a person reads beside it, which a failing
+//! check removes and publish keeps. A `plan.json` breaking the protection rules is refused and
 //! kept as it is until it is put right.
 
 use std::collections::BTreeMap;
@@ -233,6 +234,36 @@ impl Batch {
         self.world.batch(&self.id).join("plan.json")
     }
 
+    fn markdown_path(&self) -> std::path::PathBuf {
+        self.world.batch(&self.id).join("plan.md")
+    }
+
+    /// Each ticket the batch's snapshot holds, by id: how `plan.md` names it — by title and,
+    /// where the store gives one, link — with its board.
+    fn named(&self) -> BTreeMap<String, String> {
+        let snapshot: Value = serde_json::from_str(
+            &std::fs::read_to_string(self.world.batch(&self.id).join("snapshot.json"))
+                .expect("the snapshot"),
+        )
+        .expect("JSON");
+        snapshot["tickets"]
+            .as_array()
+            .expect("tickets")
+            .iter()
+            .map(|one| {
+                let id = one["ticket"].as_str().expect("an id");
+                let title = one["title"].as_str().expect("a title");
+                let linked = one["url"]
+                    .as_str()
+                    .map_or_else(|| title.to_owned(), |url| format!("[{title}]({url})"));
+                (
+                    id.to_owned(),
+                    format!("{linked} (`{id}`, board `followups`)"),
+                )
+            })
+            .collect()
+    }
+
     /// Check refuses at exit 2 naming `rule` for `ticket`, and writes no plan over what stands.
     fn refuses(&self, runner: &dyn Runner, ticket: &str, rule: &str, case: &str) {
         let before = std::fs::read_to_string(self.plan_path()).ok();
@@ -353,6 +384,10 @@ pub fn verdicts_are_held_to_the_rules_and_planned(runner: &dyn Runner) {
         batch.write(&verdicts, &extra);
         batch.refuses(runner, ticket, rule, case);
         assert!(!batch.plan_path().exists(), "{case}: no plan is written");
+        assert!(
+            !batch.markdown_path().exists(),
+            "{case}: no plan.md is written"
+        );
     }
 
     batch.write(good, &[]);
@@ -496,6 +531,226 @@ pub fn verdicts_are_held_to_the_rules_and_planned(runner: &dyn Runner) {
         assert_eq!(entry(plan, "kept", ticket)["left_for_person"], Value::Null);
     }
     assert_eq!(ids(&plan["unresolved"]), ["u1"]);
+
+    readable_plan(runner, &batch);
+}
+
+/// The `plan.md` a passing check wrote beside `plan.json`: a count of each action, then each
+/// close with its verdict, confidence, deciding commit and evidence, each fold with its survivor,
+/// each ticket left for a person with why, each unresolved one, and each selected ticket's
+/// reasons, every ticket by title, link and board. A failing check removes it; publish keeps it.
+fn readable_plan(runner: &dyn Runner, batch: &Batch) {
+    let text =
+        std::fs::read_to_string(batch.markdown_path()).expect("a passing check writes plan.md");
+    let named = batch.named();
+    let name = |ticket: &str| named[&t(ticket)].clone();
+    let section = |heading: &str| -> String {
+        let start = text
+            .find(&format!("## {heading}\n"))
+            .unwrap_or_else(|| panic!("plan.md has `## {heading}`: {text}"));
+        let rest = &text[start + heading.len() + 4..];
+        rest[..rest.find("\n## ").unwrap_or(rest.len())].to_owned()
+    };
+    for (action, count) in [
+        ("Close", 4),
+        ("Fold into a survivor", 4),
+        ("Left for a person", 4),
+        ("Unresolved", 1),
+        ("Kept", 5),
+        ("Selected", 17),
+    ] {
+        assert!(
+            text.contains(&format!("| {action} | {count} |")),
+            "plan.md counts {count} {action}: {text}"
+        );
+    }
+    let closes = section("Close");
+    for (ticket, verdict, confidence, commit) in [
+        ("o1", "fixed", "high", &batch.fix),
+        ("o8", "fixed", "high", &batch.fix),
+        ("t1", "fixed", "high", &batch.fix),
+        ("o2", "obsolete", "medium", &batch.first),
+    ] {
+        assert!(
+            closes.contains(&format!(
+                "- {}: `{verdict}`, {confidence} confidence, decided by `{commit}` on `{WIDGETS}`.",
+                name(ticket)
+            )),
+            "plan.md closes {ticket}: {closes}"
+        );
+        assert!(
+            closes.contains(&format!("{ticket}: read what")),
+            "{ticket}'s evidence: {closes}"
+        );
+    }
+    let folds = section("Fold into a survivor");
+    for (ticket, survivor) in [("o3", "q1"), ("o4", "p1"), ("o5", "g1"), ("o6", "o7")] {
+        assert!(
+            folds.contains(&format!("- {} into {}", name(ticket), name(survivor))),
+            "plan.md folds {ticket} into {survivor}: {folds}"
+        );
+    }
+    let left = section("Left for a person");
+    for (ticket, why) in [
+        ("q1", "never closes"),
+        ("q2", "never folds"),
+        ("t2", "closes only on a high-confidence verdict"),
+        ("t4", "never folds as a duplicate"),
+    ] {
+        let line = left
+            .lines()
+            .find(|line| line.starts_with(&format!("- {}", name(ticket))))
+            .unwrap_or_else(|| panic!("plan.md leaves {ticket} for a person: {left}"));
+        assert!(
+            line.contains(why),
+            "{ticket} is left because it {why}: {line}"
+        );
+    }
+    let unresolved = section("Unresolved");
+    assert!(
+        unresolved.contains(&format!("- {}: u1: read what", name("u1"))),
+        "{unresolved}"
+    );
+    let reasons = section("Why each ticket was selected");
+    for ticket in named.keys() {
+        assert!(
+            reasons.contains(&format!("- {}: it holds no groom record", named[ticket])),
+            "plan.md gives {ticket}'s reasons: {reasons}"
+        );
+    }
+
+    // Every member README.md documents reaches a configured `groom.plan_template`.
+    every_plan_member_reaches_the_template(runner, batch);
+
+    // A failing check removes it, a passing one writes it again, and publish keeps it.
+    let mut broken = batch.good.clone();
+    broken.remove(&t("u1"));
+    batch.write(&broken, &[]);
+    batch.check(runner, 2);
+    assert!(
+        !batch.markdown_path().exists(),
+        "a failing check leaves no plan.md"
+    );
+    batch.write(&batch.good, &[]);
+    batch.check(runner, 0);
+    assert_eq!(
+        std::fs::read_to_string(batch.markdown_path()).expect("plan.md again"),
+        text
+    );
+    batch
+        .world
+        .json(runner, 0, &["groom", "publish", "--batch", &batch.id]);
+    assert_eq!(
+        std::fs::read_to_string(batch.markdown_path()).expect("publish keeps plan.md"),
+        text
+    );
+    assert!(
+        batch.plan_path().exists(),
+        "publish keeps plan.json beside it"
+    );
+}
+
+/// The `plan` members README.md's `plan.md` paragraph documents, each list entry's and the
+/// counts' among them.
+const PLAN_MEMBERS: [&str; 6] = [
+    "batch",
+    "destination",
+    "counts",
+    "closes",
+    "folds",
+    "selected",
+];
+const COUNTS: [&str; 6] = [
+    "close",
+    "fold",
+    "left_for_person",
+    "unresolved",
+    "kept",
+    "selected",
+];
+const ENTRY_MEMBERS: [&str; 15] = [
+    "ticket",
+    "title",
+    "url",
+    "board",
+    "verdict",
+    "confidence",
+    "evidence",
+    "evidence_paths",
+    "deciding_commit",
+    "repository",
+    "commit",
+    "root_cause",
+    "reason",
+    "survivor",
+    "reasons",
+];
+
+/// A `groom.plan_template` path printing `plan` as JSON renders every member README.md
+/// documents, and README.md's `plan.md` paragraph names each.
+fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
+    let world = &batch.world;
+    std::fs::create_dir_all(world.root.join("vars")).expect("vars");
+    std::fs::write(world.root.join("vars/plan.md.j2"), "{{ plan | tojson }}").expect("a template");
+    std::fs::write(
+        world.root.join("onefollowup.yaml"),
+        "groom:\n  plan_template: vars/plan.md.j2\n",
+    )
+    .expect("the configuration");
+    batch.check(runner, 0);
+    let plan: Value =
+        serde_json::from_str(&std::fs::read_to_string(batch.markdown_path()).expect("plan.md"))
+            .expect("the template printed JSON");
+    let readme = include_str!("../../../../README.md");
+    let paragraph = &readme[readme.find("**`plan.md`.**").expect("documented")..];
+    let paragraph = &paragraph[..paragraph.find("\n\n").expect("one paragraph")];
+    let documented = |name: &str| {
+        assert!(
+            paragraph.contains(&format!("`{name}`")),
+            "README.md documents `{name}`: {paragraph}"
+        );
+    };
+    let lists = ["closes", "folds", "left_for_person", "unresolved"];
+    let mut top: Vec<&str> = PLAN_MEMBERS.to_vec();
+    top.extend(lists);
+    let mut held: Vec<&str> = plan
+        .as_object()
+        .expect("plan")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    held.sort_unstable();
+    top.sort_unstable();
+    top.dedup();
+    assert_eq!(held, top, "every member of `plan`");
+    for name in PLAN_MEMBERS.iter().chain(&lists).chain(&COUNTS) {
+        documented(name);
+    }
+    for count in COUNTS {
+        assert!(plan["counts"][count].is_u64(), "counts.{count}: {plan:#}");
+    }
+    for list in lists {
+        for entry in plan[list].as_array().expect("a list") {
+            for member in ENTRY_MEMBERS {
+                assert!(
+                    entry.get(member).is_some(),
+                    "{list} entries hold `{member}`: {entry:#}"
+                );
+                documented(member);
+            }
+        }
+    }
+    let folded = &plan["folds"][0]["survivor"];
+    for member in ["ticket", "title", "url", "board"] {
+        assert!(folded.get(member).is_some(), "a survivor holds `{member}`");
+    }
+    for member in ["ticket", "title", "url", "board", "reasons"] {
+        assert!(
+            plan["selected"][0].get(member).is_some(),
+            "selected holds `{member}`"
+        );
+    }
+    std::fs::write(world.root.join("onefollowup.yaml"), "{}\n").expect("the configuration");
 }
 
 pub fn malformed_verdict_records_are_refused_by_rule(runner: &dyn Runner) {

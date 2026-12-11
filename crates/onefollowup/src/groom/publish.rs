@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_RECORD, batch_id, git};
+use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, PLAN_MARKDOWN, PLAN_RECORD, batch_id, git};
 use crate::api::{GroomPublishArgs, GroomPublished};
 use crate::boards::source_of;
 use crate::config::{Settings, StatusRole};
@@ -63,7 +63,13 @@ pub const REPORT: &str = "report.md";
 pub const REPORT_RECORD: &str = "report.json";
 
 /// The files a published batch keeps: what a re-run reads, and its reports.
-const KEPT: [&str; 4] = [PLAN_RECORD, RECEIPTS_RECORD, REPORT, REPORT_RECORD];
+const KEPT: [&str; 5] = [
+    PLAN_RECORD,
+    PLAN_MARKDOWN,
+    RECEIPTS_RECORD,
+    REPORT,
+    REPORT_RECORD,
+];
 
 fn held(item: &StoreItem) -> HeldStatus {
     HeldStatus {

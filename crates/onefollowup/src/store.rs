@@ -224,6 +224,10 @@ pub struct StoreItem {
     /// When its source says it was created, RFC 3339. Not part of any record, as above.
     #[serde(skip)]
     pub created_at: Option<String>,
+    /// When its source says it last changed, RFC 3339; a source that does not say (local-md)
+    /// gives none. Not part of any record, as above.
+    #[serde(skip)]
+    pub updated_at: Option<String>,
 }
 
 impl StoreItem {
@@ -254,6 +258,9 @@ impl StoreItem {
                 .collect(),
             created_at: task
                 .created_at
+                .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
+            updated_at: task
+                .updated_at
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)),
         }
     }

@@ -6,10 +6,12 @@
 
 pub mod across_boards;
 pub mod board_groups;
+pub mod cause_recheck;
 pub mod check;
 pub mod prepare;
 pub mod publish;
 pub mod selection;
+pub mod selection_hook;
 pub mod shared_boards;
 pub mod watermark;
 pub mod workload;
@@ -47,6 +49,12 @@ macro_rules! groom_journeys {
             selection::overlap_comments_select_by_what_the_record_holds,
             selection::an_older_record_holds_the_comment_read_back,
             selection::a_record_this_does_not_read_selects_its_ticket,
+            selection_hook::the_hook_adds_what_the_host_names_and_never_unselects,
+            selection_hook::a_hook_that_fails_or_misnames_refuses_the_pass,
+            selection_hook::the_hook_runs_per_board_group_and_keeps_each_reason_to_its_group,
+            cause_recheck::a_cause_whose_symptoms_all_closed_is_rechecked_and_never_closed_for_it,
+            cause_recheck::without_a_relation_prepare_reads_no_relations,
+            cause_recheck::a_rechecked_causes_task_names_only_its_own_groups_symptoms,
             publish::publish_closes_what_its_status_read_admits_and_leaves_the_rest,
             publish::publish_refuses_a_batch_no_check_passed,
             publish::a_refused_close_is_sent_again_by_the_rerun,

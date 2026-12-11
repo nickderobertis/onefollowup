@@ -23,7 +23,7 @@ const VAULT_A: &str = "github.com/example/vaulta";
 const VAULT_B: &str = "github.com/example/vaultb";
 
 /// Each listed board, with the token its text carries.
-const BOARDS: [(&str, &str); 4] = [
+pub const BOARDS: [(&str, &str); 4] = [
     (DESTINATION, "zqfollowups"),
     ("accepted", "zqaccepted"),
     ("vault-a", "zqvaulta"),
@@ -31,7 +31,7 @@ const BOARDS: [(&str, &str); 4] = [
 ];
 
 /// The boards whose text a group may hold: the shared group's two, or a private board alone.
-fn allowed(board: &str) -> &'static [&'static str] {
+pub fn allowed(board: &str) -> &'static [&'static str] {
     match board {
         "vault-a" => &["vault-a"],
         "vault-b" => &["vault-b"],
@@ -40,7 +40,7 @@ fn allowed(board: &str) -> &'static [&'static str] {
 }
 
 /// The tokens of every board outside `board`'s group.
-fn foreign(board: &str) -> Vec<&'static str> {
+pub fn foreign(board: &str) -> Vec<&'static str> {
     BOARDS
         .iter()
         .filter(|(other, _)| !allowed(board).contains(other))
@@ -49,7 +49,7 @@ fn foreign(board: &str) -> Vec<&'static str> {
 }
 
 /// The token of `board`.
-fn token(board: &str) -> &'static str {
+pub fn token(board: &str) -> &'static str {
     BOARDS
         .iter()
         .find(|(name, _)| *name == board)
@@ -62,7 +62,7 @@ fn token(board: &str) -> &'static str {
 /// The destination and `accepted` are declared public, and the store's write policy — its
 /// commands doubled as scripts — classifies the vault repositories private and passes every
 /// other write.
-fn world(extra: &str) -> World {
+pub fn world(extra: &str) -> World {
     let world = World::new();
     world.script(
         "repository-visibility",
@@ -105,7 +105,7 @@ fn repository(board: &str) -> &'static str {
 
 /// File the ticket `item` on its board, its title, body and a person's comment each carrying
 /// its board's token followed by `role`.
-fn distinctive(world: &World, item: &str, role: &str, comment: Option<&str>) {
+pub fn distinctive(world: &World, item: &str, role: &str, comment: Option<&str>) {
     let board = item.split_once(':').expect("a qualified id").0;
     let mark = format!("{}{role}", token(board));
     filed(
@@ -127,7 +127,7 @@ fn distinctive(world: &World, item: &str, role: &str, comment: Option<&str>) {
 }
 
 /// Fail naming `what` and the token when `text` holds any of `tokens`.
-fn holds_none(text: &str, tokens: &[&str], what: &str) {
+pub fn holds_none(text: &str, tokens: &[&str], what: &str) {
     for token in tokens {
         assert!(!text.contains(token), "{what} holds `{token}`: {text}");
     }

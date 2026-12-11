@@ -376,6 +376,17 @@ pub fn validate(config: &Config) -> Result<(), Refusal> {
             "is an empty argv".to_owned(),
         );
     }
+    if config
+        .groom
+        .select_command
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        return refuse(
+            "groom.select_command".to_owned(),
+            "is an empty argv".to_owned(),
+        );
+    }
     if let Some(owner) = &config.hooks.owner {
         for (part, value) in [
             ("session", Some(&owner.session)),

@@ -1,0 +1,56 @@
+{#-
+  `plan.md`: what a passing `groom check` planned, for a person to read before `groom publish`
+  sends it. Rendered with `plan` (README.md's "Grooming" documents every member): its counts,
+  then each close, fold, ticket left for a person, unresolved ticket and selected ticket.
+-#}
+{%- macro link(one) -%}
+{% if one.url %}[{{ one.title }}]({{ one.url }}){% else %}{{ one.title }}{% endif %} (`{{ one.ticket }}`, board `{{ one.board }}`)
+{%- endmacro -%}
+# Grooming plan for batch `{{ plan.batch }}`
+
+| Action | Tickets |
+|---|---|
+| Close | {{ plan.counts.close }} |
+| Fold into a survivor | {{ plan.counts.fold }} |
+| Left for a person | {{ plan.counts.left_for_person }} |
+| Unresolved | {{ plan.counts.unresolved }} |
+| Kept | {{ plan.counts.kept }} |
+| Selected | {{ plan.counts.selected }} |
+
+## Close
+{% for one in plan.closes %}
+- {{ link(one) }}: `{{ one.verdict }}`, {{ one.confidence }} confidence, decided by `{{ one.deciding_commit }}` on `{{ one.repository }}`.
+  {{ one.evidence | trim | replace("\n", "\n  ") }}
+{%- else %}
+None.
+{%- endfor %}
+
+## Fold into a survivor
+{% for one in plan.folds %}
+- {{ link(one) }} into {{ link(one.survivor) }}{% if one.root_cause %}: {{ one.root_cause }}{% endif %}.
+  {{ one.evidence | trim | replace("\n", "\n  ") }}
+{%- else %}
+None.
+{%- endfor %}
+
+## Left for a person
+{% for one in plan.left_for_person %}
+- {{ link(one) }}: `{{ one.verdict }}`, {{ one.confidence }} confidence{% if one.survivor %}, a duplicate of {{ link(one.survivor) }}{% endif %}. Left because {{ one.reason }}.
+  {{ one.evidence | trim | replace("\n", "\n  ") }}
+{%- else %}
+None.
+{%- endfor %}
+
+## Unresolved
+{% for one in plan.unresolved %}
+- {{ link(one) }}: {{ one.evidence | trim | replace("\n", " ") }}
+{%- else %}
+None.
+{%- endfor %}
+
+## Why each ticket was selected
+{% for one in plan.selected %}
+- {{ link(one) }}: {{ one.reasons | join("; ") }}
+{%- else %}
+None.
+{%- endfor %}

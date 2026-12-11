@@ -75,6 +75,15 @@ Every key is required, and no other key is read: `null` where the schema allows 
 - Opened at: {{ ticket.url }}{% endif %}
 - Repositories: {% for repository in ticket.repositories %}`{{ repository }}`{% if not loop.last %}, {% endif %}{% else %}none named{% endfor %}
 - Selected because: {{ ticket.reasons | join("; ") }}
+{% if ticket.symptoms or ticket.symptoms_hidden %}
+Every ticket related to it as a symptom is closed. Verify it again like any other ticket:
+closing its symptoms does not close it, and it is closed only on a verdict that says so.
+{% for symptom in ticket.symptoms %}
+- `{{ symptom.ticket }}` ({{ symptom.relation }}, `{{ symptom.status.name }}`): {{ symptom.title }}{% if symptom.url %} ({{ symptom.url }}){% endif %}
+{%- endfor %}
+{% if ticket.symptoms_hidden %}
+- {{ ticket.symptoms_hidden }} more on boards outside this shard's board group, not shown.
+{% endif %}{% endif %}
 
 {{ collapsed("Content", ticket.content if ticket.content else "(empty)") }}
 {% if ticket.comments %}

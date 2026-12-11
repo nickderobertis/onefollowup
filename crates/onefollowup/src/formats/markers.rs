@@ -46,6 +46,9 @@ pub struct CommentMarker {
     /// For a grooming comment (`kind="groom"`): what it says of its ticket. Such a comment is
     /// maintenance, never a person's to answer.
     pub groom: Option<GroomMark>,
+    /// For a grooming comment carrying a kept ticket's new evidence: that evidence's digest,
+    /// `sha256:<hex>`, as the marker's `evidence` spells it.
+    pub evidence: Option<String>,
 }
 
 /// What a grooming comment says of the ticket it is on, as its marker's `verdict` spells it.
@@ -60,6 +63,10 @@ pub enum GroomMark {
     Duplicate,
     /// The ticket survives its cluster, the duplicates closed into it named.
     Survivor,
+    /// The ticket grooming closed is broken again, and was reopened.
+    Regressed,
+    /// The ticket is kept, and the comment carries new evidence on it.
+    Keep,
 }
 
 impl GroomMark {
@@ -71,13 +78,22 @@ impl GroomMark {
             Self::Obsolete => "obsolete",
             Self::Duplicate => "duplicate",
             Self::Survivor => "survivor",
+            Self::Regressed => "regressed",
+            Self::Keep => "keep",
         }
     }
 
     fn of(word: &str) -> Option<Self> {
-        [Self::Fixed, Self::Obsolete, Self::Duplicate, Self::Survivor]
-            .into_iter()
-            .find(|mark| mark.as_str() == word)
+        [
+            Self::Fixed,
+            Self::Obsolete,
+            Self::Duplicate,
+            Self::Survivor,
+            Self::Regressed,
+            Self::Keep,
+        ]
+        .into_iter()
+        .find(|mark| mark.as_str() == word)
     }
 }
 
@@ -95,8 +111,13 @@ impl CommentMarker {
     #[must_use]
     pub fn render(&self, namespace: &str) -> String {
         if let Some(mark) = self.groom {
+            let evidence = self
+                .evidence
+                .as_ref()
+                .map(|digest| format!(" evidence=\"{digest}\""))
+                .unwrap_or_default();
             return format!(
-                "<!-- {namespace}:follow-up-comment run=\"{}\" kind=\"groom\" verdict=\"{}\" -->",
+                "<!-- {namespace}:follow-up-comment run=\"{}\" kind=\"groom\" verdict=\"{}\"{evidence} -->",
                 self.batch,
                 mark.as_str()
             );
@@ -122,7 +143,7 @@ impl CommentMarker {
     /// [`FormatError::Malformed`] for a line that is not a batch's comment marker.
     pub fn parse(line: &str, namespace: &str) -> Result<Self, FormatError> {
         let groom = Regex::new(&format!(
-            r#"^<!-- {}:follow-up-comment run="([^"\s]+)" kind="groom" verdict="([^"\s]*)" -->$"#,
+            r#"^<!-- {}:follow-up-comment run="([^"\s]+)" kind="groom" verdict="([^"\s]*)"(?: evidence="(sha256:[0-9a-f]{{64}})")? -->$"#,
             regex::escape(namespace)
         ))
         .map_err(|error| malformed(error.to_string()))?;
@@ -130,7 +151,7 @@ impl CommentMarker {
             let word = captures.get(2).map_or("", |one| one.as_str());
             let mark = GroomMark::of(word).ok_or_else(|| {
                 malformed(format!(
-                    "`{word}` is not a grooming comment's verdict: fixed, obsolete, duplicate or survivor"
+                    "`{word}` is not a grooming comment's verdict: fixed, obsolete, duplicate, survivor, regressed or keep"
                 ))
             })?;
             return Ok(Self {
@@ -140,6 +161,7 @@ impl CommentMarker {
                 root_cause: String::new(),
                 reply: None,
                 groom: Some(mark),
+                evidence: captures.get(3).map(|one| one.as_str().to_owned()),
             });
         }
         let pattern = Regex::new(&format!(
@@ -174,6 +196,7 @@ impl CommentMarker {
             root_cause: text(2).unwrap_or_default(),
             reply,
             groom: None,
+            evidence: None,
         })
     }
 }

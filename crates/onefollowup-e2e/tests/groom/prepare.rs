@@ -158,7 +158,9 @@ pub fn shards_carry_each_agents_task(runner: &dyn Runner) {
             "the task names the open-ticket snapshot"
         );
         for part in [
-            "\"schema_version\": 1, \"ticket\":",
+            "\"schema_version\": 2, \"ticket\":",
+            "\"caused_by\": {\"ticket\": \"<a ticket id>\", \"relation\": \"<a relation name>\"} | null",
+            "\"new_evidence\": \"<text> | null\"",
             "\"deciding_commit\": \"<40-hex commit> | null\"",
             "\"seam_repository\": \"<host/owner/name> | null\"",
             "## The rules `groom check` holds your verdicts to",

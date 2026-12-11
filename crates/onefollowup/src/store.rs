@@ -295,6 +295,14 @@ pub struct StoreComment {
     pub body: String,
 }
 
+impl StoreComment {
+    /// Whether its author is a bot, an integration or an app, as the store reads its name.
+    #[must_use]
+    pub fn is_bot(&self) -> bool {
+        AuthorKind::of_name(self.author.as_deref()) == AuthorKind::Bot
+    }
+}
+
 /// One item read with its comments.
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct ReadItem {

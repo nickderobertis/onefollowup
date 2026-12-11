@@ -22,45 +22,78 @@ code there, and use `git log`, `git show` and `git merge-base --is-ancestor` for
 ## Other open tickets
 
 Every open ticket this shard's boards may share a root cause with, these among them, is in the
-snapshot below, with its title, status, repositories and content. Read it to find a ticket that shares one root cause
-with one of yours, and name it in `duplicate_of`:
+snapshot below, with its kind, title, status, repositories and content. Read it to find a ticket
+that shares one root cause with one of yours, and name it in `duplicate_of`, or the ticket that
+causes one of yours, and name it in `caused_by`:
 
     {{ snapshot }}
 
+## Kinds
+
+Every ticket is of one kind. A duplicate joins two tickets of one kind, never two kinds.
+{% for kind in kinds %}
+- `{{ kind.name }}`: {{ kind.description | trim }} {% if kind.duplicates %}Two `{{ kind.name }}` tickets are duplicates exactly when their fields {% for field in kind.duplicates %}`{{ field }}`{{ ", " if not loop.last }}{% endfor %} are each set and equal, compared without case or surrounding space.{% else %}You judge whether two `{{ kind.name }}` tickets share one root cause.{% endif %}{% if kind.fix_check %} The host's own fix check decides whether a `{{ kind.name }}` ticket is fixed: you never answer `fixed` or `regressed` for one.{% endif %}
+{%- endfor %}
+{% if relations %}
+A ticket names the ticket that causes it, and the relation joining them, in `caused_by`, instead
+of folding the two: the edge is written, and neither ticket is closed or folded for it.
+{% for relation in relations %}
+- `{{ relation.name }}`: a `{{ relation.from }}` ticket to the `{{ relation.to }}` ticket causing it ({{ relation.cardinality }}{% if relation.cardinality == "many-to-one" %}: at most one cause{% endif %}{% if relation.store == "parent" %}; only a cause on the same board{% endif %}).
+{%- endfor %}
+{% endif %}
 ## The verdict record
 
 ```json
-{"schema_version": 1, "ticket": "<the ticket's id below>", "verdict": "keep | fixed | obsolete | unresolved", "confidence": "high | medium | low", "evidence": "<what the verdict rests on>", "deciding_commit": "<40-hex commit> | null", "evidence_paths": ["<repository-relative path>"], "duplicate_of": "<a ticket id> | null", "root_cause": "<one line> | null", "seam_repository": "<host/owner/name> | null"}
+{"schema_version": 2, "ticket": "<the ticket's id below>", "verdict": "keep | fixed | obsolete | unresolved | regressed", "confidence": "high | medium | low", "evidence": "<what the verdict rests on>", "deciding_commit": "<40-hex commit> | null", "evidence_paths": ["<repository-relative path>"], "duplicate_of": "<a ticket id> | null", "root_cause": "<one line> | null", "seam_repository": "<host/owner/name> | null", "caused_by": {"ticket": "<a ticket id>", "relation": "<a relation name>"} | null, "new_evidence": "<text> | null"}
 ```
 
 Every key is required, and no other key is read: `null` where the schema allows it.
 
 - `evidence` is never empty: what you read that decides the verdict, naming files, commits and
   behaviour.
-- `deciding_commit` is the default-branch commit that fixed (`fixed`) or obsoleted (`obsolete`) the
-  ticket, as its full 40-hex id, and `null` for `keep` and `unresolved`.
+- `deciding_commit` is the default-branch commit that fixed (`fixed`), obsoleted (`obsolete`) or
+  broke again (`regressed`) the ticket, as its full 40-hex id, and `null` for `keep` and
+  `unresolved`.
 - `evidence_paths` lists the repository-relative paths your verdict rests on, possibly `[]`. A
   later pass verifies the ticket again when the default branch touches one of them; with none, whenever
   the default branch moves at all.
 - `duplicate_of` names another open ticket of the snapshot on this shard's board, `{{ board }}`,
-  that has the same root cause, the same invariant broken, however differently it is worded — never
-  a ticket of another board, whose fold the store refuses; `root_cause` states that root cause
-  in one line, and is `null` exactly when `duplicate_of` is. Name the duplicate whichever of the
-  two you think should survive: the survivor is chosen by the order below, never by you.
+  of the same kind, that has the same root cause, the same invariant broken, however differently
+  it is worded — never a ticket of another board, whose fold the store refuses; `root_cause`
+  states that root cause in one line, and is `null` exactly when `duplicate_of` is. Name the
+  duplicate whichever of the two you think should survive: the survivor is chosen by the order
+  below, never by you.
 - `seam_repository` is the repository owning the seam the root cause sits at, or `null`.
+- `caused_by` names the open ticket of the snapshot that causes this one and the relation joining
+  them, or `null`; never beside `duplicate_of`.
+- `new_evidence` is evidence a `keep` adds that the ticket does not hold yet, posted on it once as
+  a comment, or `null`; only a `keep` carries it.
+- `regressed` answers only a closed ticket below marked as a reopen candidate: one grooming
+  closed whose defect is back on the default branch. It needs `high` confidence and names the
+  commit that broke it again. Such a candidate is answered `regressed` or `keep`, and stays
+  closed on `keep`.
 
 ## The rules `groom check` holds your verdicts to
 
 - Every ticket below has exactly one verdict record.
-- `duplicate_of` names a ticket of this shard's board, `{{ board }}`: a fold across boards is
-  refused.
+- `duplicate_of` names a ticket of this shard's board, `{{ board }}`, of the same kind: a fold
+  across boards or kinds is refused, as is one between tickets of a kind with listed fields whose
+  fields differ.
+- `caused_by` names a configured relation from this ticket's kind to the cause's, decided by an
+  agent; a cause of this shard's board group, and of its board where the relation is held as a
+  parent; and, for a many-to-one relation, no second cause beside one the ticket holds.
 - A `fixed` or `obsolete` verdict's `confidence` is `medium` or `high`, never `low`, and its
-  `deciding_commit` is an ancestor of that repository's fetched default-branch commit above.
+  `deciding_commit` is an ancestor of that repository's fetched default-branch commit above; a
+  `regressed` one's is `high` and verified the same way.
+- A ticket whose fix check answered is never answered `fixed` or `regressed`, and one answered
+  `not_fixed` is not `obsolete` either.
 - A ticket at a claimed status (the `queued`, `in-progress` or `in-review` role's) is never closed or folded
   as a duplicate, and a ticket at the `accepted` role's status (Todo) is never folded; a Todo
   ticket is closed only on a `high`-confidence `fixed` or `obsolete` verdict whose
   `deciding_commit` is verified on the default branch. Answer such a ticket as you judge it all the same:
   a closing or duplicate verdict on it is left for a person, with your evidence.
+- A reopen candidate is reopened only when its groom record shows grooming closed it and no person
+  acted on it since; otherwise it is left for a person.
 - Duplicate links are joined into clusters, which tickets closing as `fixed` or `obsolete` leave.
   Each cluster keeps one survivor: a claimed ticket first, then a Todo ticket, then one in the
   repository most of its members name as `seam_repository`, then the one with the most
@@ -73,8 +106,18 @@ Every key is required, and no other key is read: `null` where the schema allows 
 
 - Status: `{{ ticket.status.name }}` ({{ ticket.protection }}){% if ticket.url %}
 - Opened at: {{ ticket.url }}{% endif %}
+- Kind: `{{ ticket.kind }}`
 - Repositories: {% for repository in ticket.repositories %}`{{ repository }}`{% if not loop.last %}, {% endif %}{% else %}none named{% endfor %}
 - Selected because: {{ ticket.reasons | join("; ") }}
+{%- for edge in ticket.edges %}
+- Already caused by: `{{ edge.to }}` (`{{ edge.relation }}`)
+{%- endfor %}
+{%- if ticket.fix_check %}
+- Its fix check answered `{{ ticket.fix_check.outcome }}` at `{{ ticket.fix_check.commit }}`: {{ ticket.fix_check.evidence | trim | replace("\n", " ") }}
+{%- endif %}
+{%- if ticket.reopen %}
+- A reopen candidate: it is closed, {% if ticket.reopen.groomed %}closed by grooming batch `{{ ticket.reopen.closed_by }}` as `{{ ticket.reopen.closed_as }}`{% else %}not closed by grooming, so it is never reopened{% endif %}{% if ticket.reopen.person_acted %}, and a person acted on it since ({{ ticket.reopen.person_acted }}), so it is left for them{% endif %}. Answer `regressed` or `keep`.
+{%- endif %}
 {% if ticket.symptoms or ticket.symptoms_hidden %}
 Every ticket related to it as a symptom is closed. Verify it again like any other ticket:
 closing its symptoms does not close it, and it is closed only on a verdict that says so.

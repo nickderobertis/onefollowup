@@ -15,7 +15,10 @@
 //! **The selection hook**, `groom.select_command`, runs once per board group of the listed
 //! boards, after the built-in selection, with that group's groomable open tickets on stdin
 //! ([`SelectionRequest`]). Each ticket its stdout ([`SelectionAnswer`]) names is selected, with
-//! `host: <reason>` added to its reasons. It only adds: nothing it says unselects a ticket.
+//! `host: <reason>` added to its reasons. It only adds: nothing it says unselects a ticket. A
+//! ticket it names on a listed board of its group that is not open is a **reopen candidate**,
+//! read in prepare's batched read, which refuses the pass unless it is closed (and, on a shared
+//! board, holds the follow-up record).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,6 +226,30 @@ pub fn symptoms_closed(
     Ok(found)
 }
 
+/// The problem of a hook naming `ticket`, which is neither a groomable open ticket nor a closed
+/// one grooming may reopen, of the board group `group`; `why` adds what was read of it.
+#[must_use]
+pub fn not_groomable(ticket: &str, group: &str, why: &str) -> String {
+    format!(
+        "named `{ticket}`, which is not a groomable open ticket of the board group `{group}` it was run for, nor a closed ticket of it grooming may reopen{why}"
+    )
+}
+
+/// The refusal of a hook's named reopen candidate, `problem` saying what was read of it.
+#[must_use]
+pub fn refused_candidate(groom: &Groom<'_>, problem: &str) -> Error {
+    let argv = groom
+        .config
+        .groom
+        .select_command
+        .clone()
+        .unwrap_or_default();
+    Error::Refused(format!(
+        "the `groom.select_command` command `{}` {problem}; no batch was written; next: correct the command, then run `groom prepare` again",
+        argv.join(" ")
+    ))
+}
+
 /// What the selection hook is run with.
 pub struct Hook<'a> {
     /// The pass.
@@ -243,16 +270,19 @@ pub struct Hook<'a> {
 
 impl Hook<'_> {
     /// Run `groom.select_command`, when configured, once per board group, adding `host:
-    /// <reason>` to the reasons of each ticket it names.
+    /// <reason>` to the reasons of each ticket it names; answer each ticket it names that is not
+    /// a groomable open ticket but sits on a listed board of its own group, a reopen candidate,
+    /// with its `host:` reason, for prepare's batched read to settle.
     ///
     /// # Errors
     ///
     /// Refused (exit 2), naming the command and the problem: a command that cannot run or
-    /// exits non-zero, stdout that is not a [`SelectionAnswer`], or a ticket named that is not
-    /// a groomable open ticket of that invocation's own board group.
-    pub fn run(&self, reasons: &mut [Vec<String>]) -> Result<(), Error> {
+    /// exits non-zero, stdout that is not a [`SelectionAnswer`], or a ticket named on no listed
+    /// board of that invocation's own board group.
+    pub fn run(&self, reasons: &mut [Vec<String>]) -> Result<Vec<(String, String)>, Error> {
+        let mut candidates: Vec<(String, String)> = Vec::new();
         let Some(argv) = &self.groom.config.groom.select_command else {
-            return Ok(());
+            return Ok(candidates);
         };
         let named = format!("the `groom.select_command` command `{}`", argv.join(" "));
         let refused = |problem: String| {
@@ -288,24 +318,28 @@ impl Hook<'_> {
                 ))
             })?;
             for one in answer.selected {
+                let reason = format!("{HOST_REASON}{}", one.reason.trim());
                 let Some(at) = members
                     .iter()
                     .copied()
                     .find(|at| self.items[*at].id == one.ticket)
                 else {
-                    return Err(refused(format!(
-                        "named `{}`, which is not a groomable open ticket of the board group `{}` it was run for",
-                        one.ticket,
-                        group.key()
-                    )));
+                    let board = source_of(&one.ticket);
+                    let listed = self.boards.listed().iter().any(|listed| listed == board);
+                    if !listed || self.boards.board_group(board) != group {
+                        return Err(refused(not_groomable(&one.ticket, &group.key(), "")));
+                    }
+                    if !candidates.iter().any(|(ticket, _)| *ticket == one.ticket) {
+                        candidates.push((one.ticket, reason));
+                    }
+                    continue;
                 };
-                let reason = format!("{HOST_REASON}{}", one.reason.trim());
                 if !reasons[at].contains(&reason) {
                     reasons[at].push(reason);
                 }
             }
         }
-        Ok(())
+        Ok(candidates)
     }
 
     /// The request for the tickets at `members`, one board group's.

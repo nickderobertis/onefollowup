@@ -8,6 +8,16 @@
 //! ticket is never closed or folded, a Todo ticket never folded and closed only when definitely
 //! outdated: such a ticket with a closing or duplicate verdict is planned as left for a person.
 //!
+//! **Kinds.** A duplicate joins two tickets of one kind, and of a `same` kind only two whose
+//! listed fields are equal as `same` compares them. A ticket names its cause, and the relation,
+//! in `caused_by`; the edge is planned, written by publish, and closes or folds neither ticket.
+//!
+//! **A fix check decides** what it answers, read from `fix-checks.jsonl` alone: an open ticket
+//! answered `fixed` is planned closed with no agent asked, a reopen candidate answered
+//! `not_fixed` planned reopened, and an agent's verdict never says otherwise. A closed ticket
+//! the selection hook named is reopened only when its `groom` record shows grooming closed it
+//! and no person acted on it since.
+//!
 //! **A plan is input**: the `plan.json` a batch holds when check runs is what publish sends, so
 //! check holds it, as well as the plan it computes, to the protection rules, and refuses one
 //! that breaks them without writing over it. A passing check writes its computed plan.
@@ -17,16 +27,19 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, PLAN_MARKDOWN, PLAN_RECORD, batch_id, git};
+use super::{BATCH_RECORD, Groom, PLAN_MARKDOWN, PLAN_RECORD, batch_id, fix_check, git};
 use crate::api::{GroomCheckArgs, GroomChecked, GroomProblem};
 use crate::boards::source_of;
-use crate::config::Settings;
+use crate::config::{Cardinality, Config, DecidedBy, RelationStore, Settings};
 use crate::error::Error;
 use crate::formats::groom::{
-    BATCH_SCHEMA_VERSION, Confidence, GroomBatch, GroomPlan, GroomRule, GroomVerdict, PlanEntry,
-    PlanRecord, Protection, SelectedTicket, SnapshotTicket, Survivor, SurvivorRule, VerdictRecord,
-    is_commit, parse_schema, render,
+    BATCH_SCHEMA_VERSION, CausedBy, Confidence, FixCheckRecord, FixOutcome, GroomBatch, GroomPlan,
+    GroomRule, GroomVerdict, PlanEdge, PlanEntry, PlanRecord, Protection, SelectedTicket,
+    SnapshotTicket, Survivor, SurvivorRule, VerdictRecord, evidence_digest, is_commit,
+    parse_schema, render,
 };
+use crate::formats::receipts::EdgeStore;
+use crate::verify::relations::folded;
 use crate::verify::template::{self, Located};
 use crate::work;
 
@@ -46,6 +59,10 @@ struct Batch<'a> {
     open: BTreeMap<&'a str, &'a SnapshotTicket>,
     /// The board group of each listed board, by its source.
     groups: BTreeMap<&'a str, &'a str>,
+    /// The configuration: its kinds and relations.
+    config: &'a Config,
+    /// Each fix check's answer as prepare recorded it, by ticket.
+    answers: &'a BTreeMap<String, FixCheckRecord>,
     problems: Vec<GroomProblem>,
 }
 
@@ -79,6 +96,168 @@ impl Batch<'_> {
 
     fn selected(&self, ticket: &str) -> Option<&SelectedTicket> {
         self.record.selected.iter().find(|one| one.ticket == ticket)
+    }
+
+    /// The kind of `ticket`, as its snapshot or the batch's selection holds it.
+    fn kind(&self, ticket: &str) -> &str {
+        self.open
+            .get(ticket)
+            .map(|one| one.kind.as_str())
+            .or_else(|| self.selected(ticket).map(|one| one.kind.as_str()))
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or(self.config.default_kind.as_str())
+    }
+
+    /// The board group of `ticket`'s board.
+    fn group(&self, ticket: &str) -> &str {
+        self.groups
+            .get(source_of(ticket))
+            .copied()
+            .unwrap_or("none")
+    }
+
+    /// Why a duplicate link from `ticket` to `other` breaks a kind's rule, when it does: two
+    /// kinds, or a `same` kind whose listed fields differ as `same` compares them.
+    fn kind_rule(&self, ticket: &str, other: &str) -> Option<(GroomRule, String)> {
+        let (one, two) = (self.kind(ticket), self.kind(other));
+        if one != two {
+            return Some((
+                GroomRule::DuplicateCrossKind,
+                format!(
+                    "`{ticket}` is a `{one}` and `{other}` a `{two}`: a duplicate joins two tickets of one kind; name a cause in `caused_by` where a relation joins them"
+                ),
+            ));
+        }
+        let fields = self
+            .config
+            .kinds
+            .iter()
+            .find(|kind| kind.name == one)
+            .and_then(|kind| kind.duplicates.same())?;
+        let value = |id: &str, field: &str| {
+            self.open
+                .get(id)
+                .and_then(|listed| listed.fields.get(field))
+                .map(|value| folded(value))
+                .filter(|value| !value.is_empty())
+        };
+        let differing: Vec<&str> = fields
+            .iter()
+            .filter(|field| {
+                let (left, right) = (value(ticket, field), value(other, field));
+                left.is_none() || left != right
+            })
+            .map(String::as_str)
+            .collect();
+        (!differing.is_empty()).then(|| {
+            (
+                GroomRule::DuplicateFieldsDiffer,
+                format!(
+                    "`{one}` tickets are duplicates when their fields {} are each set and equal, and `{ticket}` and `{other}` differ in, or leave empty, {}",
+                    fields.join(", "),
+                    differing.join(", ")
+                ),
+            )
+        })
+    }
+
+    /// Why `ticket`'s cause, as `caused_by` names it, breaks a rule, when it does, counting the
+    /// edges prepare read it holds already.
+    fn cause_rule(&self, ticket: &str, caused: &CausedBy) -> Option<(GroomRule, String)> {
+        let cause = caused.ticket.as_str();
+        let listed = self.groups.contains_key(source_of(cause));
+        if listed && self.group(cause) != self.group(ticket) {
+            return Some((
+                GroomRule::CauseAcrossGroups,
+                format!(
+                    "`caused_by` names `{cause}` of the board group `{}`, and `{ticket}` is of `{}`: no edge joins two board groups",
+                    self.group(cause),
+                    self.group(ticket)
+                ),
+            ));
+        }
+        if !self.open.contains_key(cause) {
+            return Some((
+                GroomRule::CauseRelation,
+                format!(
+                    "`caused_by` names `{cause}`, which is not an open ticket of the shard's snapshot"
+                ),
+            ));
+        }
+        let (from, to) = (self.kind(ticket), self.kind(cause));
+        let Some(relation) = self.config.relations.iter().find(|relation| {
+            relation.name == caused.relation && relation.from == from && relation.to == to
+        }) else {
+            let fitting: Vec<String> = self
+                .config
+                .relations
+                .iter()
+                .filter(|relation| relation.from == from && relation.to == to)
+                .map(|relation| format!("`{}`", relation.name))
+                .collect();
+            return Some((
+                GroomRule::CauseRelation,
+                format!(
+                    "`caused_by` names the relation `{}`, and no configured relation of that name joins a `{from}` ticket to a `{to}` cause; {}",
+                    caused.relation,
+                    if fitting.is_empty() {
+                        "none does".to_owned()
+                    } else {
+                        format!("those that do: {}", fitting.join(", "))
+                    }
+                ),
+            ));
+        };
+        if matches!(relation.decided_by, DecidedBy::Match(_)) {
+            return Some((
+                GroomRule::CauseDerived,
+                format!(
+                    "`{}` is decided by matching fields: the verify loop derives its edges, and nothing asserts one",
+                    relation.name
+                ),
+            ));
+        }
+        if relation.store == RelationStore::Parent && source_of(ticket) != source_of(cause) {
+            return Some((
+                GroomRule::CauseAcrossSources,
+                format!(
+                    "`{}` is held as the store's parent, and `{ticket}` and `{cause}` are on the boards `{}` and `{}`: a parent joins two tickets of one board",
+                    relation.name,
+                    source_of(ticket),
+                    source_of(cause)
+                ),
+            ));
+        }
+        if relation.cardinality == Cardinality::ManyToOne
+            && let Some(held) = self.selected(ticket).and_then(|one| {
+                one.edges
+                    .iter()
+                    .find(|edge| edge.relation == relation.name && edge.to != cause)
+            })
+        {
+            return Some((
+                GroomRule::CauseAlreadySet,
+                format!(
+                    "`{}` is many-to-one, and `{ticket}` already holds an edge of it to `{}`",
+                    relation.name, held.to
+                ),
+            ));
+        }
+        None
+    }
+
+    /// How the store holds the relation `name`'s edges.
+    fn edge_store(&self, name: &str) -> EdgeStore {
+        match self
+            .config
+            .relations
+            .iter()
+            .find(|relation| relation.name == name)
+            .map(|relation| relation.store)
+        {
+            Some(RelationStore::Parent) => EdgeStore::Parent,
+            _ => EdgeStore::Link,
+        }
     }
 
     /// The repository of `ticket`'s whose fetched default branch holds `commit`, with that default branch.
@@ -121,6 +300,78 @@ impl Batch<'_> {
                     Some(fetched.commit.clone()),
                 )
             })
+    }
+}
+
+/// Why `verdict` on `selected` answers what its ticket's fix check or reopen rules decide, when
+/// it does.
+fn decided_elsewhere(
+    batch: &Batch<'_>,
+    selected: &SelectedTicket,
+    verdict: &VerdictRecord,
+) -> Option<(GroomRule, String)> {
+    let word = verdict.verdict.as_str();
+    if let Some(candidate) = &selected.reopen {
+        let extra = verdict.duplicate_of.is_some()
+            || verdict.caused_by.is_some()
+            || verdict.new_evidence.is_some();
+        if !matches!(
+            verdict.verdict,
+            GroomVerdict::Regressed | GroomVerdict::Keep
+        ) || extra
+        {
+            return Some((
+                GroomRule::ReopenNotCandidate,
+                format!(
+                    "`{}` is a closed ticket the selection hook named, a reopen candidate: it is answered `regressed` or `keep`, naming no duplicate, cause or new evidence, and `{word}` is neither",
+                    selected.ticket
+                ),
+            ));
+        }
+        if verdict.verdict == GroomVerdict::Regressed && !candidate.groomed {
+            return Some((
+                GroomRule::ReopenNotGroomed,
+                format!(
+                    "`{}` was not closed by grooming: its groom record is {}, and grooming reopens only a ticket its own `fixed` or `obsolete` record shows it closed",
+                    selected.ticket,
+                    candidate.record.as_ref().map_or_else(
+                        || "absent".to_owned(),
+                        |record| format!("a `{}` of {}", record.verdict.as_str(), record.batch)
+                    )
+                ),
+            ));
+        }
+        return None;
+    }
+    let Some(answer) = batch.answers.get(&selected.ticket) else {
+        return (verdict.verdict == GroomVerdict::Regressed).then(|| {
+            (
+                GroomRule::ReopenNotCandidate,
+                format!(
+                    "`{}` is open, not a closed ticket the selection hook named: `regressed` reopens only such a candidate",
+                    selected.ticket
+                ),
+            )
+        });
+    };
+    match (verdict.verdict, answer.outcome) {
+        (GroomVerdict::Fixed | GroomVerdict::Regressed, _) => Some((
+            GroomRule::FixCheckDecides,
+            format!(
+                "`{}`'s kind has a fix check, which alone decides whether it is fixed, and it answered `{}` at {}",
+                selected.ticket,
+                answer.outcome.as_str(),
+                answer.commit
+            ),
+        )),
+        (GroomVerdict::Obsolete, FixOutcome::NotFixed) => Some((
+            GroomRule::FixCheckNotFixed,
+            format!(
+                "`{}`'s fix check answered `not_fixed` at {}: the ticket still applies, so it is not obsolete",
+                selected.ticket, answer.commit
+            ),
+        )),
+        _ => None,
     }
 }
 
@@ -203,7 +454,7 @@ fn verdicts<'a>(batch: &mut Batch<'a>) -> Result<Vec<Judged<'a>>, Error> {
                 continue;
             };
             if let Some(other) = &verdict.duplicate_of
-                && !record.open.contains_key(other)
+                && !batch.open.contains_key(other.as_str())
             {
                 batch.problem(
                     Some(&ticket),
@@ -224,8 +475,28 @@ fn verdicts<'a>(batch: &mut Batch<'a>) -> Result<Vec<Judged<'a>>, Error> {
                 );
                 continue;
             }
+            if let Some(other) = &verdict.duplicate_of
+                && let Some((rule, why)) = batch.kind_rule(&ticket, other)
+            {
+                batch.problem(
+                    Some(&ticket),
+                    rule,
+                    format!("`duplicate_of` names `{other}`: {why}"),
+                );
+                continue;
+            }
+            if let Some(caused) = &verdict.caused_by
+                && let Some((rule, why)) = batch.cause_rule(&ticket, caused)
+            {
+                batch.problem(Some(&ticket), rule, why);
+                continue;
+            }
+            if let Some((rule, why)) = decided_elsewhere(batch, selected, &verdict) {
+                batch.problem(Some(&ticket), rule, why);
+                continue;
+            }
             let mut verified = None;
-            if verdict.verdict.closes()
+            if verdict.verdict.names_commit()
                 && let Some(commit) = verdict.deciding_commit.as_deref()
             {
                 verified = batch.verify(selected, commit)?;
@@ -285,6 +556,110 @@ fn entry(batch: &Batch<'_>, judged: &Judged<'_>, left_for_person: Option<String>
         duplicate_of: None,
         root_cause: judged.verdict.root_cause.clone(),
         left_for_person,
+        fix_check: false,
+        candidate: judged.ticket.reopen.is_some(),
+        new_evidence: judged.verdict.new_evidence.clone().filter(|text| {
+            !judged
+                .ticket
+                .evidence_posted
+                .contains(&evidence_digest(text))
+        }),
+    }
+}
+
+/// The plan entry of `ticket`, whose fix check decided it as `answer` says: a close as `fixed`,
+/// or a reopen as `regressed`, at the default-branch commit the check ran at.
+fn decided_entry(
+    ticket: &SelectedTicket,
+    answer: &FixCheckRecord,
+    verdict: GroomVerdict,
+) -> PlanEntry {
+    PlanEntry {
+        ticket: ticket.ticket.clone(),
+        status: ticket.status.category.clone(),
+        verdict,
+        confidence: Confidence::High,
+        evidence: answer.evidence.clone(),
+        deciding_commit: Some(answer.commit.clone()).filter(|commit| is_commit(commit)),
+        evidence_paths: Vec::new(),
+        repository: Some(answer.repository.clone()).filter(|one| !one.is_empty()),
+        commit: Some(answer.commit.clone()).filter(|commit| is_commit(commit)),
+        duplicate_of: None,
+        root_cause: None,
+        left_for_person: None,
+        fix_check: true,
+        candidate: ticket.reopen.is_some(),
+        new_evidence: None,
+    }
+}
+
+/// Plan every ticket a fix check decides, asked of no agent: an open ticket answered `fixed`
+/// closes unless its protection leaves it for a person; a reopen candidate answered `not_fixed`
+/// reopens when grooming closed it and no person acted since; any other stays as it is.
+fn decided(batch: &mut Batch<'_>, plan: &mut GroomPlan) {
+    let sharded: BTreeSet<&str> = batch
+        .record
+        .shards
+        .iter()
+        .flat_map(|shard| shard.tickets.iter().map(String::as_str))
+        .collect();
+    let tickets: Vec<SelectedTicket> = batch
+        .record
+        .selected
+        .iter()
+        .filter(|one| one.fix_check && !sharded.contains(one.ticket.as_str()))
+        .cloned()
+        .collect();
+    for ticket in &tickets {
+        let Some(answer) = batch.answers.get(&ticket.ticket).cloned() else {
+            batch.problem(
+                Some(&ticket.ticket),
+                GroomRule::PlanRecord,
+                format!(
+                    "`{}`'s kind has a fix check, and `{}` records no answer for it; next: prepare the batch again",
+                    ticket.ticket,
+                    fix_check::FIX_CHECKS
+                ),
+            );
+            continue;
+        };
+        if let Some(candidate) = &ticket.reopen {
+            let mut entry = decided_entry(ticket, &answer, GroomVerdict::Regressed);
+            match (answer.outcome, candidate.groomed, &candidate.person_acted) {
+                (FixOutcome::NotFixed, true, None) => plan.reopened.push(entry),
+                (FixOutcome::NotFixed, true, Some(acted)) => {
+                    entry.left_for_person = Some(acted.clone());
+                    plan.kept.push(entry);
+                }
+                (FixOutcome::NotFixed, false, _) => {
+                    entry.left_for_person = Some(
+                        "reopen-not-groomed: its fix check answered `not_fixed`, and its groom record does not show grooming closed it, so grooming does not reopen it".to_owned(),
+                    );
+                    plan.kept.push(entry);
+                }
+                _ => {
+                    entry.verdict = GroomVerdict::Keep;
+                    plan.kept.push(entry);
+                }
+            }
+            continue;
+        }
+        let mut entry = decided_entry(ticket, &answer, GroomVerdict::Fixed);
+        match batch.protection(&ticket.ticket) {
+            Some(Protection::Claimed) => {
+                entry.left_for_person = Some(
+                    "it is claimed (Queued, In Progress or In Review, or a status no role maps on a shared board), which grooming never closes, whatever its fix check answered".to_owned(),
+                );
+                plan.kept.push(entry);
+            }
+            Some(Protection::Todo) => {
+                entry.left_for_person = Some(
+                    "it is Todo, which grooming never closes on its fix check's answer alone: a person decides it".to_owned(),
+                );
+                plan.kept.push(entry);
+            }
+            _ => plan.fixed.push(entry),
+        }
     }
 }
 
@@ -459,8 +834,32 @@ fn plan(batch: &Batch<'_>, judged: &[Judged<'_>]) -> GroomPlan {
     }
 
     for one in judged {
+        if let Some(caused) = &one.verdict.caused_by {
+            plan.edges.push(PlanEdge {
+                ticket: one.verdict.ticket.clone(),
+                cause: caused.ticket.clone(),
+                relation: caused.relation.clone(),
+                store: batch.edge_store(&caused.relation),
+            });
+        }
+    }
+    for one in judged {
         let ticket = one.verdict.ticket.as_str();
         if closed.contains(ticket) {
+            continue;
+        }
+        if one.verdict.verdict == GroomVerdict::Regressed {
+            let acted = one
+                .ticket
+                .reopen
+                .as_ref()
+                .and_then(|candidate| candidate.person_acted.clone());
+            let entry = entry(batch, one, acted.clone());
+            if acted.is_some() {
+                plan.kept.push(entry);
+            } else {
+                plan.reopened.push(entry);
+            }
             continue;
         }
         if let Some((survivor, root_cause)) = folded.get(ticket) {
@@ -483,6 +882,25 @@ fn plan(batch: &Batch<'_>, judged: &[Judged<'_>]) -> GroomPlan {
 fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Error> {
     for entry in plan.fixed.iter().chain(&plan.obsolete) {
         let ticket = entry.ticket.as_str();
+        if entry.fix_check {
+            let recorded = batch.answers.get(ticket).map(|answer| answer.outcome);
+            if recorded != Some(FixOutcome::Fixed) || entry.verdict != GroomVerdict::Fixed {
+                batch.problem(
+                    Some(ticket),
+                    GroomRule::FixCheckDecides,
+                    format!(
+                        "{what} closes `{ticket}` on its fix check, whose recorded answer is {}",
+                        recorded.map_or("none", FixOutcome::as_str)
+                    ),
+                );
+            } else if batch.protection(ticket) == Some(Protection::Todo) {
+                batch.problem(
+                    Some(ticket),
+                    GroomRule::TodoCloseBelowBar,
+                    format!("{what} closes the Todo ticket `{ticket}` on its fix check's answer alone, which grooming never does"),
+                );
+            }
+        }
         match batch.protection(ticket) {
             None => batch.problem(
                 Some(ticket),
@@ -534,8 +952,98 @@ fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Er
             }
         }
     }
+    for entry in &plan.reopened {
+        let ticket = entry.ticket.as_str();
+        let Some(selected) = batch.selected(ticket).cloned() else {
+            batch.problem(
+                Some(ticket),
+                GroomRule::PlanRecord,
+                format!("{what} reopens `{ticket}`, which the batch did not select"),
+            );
+            continue;
+        };
+        let Some(candidate) = &selected.reopen else {
+            batch.problem(
+                Some(ticket),
+                GroomRule::ReopenNotCandidate,
+                format!("{what} reopens `{ticket}`, which is not a closed ticket the selection hook named"),
+            );
+            continue;
+        };
+        if !candidate.groomed {
+            batch.problem(
+                Some(ticket),
+                GroomRule::ReopenNotGroomed,
+                format!(
+                    "{what} reopens `{ticket}`, whose groom record does not show grooming closed it"
+                ),
+            );
+        } else if let Some(acted) = &candidate.person_acted {
+            batch.problem(
+                Some(ticket),
+                GroomRule::ReopenNotCandidate,
+                format!("{what} reopens `{ticket}`, which a person has acted on: {acted}"),
+            );
+        }
+        if entry.fix_check {
+            let recorded = batch.answers.get(ticket).map(|answer| answer.outcome);
+            if recorded != Some(FixOutcome::NotFixed) {
+                batch.problem(
+                    Some(ticket),
+                    GroomRule::FixCheckDecides,
+                    format!(
+                        "{what} reopens `{ticket}` on its fix check, whose recorded answer is {}",
+                        recorded.map_or("none", FixOutcome::as_str)
+                    ),
+                );
+            }
+            continue;
+        }
+        if entry.confidence != Confidence::High {
+            batch.problem(
+                Some(ticket),
+                GroomRule::ReopenBelowBar,
+                format!("{what} reopens `{ticket}` short of `high` confidence"),
+            );
+        }
+        let verified = match entry.deciding_commit.as_deref() {
+            Some(commit) => batch.verify(&selected, commit)?.is_some(),
+            None => false,
+        };
+        if !verified {
+            batch.problem(
+                Some(ticket),
+                GroomRule::CommitNotOnMain,
+                format!("{what} reopens `{ticket}` on a deciding commit not verified on the fetched default branch"),
+            );
+        }
+    }
+    for edge in &plan.edges {
+        let caused = CausedBy {
+            ticket: edge.cause.clone(),
+            relation: edge.relation.clone(),
+        };
+        if let Some((rule, why)) = batch.cause_rule(&edge.ticket, &caused) {
+            batch.problem(
+                Some(&edge.ticket),
+                rule,
+                format!("{what} links `{}` to its cause: {why}", edge.ticket),
+            );
+        }
+    }
     for entry in &plan.duplicates {
         let ticket = entry.ticket.as_str();
+        if let Some((rule, why)) = entry
+            .duplicate_of
+            .as_deref()
+            .and_then(|other| batch.kind_rule(ticket, other))
+        {
+            batch.problem(
+                Some(ticket),
+                rule,
+                format!("{what} folds `{ticket}`: {why}"),
+            );
+        }
         if let Some(why) = entry
             .duplicate_of
             .as_deref()
@@ -588,6 +1096,7 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
     })?;
     let record: GroomBatch = parse_schema(&text, "grooming batch", BATCH_SCHEMA_VERSION)?;
     let snapshots = super::snapshots(&record)?;
+    let answers = fix_check::recorded(&directory)?;
     let mut batch = Batch {
         git: groom.git(),
         record: &record,
@@ -597,10 +1106,13 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
             .map(|ticket| (ticket.ticket.as_str(), ticket))
             .collect(),
         groups: super::groups_of(&record),
+        config: groom.config,
+        answers: &answers,
         problems: Vec::new(),
     };
     let judged = verdicts(&mut batch)?;
-    let planned = plan(&batch, &judged);
+    let mut planned = plan(&batch, &judged);
+    decided(&mut batch, &mut planned);
     protect(&mut batch, &planned, "the computed plan")?;
     let plan_path = directory.join(PLAN_RECORD);
     match std::fs::read_to_string(&plan_path) {
@@ -680,10 +1192,16 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
 /// One ticket as `plan.md` names it: by title and link, with its board.
 fn named(batch: &Batch<'_>, ticket: &str) -> Value {
     let listed = batch.open.get(ticket);
+    let selected = batch.selected(ticket);
     json!({
         "ticket": ticket,
-        "title": listed.map_or(ticket, |one| one.title.as_str()),
-        "url": listed.and_then(|one| one.url.clone()),
+        "title": listed
+            .map(|one| one.title.as_str())
+            .or_else(|| selected.map(|one| one.title.as_str()))
+            .unwrap_or(ticket),
+        "url": listed
+            .and_then(|one| one.url.clone())
+            .or_else(|| selected.and_then(|one| one.url.clone())),
         "board": source_of(ticket),
     })
 }
@@ -714,6 +1232,24 @@ fn described(batch: &Batch<'_>, entry: &PlanEntry) -> Value {
                     .map_or(Value::Null, |survivor| named(batch, survivor)),
             ),
             ("reasons", json!(reasons)),
+            ("kind", json!(batch.kind(&entry.ticket))),
+            ("new_evidence", json!(entry.new_evidence)),
+            ("decided_by_fix_check", json!(entry.fix_check)),
+            // A fix check's answer reaches only its own ticket's entry.
+            (
+                "fix_check",
+                batch
+                    .answers
+                    .get(&entry.ticket)
+                    .map_or(Value::Null, |answer| {
+                        json!({
+                            "outcome": answer.outcome.as_str(),
+                            "evidence": answer.evidence,
+                            "repository": answer.repository,
+                            "commit": answer.commit,
+                        })
+                    }),
+            ),
         ] {
             map.insert(key.to_owned(), member);
         }
@@ -747,6 +1283,25 @@ fn readable(groom: &Groom<'_>, batch: &Batch<'_>, plan: &GroomPlan) -> Result<St
         })
         .collect();
     let unresolved = list(&mut plan.unresolved.iter());
+    let reopens = list(&mut plan.reopened.iter());
+    let new_evidence = list(
+        &mut plan
+            .kept
+            .iter()
+            .filter(|entry| entry.new_evidence.is_some()),
+    );
+    let links: Vec<Value> = plan
+        .edges
+        .iter()
+        .map(|edge| {
+            json!({
+                "ticket": named(batch, &edge.ticket),
+                "cause": named(batch, &edge.cause),
+                "relation": edge.relation,
+                "store": edge.store,
+            })
+        })
+        .collect();
     let kept = plan
         .kept
         .iter()
@@ -780,12 +1335,18 @@ fn readable(groom: &Groom<'_>, batch: &Batch<'_>, plan: &GroomPlan) -> Result<St
                     "unresolved": unresolved.len(),
                     "kept": kept,
                     "selected": selected.len(),
+                    "reopen": reopens.len(),
+                    "link": links.len(),
+                    "new_evidence": new_evidence.len(),
                 },
                 "closes": closes,
                 "folds": folds,
                 "left_for_person": left,
                 "unresolved": unresolved,
                 "selected": selected,
+                "reopens": reopens,
+                "links": links,
+                "new_evidence": new_evidence,
             },
         }),
     )?)
@@ -819,6 +1380,8 @@ mod tests {
             repositories: vec!["github.com/example/widgets".to_owned()],
             created_at: Some(created_at.to_owned()),
             content: String::new(),
+            kind: String::new(),
+            fields: BTreeMap::new(),
         }
     }
 
@@ -837,7 +1400,14 @@ mod tests {
             content_digest: "sha256:0".to_owned(),
             overlap_comments: Vec::new(),
             reasons: vec!["it holds no groom record".to_owned()],
+            kind: String::new(),
+            url: None,
+            fix_check: false,
+            reopen: None,
+            edges: Vec::new(),
+            evidence_posted: Vec::new(),
         };
+        let config = crate::config::defaults("a-host");
         // `settled` sorts after `fresh` by id, so only its age can make it the survivor.
         let snapshot = [
             listed("followups:fresh", "2026-11-20T00:00:00Z"),
@@ -869,6 +1439,8 @@ mod tests {
                 .map(|one| (one.ticket.as_str(), one))
                 .collect(),
             groups: BTreeMap::new(),
+            config: &config,
+            answers: &BTreeMap::new(),
             problems: Vec::new(),
         };
         let judged = Judged {
@@ -884,6 +1456,8 @@ mod tests {
                 duplicate_of: Some("followups:settled".to_owned()),
                 root_cause: Some("the save reads the size twice".to_owned()),
                 seam_repository: None,
+                caused_by: None,
+                new_evidence: None,
             },
             ticket: &fresh,
             verified: None,

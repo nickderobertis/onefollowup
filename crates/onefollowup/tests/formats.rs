@@ -13,6 +13,9 @@ use onefollowup::formats::dispositions::{CarriedDispositions, Dispositions};
 use onefollowup::formats::draft::{DraftRecord, DraftsProjectRecord};
 use onefollowup::formats::existing_tickets::ExistingTickets;
 use onefollowup::formats::gathering::Gathering;
+use onefollowup::formats::groom::{
+    FixCheckAnswer, FixCheckRecord, FixCheckRequest, FixOutcome, evidence_digest,
+};
 use onefollowup::formats::markers::{
     self, CommentMarker, FeedbackBoundary, FeedbackSnapshot, GroomMark, IssueLine, QuotedAnchor,
     ReplyTo, evidence_opening, reply_opening,
@@ -316,6 +319,8 @@ fn comment_markers_round_trip() {
         GroomMark::Obsolete,
         GroomMark::Duplicate,
         GroomMark::Survivor,
+        GroomMark::Regressed,
+        GroomMark::Keep,
     ] {
         let line = format!(
             "<!-- orchestrator:follow-up-comment run=\"groom-20261121T090000000Z\" kind=\"groom\" verdict=\"{}\" -->",
@@ -327,6 +332,29 @@ fn comment_markers_round_trip() {
         assert!(marker.reply.is_none() && marker.root_cause.is_empty());
         assert_eq!(marker.render(NAMESPACE), line);
     }
+    // A new-evidence comment's marker carries its evidence's digest, which survives a round trip;
+    // a digest that is not sha256 hex is no marker.
+    let digest = evidence_digest("  run 4182 failed\n");
+    assert_eq!(
+        digest,
+        evidence_digest("run 4182 failed"),
+        "the digest ignores surrounding space"
+    );
+    let line = format!(
+        "<!-- orchestrator:follow-up-comment run=\"groom-1\" kind=\"groom\" verdict=\"keep\" evidence=\"{digest}\" -->"
+    );
+    let marker = CommentMarker::parse(&line, NAMESPACE).expect("a new-evidence marker");
+    assert_eq!(marker.groom, Some(GroomMark::Keep));
+    assert_eq!(marker.evidence.as_deref(), Some(digest.as_str()));
+    assert_eq!(marker.render(NAMESPACE), line);
+    assert!(
+        CommentMarker::parse(
+            "<!-- orchestrator:follow-up-comment run=\"groom-1\" kind=\"groom\" verdict=\"keep\" evidence=\"md5:abc\" -->",
+            NAMESPACE
+        )
+        .is_err(),
+        "a digest this does not know"
+    );
     assert!(
         CommentMarker::parse(
             "<!-- orchestrator:follow-up-comment run=\"groom-1\" kind=\"groom\" verdict=\"closed\" -->",
@@ -365,6 +393,7 @@ fn comment_markers_round_trip() {
                 root_cause: root_cause.to_owned(),
                 reply: None,
                 groom: None,
+                evidence: None,
             },
         ),
         evidence_text
@@ -400,6 +429,7 @@ fn comment_markers_round_trip() {
                     root_cause: root_cause.to_owned(),
                     reply: Some(to.clone()),
                     groom: None,
+                    evidence: None,
                 },
             ),
             fixture(&format!("comment-markers/{path}")),
@@ -426,6 +456,7 @@ fn comment_markers_round_trip() {
             root_cause: root_cause.to_owned(),
             reply: None,
             groom: None,
+            evidence: None,
         }
         .render(NAMESPACE)
     );
@@ -779,6 +810,7 @@ fn an_outbox_written_by_the_library_round_trips() {
         root_cause: "export-dialog-drops-unicode".to_owned(),
         reply: None,
         groom: None,
+        evidence: None,
     };
     let body = shipped(
         "comment-evidence.md.j2",
@@ -880,5 +912,80 @@ fn a_grooming_record_not_json_or_stating_no_schema_is_refused() {
         format!(
             "the grooming batch is schema absent, and this reads schema {BATCH_SCHEMA_VERSION}; onefollowup reads only the current schema of each record and migrates none"
         )
+    );
+}
+
+/// A kind's fix check speaks schema 1 both ways, and prepare's record of it too: each reads only
+/// schema 1, naming the format, the schema found and the schema read; an answer must say what it
+/// rests on; and each round-trips as the one compact line it is written as.
+#[test]
+fn fix_check_documents_read_only_their_schema() {
+    let request = FixCheckRequest {
+        schema_version: 1,
+        batch: "groom-1".to_owned(),
+        ticket: "followups:f-1".to_owned(),
+        kind: "flaky".to_owned(),
+        repository: "github.com/example/widgets".to_owned(),
+        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        clone: "/clones/widgets".to_owned(),
+    };
+    let text = request.render();
+    assert!(text.ends_with('\n') && text.trim_end().lines().count() == 1);
+    assert_eq!(FixCheckRequest::parse(&text).expect("a request"), request);
+
+    let answer = FixCheckAnswer::parse(
+        r#"{"schema_version": 1, "outcome": "not_fixed", "evidence": "3 of 200 runs failed"}"#,
+    )
+    .expect("an answer");
+    assert_eq!(answer.outcome, FixOutcome::NotFixed);
+    assert_eq!(
+        FixCheckAnswer::parse(&answer.render()).expect("again"),
+        answer
+    );
+    for (text, refused) in [
+        (
+            r#"{"schema_version": 2, "outcome": "fixed", "evidence": "e"}"#,
+            "schema 2, and this reads schema 1",
+        ),
+        (
+            r#"{"schema_version": 1, "outcome": "fixed", "evidence": " "}"#,
+            "`evidence` is empty",
+        ),
+        (
+            r#"{"schema_version": 1, "outcome": "passed", "evidence": "e"}"#,
+            "fix check answer",
+        ),
+        (
+            r#"{"schema_version": 1, "outcome": "fixed", "evidence": "e", "runs": 200}"#,
+            "fix check answer",
+        ),
+    ] {
+        let error = FixCheckAnswer::parse(text).expect_err(text).to_string();
+        assert!(
+            error.contains(refused) && error.contains("fix check answer"),
+            "{text}: {error}"
+        );
+    }
+
+    let record = FixCheckRecord {
+        schema_version: 1,
+        ticket: request.ticket.clone(),
+        repository: request.repository.clone(),
+        commit: request.commit.clone(),
+        outcome: FixOutcome::CannotTell,
+        evidence: "the fix check `fix-check` exited 4: the suite could not start".to_owned(),
+        checked_at: "2026-12-11T00:00:00Z".to_owned(),
+    };
+    let lines = format!("{}\n{}", record.render(), record.render());
+    assert_eq!(
+        FixCheckRecord::parse_lines(&lines).expect("two records"),
+        [record.clone(), record]
+    );
+    let error = FixCheckRecord::parse_lines(r#"{"schema_version": 0}"#)
+        .expect_err("schema 0")
+        .to_string();
+    assert!(
+        error.contains("fix check record is schema 0, and this reads schema 1"),
+        "{error}"
     );
 }

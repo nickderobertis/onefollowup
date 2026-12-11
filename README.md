@@ -954,6 +954,7 @@ ticket.
   initial_status: proposal                  # the status role a new ticket is copied in
   destination: errors                       # optional; default the top-level destination
   dispositions: [filed, wont-fix]           # optional; default `default_dispositions`
+  fix_check: {command: [check-fixed]}       # optional; default none (Grooming, below)
 ```
 
 `ticket_template` is the shape the verifying agent writes and `ticket validate` holds a ticket
@@ -978,6 +979,13 @@ listed field is equal after trimming whitespace and case-folding, and a ticket w
 listed field empty never merges. `priority: {model: estimate}` is the severity × frequency
 estimate over `rubric` and `estimate`; `{fixed: <priority>}` gives every ticket that
 priority.
+
+`fix_check: {command: [argv]}`, absent by default, is the host's own check of whether a ticket of
+the kind is fixed on its repository's default branch. The command alone decides it, and how: run
+counts, pass rates, repeated test suites or any other kind of check live inside it, and
+onefollowup counts no runs, knows no pass rate and adds up nothing. `groom prepare` runs it once
+per selected ticket of the kind (A kind's fix check, under Grooming below); an empty argv is
+refused.
 
 **Duplicate candidates.** A duplicate worded differently shares no sentence with the ticket it
 repeats, only a few distinctive words and the failing file, and a destination's text search
@@ -1681,9 +1689,11 @@ withheld write's publish open, its entry pending, while its hook still runs.
 `groom prepare` and `groom check` keep a destination's open tickets true, current and unique:
 prepare, then one verifying agent per shard, then check until it passes, then `groom publish`
 sends the plan. **The agent only judges**, by filling a verdict record per ticket:
-whether the ticket is fixed or obsolete on its repository's default branch, and whether it shares one root cause with
-another open ticket. Selection, checking that judgement's evidence, clustering, survivors and
-protection are code.
+whether the ticket is fixed or obsolete on its repository's default branch, whether it shares one root cause with
+another open ticket of its kind or is caused by one, whether a closed ticket grooming closed has
+regressed, and what new evidence a kept ticket gains. Selection, checking that judgement's
+evidence, clustering, survivors and protection are code, and where a kind declares a
+`fix_check`, the host's own check — never an agent — decides whether its tickets are fixed.
 
 **Listed boards.** One list names every board a follow-up ticket may live on, each once: the
 top-level `destination` and each kind's `destination`, in configuration order, each followed by
@@ -1761,17 +1771,109 @@ keeps a reason written from one group's ticket away from another group's agent.
   (`[]` when none); `commits` holds the fetched default-branch commit of each repository those
   tickets name.
 - Its stdout is `{"schema_version": 1, "selected": [{"ticket", "reason"}]}`, each reason one
-  non-empty line. An invocation may name only groomable open tickets of its own group's boards.
+  non-empty line. An invocation may name only groomable open tickets of its own group's boards,
+  and closed tickets of those boards, each a **reopen candidate** (Reopening, below).
   Each ticket it names is selected, with `host: <reason>` added to its reasons, and that reason is
   shown only in the task of the shard holding that ticket, and in `plan.md`. It only adds: a
   ticket the built-in rules select stays selected whatever the hook says, and `--full` still
   selects every open ticket.
-- Naming a ticket that is not a groomable open ticket of the invocation's own group, a non-zero
-  exit, or stdout that is not that document makes `groom prepare` exit 2, naming the command and
-  the problem, with no batch written.
+- Naming a ticket that is neither a groomable open ticket nor a closed ticket of the invocation's
+  own group — one no board holds, one of another group, an open one a shared board holds without
+  the follow-up record, or a closed one a shared board holds without it — a non-zero exit, or
+  stdout that is not that document makes `groom prepare` exit 2, naming the command and the
+  problem, with no batch written.
 
 The batch records each selected ticket's reasons, and each shard's task shows them to the
 verifying agent.
+
+**Kinds.** The snapshot and each shard's task carry every ticket's kind: its follow-up record's
+`kind`, else `default_kind`; the snapshot also carries its follow-up record's declared `fields`.
+The task renders each kind's `description` and its `duplicates` rule. A duplicate joins two
+tickets of one kind (`duplicate-cross-kind`), and under a kind whose `duplicates` is `{same:
+[...]}` only two whose listed fields are each set and equal as `same` compares them, trimmed and
+case-folded (`duplicate-fields-differ`). A ticket names the ticket that causes it, and the
+relation, in `caused_by`, instead of being folded into it: the relation's `from` must be the
+ticket's kind and its `to` the cause's (`cause-relation`); a relation `decided_by: {match}`,
+whose edges the verify loop derives, is never asserted (`cause-derived`); a `store: parent`
+relation joins two tickets of one board (`cause-across-sources`), and no edge joins two board
+groups (`cause-across-groups`); a verdict names a cause or a duplicate, never both
+(`cause-and-duplicate`); and under a `many-to-one` relation a ticket already holding an edge of
+that relation to another ticket gains no second (`cause-already-set`). The same edge already held
+is no problem: publish receipts it `exists` and writes nothing. Publish writes the edge, and
+closes and folds neither ticket for it.
+
+**A kind's fix check.** For each selected ticket of a kind declaring `fix_check` — reopen
+candidates included — `groom prepare` runs its command once, after fetching each repository, in
+onefollowup's working directory and environment, one ticket at a time and with no deadline of its
+own, since a host may run a test suite many times inside it.
+
+- Its stdin is `{"schema_version": 1, "batch", "ticket", "kind", "repository", "commit",
+  "clone"}`: `repository` the first of the ticket's repositories prepare fetched, `commit` the
+  default-branch commit prepare fetched of it, and `clone` its clone's path.
+- Its stdout is `{"schema_version": 1, "outcome": "fixed" | "not_fixed" | "cannot_tell",
+  "evidence": <non-empty text>}`. A non-zero exit or another document is recorded as
+  `cannot_tell`, its evidence naming the failure, and the pass goes on. A ticket naming no
+  repository prepare fetched is recorded `cannot_tell` without running it.
+- Prepare records each answer as `{"schema_version": 1, "ticket", "repository", "commit",
+  "outcome", "evidence", "checked_at"}`, one line of `groom/<batch>/fix-checks.jsonl`, the only
+  place `groom check`, `plan.md` and `groom publish` read an outcome from. **It runs once per
+  ticket per pass**: no verb runs it but prepare, no agent can ask for it, and nothing that
+  retries part of a pass — a shard verified again, `check` run again, publish run again or
+  resumed — runs it again or reads any other answer than the recorded one.
+- `groom prepare --dry-run` runs no fix check: its result lists under `fix_checks` each ticket a
+  real prepare would check (`{"ticket", "kind", "repository"}`), and records nothing. A real
+  prepare lists the tickets it checked there too.
+
+What the outcome decides, and what an agent is still asked:
+
+- An open ticket answered `fixed`: onefollowup plans its close as `fixed` itself, its deciding
+  commit the fetched commit, under every protection any close has — claimed, at the `accepted`
+  role's status, or at a status no role maps on a shared board — each of which leaves it for a
+  person instead (a fix check's answer alone never closes a Todo ticket). No agent is asked about
+  it: it is in no shard's task and no snapshot.
+- An open ticket answered `not_fixed` or `cannot_tell`: its shard's agent judges it, its task
+  showing the outcome and evidence beside that ticket alone. The agent may keep it (with new
+  evidence), fold it as a duplicate, or name its cause; `check` refuses a `fixed` or `regressed`
+  for it (`fix-check-decides`) and, where the check answered `not_fixed`, an `obsolete` too
+  (`fix-check-not-fixed`).
+- A reopen candidate answered `not_fixed`: onefollowup plans its reopen itself, under every rule
+  of Reopening below but the agent's verdict. Answered `fixed` or `cannot_tell`, it stays closed
+  with nothing posted. No agent is asked about it.
+- `cannot_tell` therefore changes nothing: an open ticket stays open unless an agent folds it or
+  finds it obsolete, and a closed one stays closed.
+
+A kind declaring no `fix_check` is groomed as before, with `regressed` as below. **A fix check's
+evidence reaches no other ticket, board or agent**: it appears only in its own ticket's close or
+reopen comment, its own entry in its shard's task, and its own entry in the local `plan.md`, and
+in no snapshot or other ticket's comment or task entry.
+
+**Reopening.** A closed ticket the selection hook names, of its own invocation's board group, is
+read in prepare's batched read and becomes a reopen candidate in a shard of its own board (a kind
+with a fix check: in none, its check deciding it). On a shared board it must hold the follow-up
+record, as every ticket grooming acts on there does. With no selection hook, nothing is reopened.
+
+- A candidate of a kind without a fix check is answered only `regressed` or `keep`, naming no
+  duplicate, cause or new evidence (`reopen-not-candidate`, which also refuses `regressed` on an
+  open ticket); on `keep` it stays closed with nothing posted. A `regressed` verdict needs `high`
+  confidence (`reopen-below-bar`) and a deciding commit verified an ancestor of the fetched
+  default branch (`commit-not-on-main`), and is refused on a candidate whose `groom` record does
+  not show grooming closed it — a `fixed` or `obsolete` record (`reopen-not-groomed`).
+- A candidate a person has acted on since grooming closed it is left for a person, listed with
+  the reason `reopen-person-acted`, its ticket unchanged and uncommented. Acting means a comment
+  carrying no onefollowup marker and not written by a bot, made or edited after the record's
+  `verified_at`, or a status other than the one that verdict closes to when prepare or publish
+  reads it. A status changed and then put back does not count: the ticket stands where grooming
+  left it by that person's own hand, the store keeps no status history to find it by, and
+  reopening only puts it back at the `proposal` role's status for a person to decide.
+- A person may act after prepare read the ticket, so publish looks again before it reopens (see
+  Publish).
+
+**What it costs in store calls.** Prepare reads the selected tickets' edges in one `task
+relations` call, made only when a configured relation `decided_by: agent` joins two kinds of the
+groomable open tickets; reopen candidates ride prepare's batched read (a `--dry-run` naming one
+reads the candidates alone, without comments). Publish adds at most one `task parent set-many`
+and one `task link add-many`. A configuration with no such relation and no reopen candidate makes
+none of these, so neither grooming budget's figure moves.
 
 **The comment watermark** is derived on every pass and never stored: the `comments_since` read
 starts at the earliest `verified_at` among the open tickets holding a record, less the overlap,
@@ -1783,31 +1885,51 @@ comment made or edited while the batch is verified, checked or published selects
 pass.
 
 **The verdict record**, one JSON object per line of a shard's `verdicts.jsonl`, `schema_version`
-1, every key required and no other read: `ticket` (an id prepare listed in the shard); `verdict`
-(`keep`, `fixed`, `obsolete` or `unresolved`); `confidence` (`high`, `medium` or `low`);
-`evidence` (non-empty text); `deciding_commit` (a 40-hex commit for `fixed` and `obsolete`, else
-`null`); `evidence_paths` (repository-relative paths, possibly `[]`); `duplicate_of` (a ticket id
-of the snapshot, or `null`); `root_cause` (one line, set exactly when `duplicate_of` is);
-`seam_repository` (`host/owner/name`, or `null`).
+2, every key required and no other read: `ticket` (an id prepare listed in the shard); `verdict`
+(`keep`, `fixed`, `obsolete`, `unresolved` or `regressed`); `confidence` (`high`, `medium` or
+`low`); `evidence` (non-empty text); `deciding_commit` (a 40-hex commit for `fixed`, `obsolete`
+and `regressed`, else `null`); `evidence_paths` (repository-relative paths, possibly `[]`);
+`duplicate_of` (a ticket id of the snapshot, or `null`); `root_cause` (one line, set exactly when
+`duplicate_of` is); `seam_repository` (`host/owner/name`, or `null`); `caused_by` (`{"ticket": <a
+ticket id of the shard's snapshot>, "relation": <a relation name>}`, or `null` — naming the
+relation settles which edge is meant where more than one relation joins the two kinds); and
+`new_evidence` (non-empty text, or `null`; only a `keep` may carry text). A schema-1 line is
+refused (`schema-version`). An agent's line never carries a fix check's outcome or evidence: a
+line with any other key, `outcome` or `evidence` of a fix check among them, is refused as
+`unknown-key`.
 
 **Check's rules**, each problem naming its `rule` and `ticket`:
 
 | Rule | Refused when |
 |---|---|
 | `verdict-record` | A line is not one JSON object. |
-| `schema-version` | Its `schema_version` is not 1. |
+| `schema-version` | Its `schema_version` is not 2. |
 | `unknown-key` | It carries a key the record does not have. |
 | `missing-field` | It leaves out a key (`null` is how a nullable one is left empty). |
 | `invalid-value` | A value is outside its enum or shape: an unknown `verdict` or `confidence`, a `deciding_commit` that is not 40 hex, a path that leaves the repository, a `seam_repository` that is not `host/owner/name`. |
 | `evidence-required` | Its `evidence` is empty. |
-| `deciding-commit` | A `fixed` or `obsolete` verdict names no `deciding_commit`, or another verdict names one. |
+| `deciding-commit` | A `fixed`, `obsolete` or `regressed` verdict names no `deciding_commit`, or another verdict names one. |
 | `root-cause-required` | It names `duplicate_of` and no `root_cause`. |
 | `duplicate-of-self`, `duplicate-of-unknown` | `duplicate_of` names the ticket itself, or no groomable open ticket of the batch's snapshots. |
 | `duplicate-across-boards` | `duplicate_of` — or a plan's fold — joins two tickets of different boards, in one board group or two, naming both: the store closes a duplicate only into a ticket of its own board, and nothing joins a private board's tickets to another board's. |
+| `duplicate-cross-kind` | `duplicate_of` — or a plan's fold — joins tickets of two kinds. |
+| `duplicate-fields-differ` | `duplicate_of` joins two tickets of a kind whose `duplicates` is `{same: [...]}`, and a listed field differs, or is empty on either, as `same` compares them. |
+| `cause-relation` | `caused_by` names the ticket itself, a ticket that is no open ticket of the shard's snapshot, or a relation not configured or whose `from` and `to` are not the ticket's kind and the cause's. |
+| `cause-derived` | `caused_by` names a relation `decided_by: {match}`, whose edges the verify loop derives. |
+| `cause-across-sources` | `caused_by` names a `store: parent` relation, and the ticket and its cause are on two boards. |
+| `cause-across-groups` | `caused_by` names a ticket of another board group. |
+| `cause-and-duplicate` | It names both `caused_by` and `duplicate_of`. |
+| `cause-already-set` | `caused_by` names a `many-to-one` relation, and the ticket already holds an edge of it to another ticket. |
+| `new-evidence-keep-only` | It carries `new_evidence` and is not `keep`. |
+| `fix-check-decides` | A ticket whose kind's fix check answered is given `fixed` or `regressed`, or a plan closes or reopens a ticket on a fix check whose recorded answer says otherwise. |
+| `fix-check-not-fixed` | A ticket whose fix check answered `not_fixed` is given `obsolete`. |
+| `reopen-not-candidate` | `regressed` is given an open ticket, a reopen candidate is given another verdict or names a duplicate, cause or new evidence, or a plan reopens a ticket that is not a candidate or that a person acted on. |
+| `reopen-not-groomed` | `regressed` is given — or a plan reopens — a candidate whose `groom` record does not show grooming closed it. |
+| `reopen-below-bar` | A `regressed` verdict, or a plan's reopen, is short of `high` confidence. |
 | `unknown-ticket` | It names a ticket its shard does not list. |
 | `missing-verdict`, `duplicate-verdict` | A shard's ticket has no verdict record, or more than one. |
 | `low-confidence-close` | A `fixed` or `obsolete` verdict is `low` confidence. |
-| `commit-not-on-main` | A `fixed` or `obsolete` verdict's `deciding_commit` is not an ancestor, in its clone, of the default-branch commit prepare fetched for any of the ticket's repositories. |
+| `commit-not-on-main` | A `fixed`, `obsolete` or `regressed` verdict's `deciding_commit` is not an ancestor, in its clone, of the default-branch commit prepare fetched for any of the ticket's repositories. |
 | `claimed-closed`, `claimed-folded` | A plan closes, or folds as a duplicate, a ticket at the `queued`, `in-progress` or `in-review` role's status. |
 | `todo-folded` | A plan folds a ticket at the `accepted` role's status (Todo). |
 | `todo-close-below-bar` | A plan closes a Todo ticket short of definitely outdated: a `high`-confidence `fixed` or `obsolete` verdict whose `deciding_commit` is verified an ancestor of the fetched default branch. |
@@ -1826,28 +1948,39 @@ what `snapshot.json` holds of it, its repositories and creation time, and is nev
 `unresolved`. **A plan is input**: the `plan.json` a batch holds when check runs is what publish
 sends, so check holds it to the protection rules beside the plan it computes, and refuses one
 that breaks them without writing over it; once it is removed or corrected, check passes and
-writes its computed plan.
+writes its computed plan. Beyond the agents' verdicts, the plan holds each close a fix check
+decided (`fix_check: true` on its entry), each reopen under `reopened` (an agent's `regressed`, or a
+candidate's fix check answering `not_fixed`), each edge to a cause under `edges` (`ticket`,
+`cause`, `relation`, `store`), and on each kept entry whose `keep` carried new evidence the
+ticket does not already hold, that `new_evidence`. A candidate kept closed is listed in `kept`
+with `candidate: true`, and publish writes it nothing.
 
 **`plan.md`.** A passing `groom check` writes `plan.md` beside `plan.json`, rendered from the plan
 it computed with `groom.plan_template` (`builtin:groom-plan.md.j2` by default; a path or
 `builtin:` like every template), for a person — or a host's own approval step — to read before
 publishing. It opens with a count of each action (close, fold into a survivor, left for a person,
-unresolved, kept, selected), then lists, action by action and each ticket with its board: each
-close (verdict, confidence, deciding commit, evidence), each fold with its survivor, each ticket
-left for a person and why, each unresolved one, and each selected ticket's reasons, every ticket
-by title and link. The template is given `plan`: `batch`, `destination`, `counts` (`close`,
-`fold`, `left_for_person`, `unresolved`, `kept`, `selected`), and the lists `closes`, `folds`,
-`left_for_person`, `unresolved` — each entry's `ticket`, `title`, `url`, `board`, `verdict`,
+unresolved, kept, selected, reopen, cause link, new evidence), then lists, action by action and
+each ticket with its board: each close (verdict, confidence, deciding commit, evidence), each
+fold with its survivor, each reopen, each cause link, each new-evidence comment, each ticket left
+for a person and why, each unresolved one, and each selected ticket's reasons, every ticket by
+title and link; and in each ticket's own entry, its fix check's outcome, evidence and commit, and
+whether the check decided its close or reopen. The template is given `plan`: `batch`,
+`destination`, `counts` (`close`, `fold`, `left_for_person`, `unresolved`, `kept`, `selected`,
+`reopen`, `link`, `new_evidence`), the lists `closes`, `folds`, `left_for_person`, `unresolved`,
+`reopens` and `new_evidence` — each entry's `ticket`, `title`, `url`, `board`, `verdict`,
 `confidence`, `evidence`, `evidence_paths`, `deciding_commit`, `repository`, `commit`,
-`root_cause`, `reason` (why it is left), `survivor` (`ticket`, `title`, `url`, `board`) and
-`reasons` — and `selected` (each selected ticket's `ticket`, `title`, `url`, `board` and
-`reasons`). A failing check writes none and removes a stale one. `groom publish` keeps it beside
+`root_cause`, `reason` (why it is left), `survivor` (`ticket`, `title`, `url`, `board`),
+`reasons`, `kind`, `new_evidence`, `decided_by_fix_check` and `fix_check` (its own check's
+`outcome`, `evidence`, `repository` and `commit`, or null) — `links` (each edge's `ticket` and
+`cause`, each named as a survivor is, its `relation` and `store`), and `selected` (each selected
+ticket's `ticket`, `title`, `url`, `board` and `reasons`). A failing check writes none and removes a stale one. `groom publish` keeps it beside
 `plan.json` and `receipts.json`.
 
 **The `groom` record** is `groom publish`'s to write, through `onefollowup::formats::groom`:
 `<namespace>.groom` (`orchestrator.groom` by default) set to `{"schema_version": 1, "batch",
 "verified_at", "verdict", "repository", "commit", "evidence_paths", "content_digest",
-"overlap_comments": [{"id", "edited_at"}]}`. `content_digest` is `sha256:<hex>` over the title
+"overlap_comments": [{"id", "edited_at"}]}`; its `verdict` may be `regressed`, a value schema 1
+gains, so no ticket is verified again because of it. `content_digest` is `sha256:<hex>` over the title
 and the content as the store reads it, without its metadata block, so recording never makes a
 ticket look changed; comments are not in it. `overlap_comments` holds each comment, not
 grooming's own, that prepare read for the ticket created or last edited inside the overlap
@@ -1875,12 +2008,26 @@ verdict is **definitely outdated** — `fixed` or `obsolete` at `high` confidenc
    as `DUPLICATE` and marked on the survivor's timeline). A ticket still at the `accepted` role's
    status (Todo) is closed only on a definitely-outdated verdict, and never folded. Each close is
    held to the version the status read found. The same call sets every verified ticket's
-   `groom` record through the store's metadata set, which keeps every other key.
+   `groom` record through the store's metadata set, which keeps every other key. A reopen is a
+   version-held move to the `proposal` role's status in the same call, with its `regressed`
+   record, made only when the status read — which, in a pass planning a reopen, also reads the
+   tickets' comments, as a re-run's does, so it costs no further call — finds it still where
+   grooming closed it, holding the record grooming closed it with, and no person acted on it
+   since (Reopening, above); otherwise it is left for a person as `reopen-person-acted`,
+   unchanged and uncommented.
+   Then, the verify loop's own store calls, each made only when the plan holds such an edge:
+   **one `task parent set-many`** of the batch's `store: parent` edges and **one `task link
+   add-many`** of its `link` edges (a link's type being the relation's name), each edge
+   receipted as the verify loop receipts one — `written`, `exists` (already held, a parent
+   `unchanged` among it) or failed with why — and sent again by a re-run until it lands.
 3. **One `comment add-many` per board written**, built from those writes' receipts: an evidence comment on each
    ticket shown closed, then each survivor's **consolidation comment**, once every duplicate of
    its cluster is settled, carrying each closed duplicate's distinct evidence and link, naming
    only the duplicates shown closed, and saying when the survivor is Todo, Queued, In
-   Progress or In Review. A survivor with none closed gets none.
+   Progress or In Review. A survivor with none closed gets none. A reopened ticket gets its
+   reopen comment, and a recorded ticket whose `keep` carried new evidence one comment carrying
+   it, unless it already holds a grooming comment whose marker carries that evidence's digest
+   (which prepare's batched comment read returns).
 
 **Left for a person.** Any other ticket that read finds — Todo short of definitely outdated,
 Queued, In Progress, In Review, no longer open, or changed after the read so its held close is refused —
@@ -1920,14 +2067,20 @@ terminal status write closes the issue, and its duplicate close reads `cancelled
 one status per ticket, so the read-back cannot see an issue left open under a terminal card.
 
 **Grooming comments.** `groom.comment_template` renders the visible part of each, with `comment`:
-`batch`, `verdict` (`fixed`, `obsolete`, `duplicate` or `survivor`), `ticket`, `title` and `url`;
-on a closed ticket `confidence`, `evidence`, `deciding_commit`, `repository`, `commit`,
-`evidence_paths`, `root_cause` and, for a duplicate, `survivor` (`ticket`, `title`, `url`); on a
+`batch`, `verdict` (`fixed`, `obsolete`, `duplicate` or `survivor`; `regressed` on a reopened
+ticket, `keep` on a kept one's new evidence), `ticket`, `title` and `url`; on a closed, reopened
+or kept ticket `confidence`, `evidence`, `deciding_commit`, `repository`, `commit`,
+`evidence_paths`, `root_cause`, `kind`, `new_evidence` (a kept ticket's), `closed` (on a reopen,
+the record grooming closed it with: `batch`, `verdict`, `repository`, `commit`), `fix_check`
+(on a close or reopen its fix check decided, that check's `outcome`, `evidence`, `repository`
+and `commit`; else null) and, for a duplicate, `survivor` (`ticket`, `title`, `url`); on a
 survivor `status` (its status name), `claimed_as` (`todo`, `queued`, `in-progress`, `in-review` or
 none), `duplicates` (each closed one's `ticket`, `title`, `url`, `root_cause` and `evidence_paths`) and
 `evidence` (their distinct evidence). onefollowup appends a blank line and the marker
-`<!-- <namespace>:follow-up-comment run="<batch>" kind="groom" verdict="<verdict>" -->`, which
-names no root cause, so `comments gather` leaves a grooming comment out as maintenance, never as
+`<!-- <namespace>:follow-up-comment run="<batch>" kind="groom" verdict="<verdict>" -->` — on a
+new-evidence comment `<!-- <namespace>:follow-up-comment run="<batch>" kind="groom"
+verdict="keep" evidence="sha256:<hex>" -->`, the digest of that evidence's text, trimmed —
+which names no root cause, so `comments gather` leaves a grooming comment out as maintenance, never as
 a person's to answer. Every comment a run could post is rendered before its first store
 operation, so a template that cannot render, or writes a marker itself, is refused (exit 2)
 before any ticket is closed.
@@ -1944,7 +2097,7 @@ the batch id stands where they say `run`.
 |---|---|---|
 | Ticket record | 14 | The ticket's `<namespace>.follow-up` metadata. Optional keys onefollowup adds within 14, each omitted when empty: `draft_sources` (qualified draft id → `author <kind>`, then `; node <node>` and `; member <member>` where the draft names them; written by onefollowup from each draft, after `drafts`), `transcripts` (qualified draft id → the command that reads its turns; written by onefollowup, after `draft_sources`), `witnesses` (`["<origin> <path>:<line> at <commit>"]`, the origin a key of `basis` and the commit the one `basis` holds for it; written by the verifying agent, after `basis`), `kind`, `fields`, `edges` (`[{"relation", "to"}]`), `board_assignee`, `impact` (rubric impact-line label → value; written by the verifying agent, required of an estimated kind's ticket, the one input its priority is estimated from, and kept whole; a bound copy or re-estimate of a record without it writes what the legacy read of its body found) and `projected` (projection name → rendered value; written by onefollowup alone at `ticket copy` and `publish`, and refused in an authored record). The names, shapes and order of `draft_sources`, `transcripts` and `witnesses` are those of the schema-15 records an orchestrator's `followups` board held, relabelled 14, whose `metadata_fields` read them: never rename one. |
 | Draft record | 1 | A draft's `<namespace>.follow-up-draft` metadata. |
-| Comment markers | — | `<!-- <namespace>:follow-up-comment run="…" root_cause="…" -->`, the last line of an evidence comment or (with `kind="reply" answers="…" verdict="…"`) a reply, which alone names the comment's owner and kind; a grooming comment's `<!-- <namespace>:follow-up-comment run="…" kind="groom" verdict="…" -->`, which names no root cause; the quoted-comment and feedback anchors. |
+| Comment markers | — | `<!-- <namespace>:follow-up-comment run="…" root_cause="…" -->`, the last line of an evidence comment or (with `kind="reply" answers="…" verdict="…"`) a reply, which alone names the comment's owner and kind; a grooming comment's `<!-- <namespace>:follow-up-comment run="…" kind="groom" verdict="…" -->`, which names no root cause, its `verdict` also `regressed` or `keep`, and a new-evidence comment's marker adding `evidence="sha256:<hex>"`; the quoted-comment and feedback anchors. |
 | Receipt journal | 3 | `receipts/<batch>.jsonl`, one line per write outcome. Two line kinds onefollowup adds within 3, written only under relations or an assignee: `relate` (an edge's `relation`, `store`, `from`, `to`, `to_card`, `derived`, `action` of `written`, `exists` or `failed`, and its `error`) and `assign` (the `assignee`, the `when` it was held to, `action` of `written`, `held` or `failed`, and its `error`, `assignee-held` when a person's assignment stood). One local record kind within 3, written only when `publish` withholds a write: `boundary-refused`, a copy's or comment's `error` of that kind carrying `boundary` (`destination`, `surface`, `terms`) — kept on this host, never sent (Recovering refused writes, above). Three error kinds within 3, written only when `publish` holds a write to the board: `reassigned-away`, `awaiting-takeover` and `owning-runs-shortened`, each resent by a later `publish`. A journal written before it reads unchanged. |
 | Dispositions | 2 | `dispositions/<batch>.json`; each entry may carry `kind`, which `check` requires, and from 2 `dismissed` (`[{"item", "reason"}]`, the duplicate candidates it dismisses), omitted when empty. Schema 1, the same without `dismissed`, is still read, and written back as 2. |
 | Carried dispositions | 2 | `dispositions/<batch>.carried.json`; its entries are the dispositions' own, and schema 1 is still read. |
@@ -1955,12 +2108,15 @@ the batch id stands where they say `run`.
 | Pending writes | 1 | `feedback/pending.json`. |
 | Existing tickets | 1 | `existing-tickets.json`. |
 | Outbox | 1 | `outbox/<batch>.json`: the staged writes `publish` sends. |
-| Groom record | 1 | A groomed ticket's `<namespace>.groom` metadata (Grooming, above), keyed `schema_version`. |
-| Verdict record | 1 | `groom/<batch>/<shard>/verdicts.jsonl`, one per line, keyed `schema_version`. |
+| Groom record | 1 | A groomed ticket's `<namespace>.groom` metadata (Grooming, above), keyed `schema_version`; its `verdict` may be `regressed`, which 1 gains. |
+| Verdict record | 2 | `groom/<batch>/<shard>/verdicts.jsonl`, one per line, keyed `schema_version`. From 2: `caused_by`, `new_evidence` and the verdict `regressed`; schema 1 is refused. |
+| Fix check request | 1 | A kind's `fix_check` command's stdin (Grooming, above), keyed `schema_version`. |
+| Fix check answer | 1 | A kind's `fix_check` command's stdout, keyed `schema_version`. |
+| Fix check record | 1 | `groom/<batch>/fix-checks.jsonl`, one answer per line as prepare recorded it, keyed `schema_version`. |
 | Grooming selection request | 1 | `groom.select_command`'s stdin (Grooming, above), keyed `schema_version`. |
 | Grooming selection answer | 1 | `groom.select_command`'s stdout (Grooming, above), keyed `schema_version`. |
-| Grooming batch, snapshot and plan | 2 | `groom/<batch>/batch.json`, its snapshots (`snapshot.json`, or `snapshot-<group>.json` per board group) and `plan.json`, onefollowup's own working files, keyed `schema_version`. From 2: the batch's `boards` (`source`, `group`, `snapshot`) and each shard's `source` and `snapshot`, and the snapshot's `group` and `sources`; schema 1 is refused. |
-| Grooming receipts and report | 1 | `groom/<batch>/receipts.json`, what `groom publish` sent and heard back, and `report.json`, what it did, beside `report.md`; keyed `schema_version`. |
+| Grooming batch, snapshot and plan | 2 | `groom/<batch>/batch.json`, its snapshots (`snapshot.json`, or `snapshot-<group>.json` per board group) and `plan.json`, onefollowup's own working files, keyed `schema_version`. From 2: the batch's `boards` (`source`, `group`, `snapshot`) and each shard's `source` and `snapshot`, and the snapshot's `group` and `sources`; schema 1 is refused. Optional members onefollowup adds within 2, each omitted when empty: a snapshot ticket's `kind` and `fields`; a selected ticket's `kind`, `url`, `fix_check` (its kind declares one), `reopen` (a candidate's `record`, `groomed` and `person_acted`), `edges` (`[{"relation", "to"}]`) and `evidence_posted` (the digests its grooming comments carry); the plan's `reopened` and `edges` (`[{"ticket", "cause", "relation", "store"}]`), and a plan entry's `fix_check`, `candidate` and `new_evidence`. |
+| Grooming receipts and report | 1 | `groom/<batch>/receipts.json`, what `groom publish` sent and heard back, and `report.json`, what it did, beside `report.md`; keyed `schema_version`. Within 1, an action `reopen` and an outcome `reopened`, and optional members each omitted when empty: a ticket's `fix_check` (its recorded answer), `closed` (the record grooming closed it with) and `kind`, and the receipts' and report's `edges` (each `edge` and its `outcome`, the verify loop's `relate` receipt). |
 | Governor state | 1 | `<governor.state_dir>/<backend kind>.json`: the quota governor's host-level state (The quota governor, above). A file of another schema, or one that cannot be read, is read as no history and replaced, never refused. |
 | Batch state | 1 | `state/<batch>.json`: onefollowup's own working file — the input set, prepare's reads and each publish. An optional member onefollowup adds within 1: `relations` (prepare's `task relations` read of the tickets it found), omitted when empty; on each publish, `checked` (each write's digest as the passing `check` that held it computed it, a copy's taken over its ticket file), omitted for a record written before it; and on each input, `author` (a draft's source, as `draft_sources` holds it) and `transcript`, each omitted when absent. |
 

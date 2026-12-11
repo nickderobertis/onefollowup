@@ -1,8 +1,11 @@
 {#-
   The visible part of every comment `groom publish` posts. `comment.verdict` is `fixed`,
-  `obsolete` or `duplicate` on a ticket publish closed, and `survivor` on a cluster's survivor,
-  naming the duplicates closed into it. onefollowup appends the comment's marker line after
-  this; a template never writes it. Every variable README.md's "Grooming" documents is given.
+  `obsolete` or `duplicate` on a ticket publish closed, `regressed` on a closed ticket it
+  reopened, `keep` on a kept ticket it posts new evidence on, and `survivor` on a cluster's
+  survivor, naming the duplicates closed into it. `comment.fix_check`, set on a close or reopen
+  the kind's fix check decided, holds that check's `outcome`, `evidence`, `repository` and
+  `commit`. onefollowup appends the comment's marker line after this; a template never writes it.
+  Every variable README.md's "Grooming" documents is given.
 -#}
 {%- if comment.verdict == "survivor" -%}
 Grooming batch `{{ comment.batch }}` closed {{ comment.duplicates | length }} duplicate{{ "" if comment.duplicates | length == 1 else "s" }} of this ticket, each sharing its root cause:
@@ -18,6 +21,46 @@ Their evidence:
 {% for evidence in comment.evidence %}
 - {{ evidence | trim }}
 {%- endfor %}
+{%- elif comment.verdict == "keep" -%}
+Grooming batch `{{ comment.batch }}` kept this ticket open with new evidence that it still applies on the default branch of `{{ comment.repository }}`:
+
+{{ comment.new_evidence | trim }}
+{%- if comment.evidence_paths %}
+
+Verified at `{{ comment.commit }}` against {% for path in comment.evidence_paths %}`{{ path }}`{{ ", " if not loop.last }}{% endfor %}, at {{ comment.confidence }} confidence.
+{%- else %}
+
+Verified at `{{ comment.commit }}`, at {{ comment.confidence }} confidence.
+{%- endif %}
+{%- elif comment.verdict == "regressed" -%}
+Grooming batch `{{ comment.batch }}` reopened this ticket: it has regressed on the default branch of `{{ comment.repository }}`.
+{%- if comment.closed %}
+
+Grooming batch `{{ comment.closed.batch }}` closed it as {{ comment.closed.verdict }} at `{{ comment.closed.commit }}`.
+{%- endif %}
+{%- if comment.fix_check %}
+
+The fix check for kind `{{ comment.kind }}` now answers `{{ comment.fix_check.outcome }}` at `{{ comment.fix_check.commit }}` on the default branch, with this evidence:
+
+> {{ comment.fix_check.evidence | trim | replace("\n", "\n> ") }}
+
+onefollowup ran the check itself, once, and reopened the ticket on its answer.
+{%- else %}
+
+It broke again in {{ comment.deciding_commit }}:
+
+{{ comment.evidence | trim }}
+
+Verified at `{{ comment.commit }}`, at {{ comment.confidence }} confidence.
+{%- endif %}
+{%- elif comment.fix_check -%}
+Grooming batch `{{ comment.batch }}` closed this ticket as fixed on the default branch of `{{ comment.repository }}`, on the answer of the fix check this repository configures for kind `{{ comment.kind }}`.
+
+The fix check answered `{{ comment.fix_check.outcome }}` at `{{ comment.fix_check.commit }}` on the default branch, with this evidence:
+
+> {{ comment.fix_check.evidence | trim | replace("\n", "\n> ") }}
+
+onefollowup ran the check itself, once, and closed the ticket on its answer.
 {%- else -%}
 Grooming batch `{{ comment.batch }}` closed this ticket as
 {%- if comment.verdict == "duplicate" %} a duplicate of {% if comment.survivor.url %}[{{ comment.survivor.title }}]({{ comment.survivor.url }}){% else %}{{ comment.survivor.title }}{% endif %} (`{{ comment.survivor.ticket }}`){% if comment.root_cause %}, sharing its root cause: {{ comment.root_cause }}{% endif %}.

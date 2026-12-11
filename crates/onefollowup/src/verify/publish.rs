@@ -34,8 +34,8 @@ use crate::formats::receipts::{
 use crate::formats::ticket::{Edge as RecordEdge, TicketRecord};
 use crate::formats::{HeldPriority, Level};
 use crate::store::{
-    CommentPost, Copied, CopyBatch, EdgeWrite, HeldUpdate, PlannedScreen, ScreenWord, Store,
-    WriteState,
+    CommentPost, Copied, CopyBatch, EdgeAnswer, EdgeWrite, HeldUpdate, PlannedScreen, ScreenWord,
+    Store, StoreError, WriteState,
 };
 use crate::verify::check::{self, named};
 use crate::verify::command;
@@ -1897,6 +1897,52 @@ fn assign_entry(batch: &Batch<'_>, store: &Store, assignment: Assignment) -> Ent
 /// The batch's edges, derived and asserted, each written once: every parent in one
 /// `task parent set-many`, every link in one `task link add-many`, and each receipted — one
 /// whose end has no item, its ticket's copy not having landed, receipted without a write.
+/// The receipt of the edge at `at` of one many-edge write: written, already held (`exists`, a
+/// parent `unchanged` among it), or failed with why — the store's refusal of the whole call, no
+/// answer for it, or the store's own outcome. `answered` is `None` for a call never made.
+/// Grooming's publish receipts its edges with this too.
+#[must_use]
+pub fn edge_receipt(
+    answered: Option<&Result<Vec<EdgeAnswer>, StoreError>>,
+    at: usize,
+) -> (EdgeAction, Option<ReceiptError>) {
+    let answer = match answered {
+        Some(Ok(answers)) => Ok(answers.get(at).cloned()),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Ok(None),
+    };
+    match answer {
+        Err(message) => (
+            EdgeAction::Failed,
+            Some(ReceiptError {
+                kind: "store-refused".to_owned(),
+                message,
+                boundary: None,
+            }),
+        ),
+        Ok(None) => (
+            EdgeAction::Failed,
+            Some(ReceiptError {
+                kind: "unanswered".to_owned(),
+                message: "the edge batch answered nothing for this edge".to_owned(),
+                boundary: None,
+            }),
+        ),
+        Ok(Some(answer)) => match answer.outcome.as_str() {
+            "written" => (EdgeAction::Written, None),
+            "exists" | "unchanged" => (EdgeAction::Exists, None),
+            other => (
+                EdgeAction::Failed,
+                Some(ReceiptError {
+                    kind: other.to_owned(),
+                    message: answer.reason.clone().unwrap_or_else(|| other.to_owned()),
+                    boundary: None,
+                }),
+            ),
+        },
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "one pass: resolve each edge, send per kind of store, receipt each answer"
@@ -2010,42 +2056,8 @@ fn edges(publishing: &Publishing<'_, '_>, answers: &mut Answers) {
                     RelationStore::Parent => (&parents_answered, &mut parent_at),
                     RelationStore::Link => (&links_answered, &mut link_at),
                 };
-                let answer = match answered {
-                    Some(Ok(answers)) => Ok(answers.get(*at).cloned()),
-                    Some(Err(error)) => Err(error.to_string()),
-                    None => Ok(None),
-                };
+                let (action, error) = edge_receipt(answered.as_ref(), *at);
                 *at += 1;
-                let (action, error) = match answer {
-                    Err(message) => (
-                        EdgeAction::Failed,
-                        Some(ReceiptError {
-                            kind: "store-refused".to_owned(),
-                            message,
-                            boundary: None,
-                        }),
-                    ),
-                    Ok(None) => (
-                        EdgeAction::Failed,
-                        Some(ReceiptError {
-                            kind: "unanswered".to_owned(),
-                            message: "the edge batch answered nothing for this edge".to_owned(),
-                            boundary: None,
-                        }),
-                    ),
-                    Ok(Some(answer)) => match answer.outcome.as_str() {
-                        "written" => (EdgeAction::Written, None),
-                        "exists" | "unchanged" => (EdgeAction::Exists, None),
-                        other => (
-                            EdgeAction::Failed,
-                            Some(ReceiptError {
-                                kind: other.to_owned(),
-                                message: answer.reason.clone().unwrap_or_else(|| other.to_owned()),
-                                boundary: None,
-                            }),
-                        ),
-                    },
-                };
                 (
                     Some(write.from.clone()),
                     Some(write.to.clone()),

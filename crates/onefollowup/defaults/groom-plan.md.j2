@@ -1,10 +1,17 @@
 {#-
   `plan.md`: what a passing `groom check` planned, for a person to read before `groom publish`
   sends it. Rendered with `plan` (README.md's "Grooming" documents every member): its counts,
-  then each close, fold, ticket left for a person, unresolved ticket and selected ticket.
+  then each close, fold, reopen, cause link, new-evidence comment, ticket left for a person,
+  unresolved ticket and selected ticket. A ticket's fix check's answer shows only in its own
+  entry.
 -#}
 {%- macro link(one) -%}
 {% if one.url %}[{{ one.title }}]({{ one.url }}){% else %}{{ one.title }}{% endif %} (`{{ one.ticket }}`, board `{{ one.board }}`)
+{%- endmacro -%}
+{%- macro checked(one) -%}
+{% if one.fix_check %}
+  Its fix check for `{{ one.kind }}` answered `{{ one.fix_check.outcome }}` at `{{ one.fix_check.commit }}`{% if one.decided_by_fix_check %}, and decided it{% endif %}: {{ one.fix_check.evidence | trim | replace("\n", " ") }}
+{%- endif %}
 {%- endmacro -%}
 # Grooming plan for batch `{{ plan.batch }}`
 
@@ -12,6 +19,9 @@
 |---|---|
 | Close | {{ plan.counts.close }} |
 | Fold into a survivor | {{ plan.counts.fold }} |
+| Reopen as regressed | {{ plan.counts.reopen }} |
+| Link to its cause | {{ plan.counts.link }} |
+| Post new evidence | {{ plan.counts.new_evidence }} |
 | Left for a person | {{ plan.counts.left_for_person }} |
 | Unresolved | {{ plan.counts.unresolved }} |
 | Kept | {{ plan.counts.kept }} |
@@ -19,8 +29,8 @@
 
 ## Close
 {% for one in plan.closes %}
-- {{ link(one) }}: `{{ one.verdict }}`, {{ one.confidence }} confidence, decided by `{{ one.deciding_commit }}` on `{{ one.repository }}`.
-  {{ one.evidence | trim | replace("\n", "\n  ") }}
+- {{ link(one) }}: `{{ one.verdict }}`, {{ one.confidence }} confidence, decided by {% if one.decided_by_fix_check %}its kind's fix check at {% endif %}`{{ one.deciding_commit }}` on `{{ one.repository }}`.
+  {{ one.evidence | trim | replace("\n", "\n  ") }}{{ checked(one) }}
 {%- else %}
 None.
 {%- endfor %}
@@ -33,17 +43,40 @@ None.
 None.
 {%- endfor %}
 
+## Reopen as regressed
+{% for one in plan.reopens %}
+- {{ link(one) }}: `regressed`, {{ one.confidence }} confidence, {% if one.decided_by_fix_check %}decided by its kind's fix check{% else %}broken again by `{{ one.deciding_commit }}`{% endif %} on `{{ one.repository }}`; moved back to the proposal role's status.
+  {{ one.evidence | trim | replace("\n", "\n  ") }}{{ checked(one) }}
+{%- else %}
+None.
+{%- endfor %}
+
+## Link to its cause
+{% for one in plan.links %}
+- {{ link(one.ticket) }} caused by {{ link(one.cause) }} (`{{ one.relation }}`, held as a {{ one.store }}); neither is closed or folded for it.
+{%- else %}
+None.
+{%- endfor %}
+
+## Post new evidence
+{% for one in plan.new_evidence %}
+- {{ link(one) }}: kept, with new evidence posted once.
+  {{ one.new_evidence | trim | replace("\n", "\n  ") }}
+{%- else %}
+None.
+{%- endfor %}
+
 ## Left for a person
 {% for one in plan.left_for_person %}
 - {{ link(one) }}: `{{ one.verdict }}`, {{ one.confidence }} confidence{% if one.survivor %}, a duplicate of {{ link(one.survivor) }}{% endif %}. Left because {{ one.reason }}.
-  {{ one.evidence | trim | replace("\n", "\n  ") }}
+  {{ one.evidence | trim | replace("\n", "\n  ") }}{{ checked(one) }}
 {%- else %}
 None.
 {%- endfor %}
 
 ## Unresolved
 {% for one in plan.unresolved %}
-- {{ link(one) }}: {{ one.evidence | trim | replace("\n", " ") }}
+- {{ link(one) }}: {{ one.evidence | trim | replace("\n", " ") }}{{ checked(one) }}
 {%- else %}
 None.
 {%- endfor %}

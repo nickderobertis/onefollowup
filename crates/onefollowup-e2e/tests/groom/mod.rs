@@ -6,10 +6,14 @@
 
 pub mod across_boards;
 pub mod board_groups;
+pub mod by_kind;
 pub mod cause_recheck;
 pub mod check;
+pub mod fix_check;
+pub mod new_evidence;
 pub mod prepare;
 pub mod publish;
+pub mod reopen;
 pub mod selection;
 pub mod selection_hook;
 pub mod shared_boards;
@@ -40,6 +44,7 @@ macro_rules! groom_journeys {
             check::malformed_verdict_records_are_refused_by_rule,
             check::a_plan_breaking_protection_is_refused_and_kept,
             check::a_batch_not_prepared_is_refused,
+            check::a_passing_plan_md_lists_reopens_links_new_evidence_and_fix_checks,
             check::an_unchanged_duplicate_target_wins_by_seam_repository,
             check::ties_fall_to_the_todo_and_oldest_tiers,
             selection::nothing_changed_selects_nothing,
@@ -54,7 +59,16 @@ macro_rules! groom_journeys {
             selection_hook::the_hook_runs_per_board_group_and_keeps_each_reason_to_its_group,
             cause_recheck::a_cause_whose_symptoms_all_closed_is_rechecked_and_never_closed_for_it,
             cause_recheck::without_a_relation_prepare_reads_no_relations,
+            by_kind::kinds_hold_duplicates_and_causes_and_publish_writes_each_edge_once,
+            by_kind::without_a_relation_grooming_reads_and_writes_no_edges,
+            fix_check::a_kinds_fix_check_runs_once_and_decides_what_it_can,
+            fix_check::a_fix_checks_fixed_leaves_protected_tickets_to_a_person,
             cause_recheck::a_rechecked_causes_task_names_only_its_own_groups_symptoms,
+            new_evidence::new_evidence_on_a_kept_ticket_is_posted_once,
+            reopen::regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted,
+            reopen::a_shared_boards_closed_ticket_without_its_record_refuses_the_pass,
+            reopen::without_a_hook_nothing_is_reopened,
+            reopen::fix_check_evidence_and_hook_reasons_stay_on_their_own_ticket,
             publish::publish_closes_what_its_status_read_admits_and_leaves_the_rest,
             publish::publish_refuses_a_batch_no_check_passed,
             publish::a_refused_close_is_sent_again_by_the_rerun,

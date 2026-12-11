@@ -80,7 +80,7 @@ fn comments_gather_passes_over_grooming_comments_and_answers_a_persons() {
         for ticket in shard["tickets"].as_array().expect("tickets") {
             let duplicate = *ticket == json!(cards[1]);
             let one = json!({
-                "schema_version": 1,
+                "schema_version": 2,
                 "ticket": ticket,
                 "verdict": "keep",
                 "confidence": "high",
@@ -90,6 +90,8 @@ fn comments_gather_passes_over_grooming_comments_and_answers_a_persons() {
                 "duplicate_of": if duplicate { json!(cards[0]) } else { Value::Null },
                 "root_cause": if duplicate { json!("the save reads the window size twice") } else { Value::Null },
                 "seam_repository": null,
+                "caused_by": null,
+                "new_evidence": null,
             });
             text.push_str(&one.to_string());
             text.push('\n');

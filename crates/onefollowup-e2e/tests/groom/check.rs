@@ -10,7 +10,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::world::{Runner, World, keep};
+use onefollowup::formats::groom::GroomVerdict;
+
+use super::fix_check::{answer_fix, file_kind, fix_check_script, plan_md};
+use super::reopen::{groom_closed, name_all};
+use super::selection_hook::{HOOKED, hook};
+use super::world::{Runner, World, keep, verdict_on};
 
 const WIDGETS: &str = "github.com/example/widgets";
 const GADGETS: &str = "github.com/example/gadgets";
@@ -55,7 +60,7 @@ fn verdict(
     seam: Option<&str>,
 ) -> Value {
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "ticket": t(ticket),
         "verdict": verdict,
         "confidence": confidence,
@@ -65,6 +70,8 @@ fn verdict(
         "duplicate_of": duplicate_of.map(t),
         "root_cause": duplicate_of.map(|_| "the layout's save reads the window size twice"),
         "seam_repository": seam,
+        "caused_by": null,
+        "new_evidence": null,
     })
 }
 
@@ -660,15 +667,18 @@ const PLAN_MEMBERS: [&str; 6] = [
     "folds",
     "selected",
 ];
-const COUNTS: [&str; 6] = [
+const COUNTS: [&str; 9] = [
     "close",
     "fold",
     "left_for_person",
     "unresolved",
     "kept",
     "selected",
+    "reopen",
+    "link",
+    "new_evidence",
 ];
-const ENTRY_MEMBERS: [&str; 15] = [
+const ENTRY_MEMBERS: [&str; 19] = [
     "ticket",
     "title",
     "url",
@@ -684,6 +694,10 @@ const ENTRY_MEMBERS: [&str; 15] = [
     "reason",
     "survivor",
     "reasons",
+    "kind",
+    "new_evidence",
+    "decided_by_fix_check",
+    "fix_check",
 ];
 
 /// A `groom.plan_template` path printing `plan` as JSON renders every member README.md
@@ -710,8 +724,16 @@ fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
             "README.md documents `{name}`: {paragraph}"
         );
     };
-    let lists = ["closes", "folds", "left_for_person", "unresolved"];
+    let lists = [
+        "closes",
+        "folds",
+        "left_for_person",
+        "unresolved",
+        "reopens",
+        "new_evidence",
+    ];
     let mut top: Vec<&str> = PLAN_MEMBERS.to_vec();
+    top.push("links");
     top.extend(lists);
     let mut held: Vec<&str> = plan
         .as_object()
@@ -723,8 +745,16 @@ fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
     top.sort_unstable();
     top.dedup();
     assert_eq!(held, top, "every member of `plan`");
-    for name in PLAN_MEMBERS.iter().chain(&lists).chain(&COUNTS) {
+    for name in PLAN_MEMBERS
+        .iter()
+        .chain(&lists)
+        .chain(&COUNTS)
+        .chain(&["links"])
+    {
         documented(name);
+    }
+    for member in ["ticket", "cause", "relation", "store"] {
+        documented(member);
     }
     for count in COUNTS {
         assert!(plan["counts"][count].is_u64(), "counts.{count}: {plan:#}");
@@ -811,10 +841,10 @@ pub fn malformed_verdict_records_are_refused_by_rule(runner: &dyn Runner) {
             with("o1", "deciding_commit", Some(json!("abc123"))),
         ),
         (
-            "another schema",
+            "a schema-1 line",
             "o9",
             "schema-version",
-            with("o9", "schema_version", Some(json!(2))),
+            with("o9", "schema_version", Some(json!(1))),
         ),
         (
             "an unknown key",
@@ -902,6 +932,23 @@ pub fn malformed_verdict_records_are_refused_by_rule(runner: &dyn Runner) {
             "{case}: corrected, the check passes"
         );
     }
+
+    // A schema-1 line is refused naming the format, the schema found and the schema read.
+    batch.write(&with("o9", "schema_version", Some(json!(1))), &[]);
+    let printed = batch.check(runner, 2);
+    let refused = printed["problems"]
+        .as_array()
+        .expect("problems")
+        .iter()
+        .find(|one| one["rule"] == "schema-version")
+        .unwrap_or_else(|| panic!("a schema-version problem: {printed:#}"));
+    assert!(
+        refused["detail"]
+            .as_str()
+            .is_some_and(|detail| detail
+                .ends_with(": the verdict record is schema 1, and this reads schema 2")),
+        "{refused:#}"
+    );
 
     batch.write(
         good,
@@ -1333,4 +1380,153 @@ pub fn ties_fall_to_the_todo_and_oldest_tiers(runner: &dyn Runner) {
     }
     assert_eq!(plan["fixed"], json!([]));
     assert_eq!(plan["obsolete"], json!([]));
+}
+
+/// The `- ` entry of `plan.md`'s section `section` naming `item`, with its indented lines.
+fn plan_entry(plan: &str, section: &str, item: &str) -> String {
+    let body = plan
+        .split(&format!("## {section}\n"))
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .unwrap_or_else(|| panic!("plan.md has a section {section}: {plan}"));
+    let mut entries: Vec<String> = Vec::new();
+    for line in body.lines() {
+        if line.starts_with("- ") || entries.is_empty() {
+            entries.push(String::new());
+        }
+        let last = entries.last_mut().expect("an entry");
+        last.push_str(line);
+        last.push('\n');
+    }
+    entries
+        .into_iter()
+        .find(|one| one.starts_with("- ") && one.contains(&format!("`{item}`")))
+        .unwrap_or_else(|| panic!("{section} lists {item}: {plan}"))
+}
+
+/// A passing check's `plan.md` lists each reopen, cause link, new-evidence comment and close or
+/// reopen a fix check decided, each ticket's fix-check outcome, evidence and commit in its own
+/// entry alone.
+#[allow(
+    clippy::too_many_lines,
+    reason = "six tickets staged, one pass checked, each plan.md entry read"
+)]
+pub fn a_passing_plan_md_lists_reopens_links_new_evidence_and_fix_checks(runner: &dyn Runner) {
+    let world = World::new();
+    std::fs::write(
+        world.root.join("onefollowup.yaml"),
+        format!(
+            "host_label: groom-host\n{}  - {{name: symptom, description: one place a root cause shows}}\nrelations:\n  - {{name: causes, from: symptom, to: root-cause, cardinality: many-to-one, decided_by: agent, store: parent}}\n{HOOKED}",
+            super::fix_check::KINDS
+        ),
+    )
+    .expect("the configuration");
+    world.repository(WIDGETS, &[("src/a.rs", "a\n")]);
+    let fix = world.commit(WIDGETS, &[("src/a.rs", "a fixed\n")], "fix it");
+    let broke = world.commit(WIDGETS, &[("src/a.rs", "a broken\n")], "break it");
+    hook(&world);
+    fix_check_script(&world);
+    for (item, kind, status) in [
+        ("followups:rc", "root-cause", "backlog"),
+        ("followups:s-1", "symptom", "backlog"),
+        ("followups:n-keep", "root-cause", "backlog"),
+        ("followups:c-reg", "root-cause", "done"),
+        ("followups:f-fix", "flaky", "backlog"),
+        ("followups:f-reo", "flaky", "done"),
+    ] {
+        file_kind(
+            &world,
+            item,
+            kind,
+            status,
+            WIDGETS,
+            &format!("{item} misbehaves"),
+        );
+        if status == "done" {
+            groom_closed(&world, item, GroomVerdict::Fixed, &fix);
+        }
+    }
+    answer_fix(
+        &world,
+        "followups:f-fix",
+        "fixed",
+        "200 of 200 runs passed zqfixed",
+    );
+    answer_fix(
+        &world,
+        "followups:f-reo",
+        "not_fixed",
+        "3 of 200 runs failed zqreopened",
+    );
+    name_all(
+        &world,
+        &["followups:c-reg", "followups:f-reo"],
+        "the nightly failed",
+    );
+
+    let prepared = world.json(runner, 0, &["groom", "prepare"]);
+    let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+    world.verdicts_on(&batch, |item| {
+        let mut line = verdict_on(item, "keep", None, &["src/a.rs"], None);
+        match item {
+            "followups:s-1" => {
+                line["caused_by"] = json!({"ticket": "followups:rc", "relation": "causes"});
+            }
+            "followups:n-keep" => line["new_evidence"] = json!("run 4182 failed zqnew"),
+            "followups:c-reg" => {
+                line = verdict_on(item, "regressed", Some(&broke), &["src/a.rs"], None);
+            }
+            _ => {}
+        }
+        line
+    });
+    let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(checked["problems"], json!([]), "{checked:#}");
+    let plan = plan_md(&world, &batch);
+
+    let reopened = plan_entry(&plan, "Reopen as regressed", "followups:c-reg");
+    assert!(reopened.contains(&broke), "{reopened}");
+    let decided = plan_entry(&plan, "Reopen as regressed", "followups:f-reo");
+    for said in ["`not_fixed`", "zqreopened", broke.as_str(), "decided it"] {
+        assert!(decided.contains(said), "{said}: {decided}");
+    }
+    let closed = plan_entry(&plan, "Close", "followups:f-fix");
+    for said in ["`fixed`", "zqfixed", broke.as_str(), "decided it"] {
+        assert!(closed.contains(said), "{said}: {closed}");
+    }
+    let link = plan_entry(&plan, "Link to its cause", "followups:s-1");
+    assert!(
+        link.contains("`followups:rc`") && link.contains("`causes`"),
+        "{link}"
+    );
+    let posted = plan_entry(&plan, "Post new evidence", "followups:n-keep");
+    assert!(posted.contains("zqnew"), "{posted}");
+    for (token, owner) in [
+        ("zqfixed", "followups:f-fix"),
+        ("zqreopened", "followups:f-reo"),
+    ] {
+        assert_eq!(
+            plan.matches(token).count(),
+            plan_entry(
+                &plan,
+                if owner.ends_with("fix") {
+                    "Close"
+                } else {
+                    "Reopen as regressed"
+                },
+                owner
+            )
+            .matches(token)
+            .count(),
+            "{token} shows only in {owner}'s entry: {plan}"
+        );
+    }
+    for (row, count) in [
+        ("| Close | 1 |", 1),
+        ("| Reopen as regressed | 2 |", 1),
+        ("| Link to its cause | 1 |", 1),
+        ("| Post new evidence | 1 |", 1),
+    ] {
+        assert_eq!(plan.matches(row).count(), count, "{row}: {plan}");
+    }
 }

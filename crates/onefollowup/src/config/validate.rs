@@ -387,6 +387,16 @@ pub fn validate(config: &Config) -> Result<(), Refusal> {
             "is an empty argv".to_owned(),
         );
     }
+    if let Some(at) = config.kinds.iter().position(|kind| {
+        kind.fix_check
+            .as_ref()
+            .is_some_and(|check| check.command.is_empty())
+    }) {
+        return refuse(
+            format!("kinds[{at}].fix_check.command"),
+            "is an empty argv".to_owned(),
+        );
+    }
     if let Some(owner) = &config.hooks.owner {
         for (part, value) in [
             ("session", Some(&owner.session)),

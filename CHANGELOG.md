@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0](https://github.com/nickderobertis/onefollowup/compare/v0.21.0...v0.22.0) - 2026-12-11
+
+### Added
+
+- *(groom)* [**breaking**] add a host selection hook, re-check causes whose symptoms all closed, and write plan.md ([#153](https://github.com/nickderobertis/onefollowup/pull/153))
+- *(groom)* [**breaking**] groom and answer every board a follow-up ticket may live on, keeping each private board's text to itself ([#152](https://github.com/nickderobertis/onefollowup/pull/152))
+
 ## [0.21.0](https://github.com/nickderobertis/onefollowup/compare/v0.20.0...v0.21.0) - 2026-12-11
 
 ### Added

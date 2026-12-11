@@ -6,3 +6,5 @@ Every image is rendered from hand-written fixture Markdown in `fixtures/`, not f
 Re-capture every image into `images/`:
 
     cd spikes/grooming-visual && bun install && node capture.mjs
+
+Name images (`node capture.mjs plan-md.png`) to re-capture only those.

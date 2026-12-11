@@ -27,13 +27,13 @@ Checked on 2026-12-11 at 09:00 UTC over two boards:
 - **Decided by:** `3f9c2a1` on the default branch of `github.com/example/sync-engine`, verified at `8d41e07` against `src/retry.rs`
 - **Evidence:** `RetryPolicy::next_delay` now returns a delay for every 5xx status up to `max_attempts`; before `3f9c2a1` it returned `None` after the first 503.
 
-### [Checkout redirect e2e test fails about one run in ten](https://github.com/example/web-app/issues/88)
+### [Checkout redirect e2e test fails intermittently](https://github.com/example/web-app/issues/88)
 
 - **Ticket:** `example/web-app#88` · **Board:** `team-followups` · **Kind:** `flaky-test`
-- **Verdict:** fixed, by measurement · **Confidence:** high
-- **Measured at:** `b52d6f3` on the default branch of `github.com/example/web-app`
-- **Runs:** 200 · **Passes:** 200 · **Pass bar for `flaky-test`:** at least 199 passes in 200 runs
-- **Evidence:** `checkout redirects to the receipt page` waited on a fixed 2 s timeout; it now waits for the `receipt-ready` event, and onefollowup's 200 runs of it all passed.
+- **Verdict:** fixed, by its kind's fix check · **Confidence:** high
+- **Fix check for `flaky-test`:** answered `fixed` at `b52d6f3` on the default branch of `github.com/example/web-app`
+- **Evidence (from the fix check):** `checkout redirects to the receipt page` no longer waits on a fixed 2 s timeout; since `c0a19e2` it waits for the `receipt-ready` event, and the check found the test stable.
+- **Closed by:** onefollowup, on the fix check's answer.
 
 ### [Lease renewals race worker shutdown](https://github.com/example/sync-engine/issues/350)
 
@@ -74,11 +74,10 @@ Checked on 2026-12-11 at 09:00 UTC over two boards:
 ### [Queue consumer test times out under load](https://github.com/example/sync-engine/issues/371)
 
 - **Ticket:** `example/sync-engine#371` · **Board:** `team-followups` · **Kind:** `flaky-test`
-- **Closed by grooming in:** `groom-20261204T090000000Z`, as fixed by measurement at `5a0e7c4` (200 passes in 200 runs)
+- **Closed by grooming in:** `groom-20261204T090000000Z`, as fixed on its fix check's `fixed` answer at `5a0e7c4`
 - **Verdict:** regressed · **Confidence:** high
-- **Measured at:** `8d41e07` on the default branch of `github.com/example/sync-engine`
-- **Runs:** 200 · **Passes:** 186 · **Pass bar for `flaky-test`:** at least 199 passes in 200 runs
-- **Evidence:** all 14 failures time out in `consume_batch` waiting on the prefetch channel, which `c71e5b0` shrank from 64 to 8.
+- **Fix check for `flaky-test`:** answered `not_fixed` at `8d41e07` on the default branch of `github.com/example/sync-engine`
+- **Evidence (from the fix check):** `consume_batch` times out waiting on the prefetch channel, which `c71e5b0` shrank from 64 to 8.
 
 ## Post new evidence on a kept ticket
 
@@ -103,5 +102,6 @@ Checked on 2026-12-11 at 09:00 UTC over two boards:
 ### [Nightly backup integration test fails intermittently](https://github.com/example/ops-tools/issues/12)
 
 - **Ticket:** `example/ops-tools#12` · **Board:** `ops-followups` · **Kind:** `flaky-test`
-- **Verdict:** unresolved · **Confidence:** none, because the measurement could not run
-- **Why:** the measurement for `flaky-test` could not run at `4d2f9e1`: its command exited 1 before the first run (`fixture database unavailable`). Kept open; the next pass selects it again.
+- **Verdict:** unresolved · **Confidence:** none, because the fix check could not tell
+- **Fix check for `flaky-test`:** answered `cannot_tell` at `4d2f9e1`: `fixture database unavailable`.
+- **Why:** kept open; the next pass selects it again.

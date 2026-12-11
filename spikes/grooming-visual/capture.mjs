@@ -1,5 +1,5 @@
 // Throwaway spike: render each fixture the way GitHub shows it and screenshot it.
-// Run: `bun install && node capture.mjs` (writes images/*.png).
+// Run: `bun install && node capture.mjs` (writes every images/*.png); name images to capture only those.
 import { readFileSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { marked } from "marked";
@@ -11,7 +11,7 @@ const css = readFileSync(require.resolve("github-markdown-css/github-markdown-li
 
 const views = [
   { file: "1-plan.md", out: "plan-md.png", frame: "file", title: ".onefollowup/groom/groom-20261211T090000000Z/plan.md" },
-  { file: "2-close-measured.md", out: "close-measured.png", frame: "comment", title: "Checkout redirect e2e test fails about one run in ten", ref: "example/web-app#88", state: "Closed" },
+  { file: "2-close-fix-check.md", out: "close-fix-check.png", frame: "comment", title: "Checkout redirect e2e test fails intermittently", ref: "example/web-app#88", state: "Closed" },
   { file: "3-reopen-regressed.md", out: "reopen-regressed.png", frame: "comment", title: "Queue consumer test times out under load", ref: "example/sync-engine#371", state: "Open" },
   { file: "4-new-evidence.md", out: "new-evidence.png", frame: "comment", title: "Rate limiter counts retries against the caller's quota", ref: "example/api-gateway#144", state: "Open" },
   { file: "5-cause-rechecked.md", out: "cause-rechecked.png", frame: "comment", title: "Lease renewals race worker shutdown", ref: "example/sync-engine#350", state: "Closed" },
@@ -43,7 +43,8 @@ function page(view, md) {
 mkdirSync(`${here}images`, { recursive: true });
 const browser = await chromium.launch();
 const tab = await browser.newPage({ viewport: { width: 928, height: 400 }, deviceScaleFactor: 2 });
-for (const view of views) {
+const only = process.argv.slice(2);
+for (const view of views.filter((v) => only.length === 0 || only.includes(v.out))) {
   const md = readFileSync(`${here}fixtures/${view.file}`, "utf8");
   await tab.setContent(`<!doctype html><html><head><meta charset="utf-8"><style>${css}${chrome}</style></head><body>${page(view, md)}</body></html>`);
   await tab.screenshot({ path: `${here}images/${view.out}`, fullPage: true });

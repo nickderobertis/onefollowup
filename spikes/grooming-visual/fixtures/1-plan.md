@@ -103,5 +103,5 @@ Checked on 2026-12-11 at 09:00 UTC over two boards:
 ### [Nightly backup integration test fails intermittently](https://github.com/example/ops-tools/issues/12)
 
 - **Ticket:** `example/ops-tools#12` · **Board:** `ops-followups` · **Kind:** `flaky-test`
-- **Verdict:** unresolved
+- **Verdict:** unresolved · **Confidence:** none, because the measurement could not run
 - **Why:** the measurement for `flaky-test` could not run at `4d2f9e1`: its command exited 1 before the first run (`fixture database unavailable`). Kept open; the next pass selects it again.

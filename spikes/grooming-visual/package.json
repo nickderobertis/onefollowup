@@ -1,0 +1,13 @@
+{
+  "name": "grooming-visual-spike",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "capture": "node capture.mjs"
+  },
+  "dependencies": {
+    "github-markdown-css": "5.8.1",
+    "marked": "16.4.2",
+    "playwright": "1.62.0"
+  }
+}

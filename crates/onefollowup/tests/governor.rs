@@ -1281,3 +1281,28 @@ fn after_the_recorded_runs_readings_a_request_that_would_cross_the_floor_holds_f
         harness.notices()
     );
 }
+
+/// A governor switched off (`governor.enabled: false`) paces nothing: a request whose window
+/// stands far under the floor goes at once, nothing waits and nothing is said.
+#[test]
+fn a_disabled_governor_admits_every_request_at_once() {
+    let settings = GovernorSettings {
+        enabled: false,
+        ..shipped()
+    };
+    let harness = Harness::new(settings, instant(T0), |_| {
+        vec![
+            reading("graphql", 10, T0 + 3600),
+            reading("core", 10, T0 + 3600),
+        ]
+    });
+    for _ in 0..3 {
+        let waited = harness.request(Kind::Write, "graphql", Some(50));
+        assert!(waited.abs() < f64::EPSILON, "waited {waited} s");
+        harness.respond(&[reading("graphql", 10, T0 + 3600)]);
+        harness.end();
+    }
+    assert!(harness.waits().is_empty(), "{:?}", harness.waits());
+    assert!(harness.notices().is_empty(), "{:?}", harness.notices());
+    assert_eq!(harness.elapsed(T0), 0.0);
+}

@@ -15,14 +15,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::{BATCH_RECORD, Groom, PLAN_RECORD, SNAPSHOT_RECORD, batch_id, git};
+use super::{BATCH_RECORD, Groom, PLAN_RECORD, batch_id, git};
 use crate::api::{GroomCheckArgs, GroomChecked, GroomProblem};
+use crate::boards::source_of;
 use crate::config::Settings;
 use crate::error::Error;
 use crate::formats::groom::{
-    Confidence, GroomBatch, GroomPlan, GroomRule, GroomSnapshot, GroomVerdict, PlanEntry,
-    PlanRecord, Protection, SCHEMA_VERSION, SelectedTicket, SnapshotTicket, Survivor, SurvivorRule,
-    VerdictRecord, is_commit, parse, render,
+    BATCH_SCHEMA_VERSION, Confidence, GroomBatch, GroomPlan, GroomRule, GroomVerdict, PlanEntry,
+    PlanRecord, Protection, SelectedTicket, SnapshotTicket, Survivor, SurvivorRule, VerdictRecord,
+    is_commit, parse_schema, render,
 };
 use crate::work;
 
@@ -40,6 +41,8 @@ struct Batch<'a> {
     record: &'a GroomBatch,
     /// Every open ticket prepare listed, selected or not: a cluster's members are ranked by it.
     open: BTreeMap<&'a str, &'a SnapshotTicket>,
+    /// The board group of each listed board, by its source.
+    groups: BTreeMap<&'a str, &'a str>,
     problems: Vec<GroomProblem>,
 }
 
@@ -54,6 +57,21 @@ impl Batch<'_> {
 
     fn protection(&self, ticket: &str) -> Option<Protection> {
         self.record.open.get(ticket).copied()
+    }
+
+    /// Why a duplicate link from `ticket` to `other` crosses boards, when it does: the store
+    /// closes a duplicate only into a survivor on its own board, and a board group's boards
+    /// share no fold either.
+    fn across_boards(&self, ticket: &str, other: &str) -> Option<String> {
+        let (one, two) = (source_of(ticket), source_of(other));
+        (one != two).then(|| {
+            let group = |board: &str| self.groups.get(board).copied().unwrap_or("none");
+            format!(
+                "`{ticket}` (board `{one}`, board group `{}`) and `{other}` (board `{two}`, board group `{}`) are on different boards, and the store closes a duplicate only into a ticket of its own board",
+                group(one),
+                group(two)
+            )
+        })
     }
 
     fn selected(&self, ticket: &str) -> Option<&SelectedTicket> {
@@ -190,6 +208,16 @@ fn verdicts<'a>(batch: &mut Batch<'a>) -> Result<Vec<Judged<'a>>, Error> {
                     format!(
                         "`duplicate_of` names `{other}`, which is not an open ticket of the batch's snapshot"
                     ),
+                );
+                continue;
+            }
+            if let Some(other) = &verdict.duplicate_of
+                && let Some(why) = batch.across_boards(&ticket, other)
+            {
+                batch.problem(
+                    Some(&ticket),
+                    GroomRule::DuplicateAcrossBoards,
+                    format!("`duplicate_of` names `{other}`: {why}"),
                 );
                 continue;
             }
@@ -505,6 +533,17 @@ fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Er
     }
     for entry in &plan.duplicates {
         let ticket = entry.ticket.as_str();
+        if let Some(why) = entry
+            .duplicate_of
+            .as_deref()
+            .and_then(|other| batch.across_boards(ticket, other))
+        {
+            batch.problem(
+                Some(ticket),
+                GroomRule::DuplicateAcrossBoards,
+                format!("{what} folds `{ticket}` across boards: {why}"),
+            );
+        }
         match batch.protection(ticket) {
             None => batch.problem(
                 Some(ticket),
@@ -544,25 +583,17 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
             record_path.display()
         ))
     })?;
-    let record: GroomBatch = parse(&text, "grooming batch")?;
-    let snapshot_path = directory.join(SNAPSHOT_RECORD);
-    let snapshot: GroomSnapshot = parse(
-        &std::fs::read_to_string(&snapshot_path).map_err(|error| {
-            Error::Failed(format!(
-                "{}: could not be read: {error}; next: run `onefollowup groom prepare` again",
-                snapshot_path.display()
-            ))
-        })?,
-        "grooming snapshot",
-    )?;
+    let record: GroomBatch = parse_schema(&text, "grooming batch", BATCH_SCHEMA_VERSION)?;
+    let snapshots = super::snapshots(&record)?;
     let mut batch = Batch {
         git: groom.git(),
         record: &record,
-        open: snapshot
-            .tickets
+        open: snapshots
             .iter()
+            .flat_map(|snapshot| &snapshot.tickets)
             .map(|ticket| (ticket.ticket.as_str(), ticket))
             .collect(),
+        groups: super::groups_of(&record),
         problems: Vec::new(),
     };
     let judged = verdicts(&mut batch)?;
@@ -570,26 +601,28 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
     protect(&mut batch, &planned, "the computed plan")?;
     let plan_path = directory.join(PLAN_RECORD);
     match std::fs::read_to_string(&plan_path) {
-        Ok(text) => match parse::<PlanRecord>(&text, "grooming plan") {
-            Ok(held) if held.batch == id => protect(&mut batch, &held.plan, "plan.json")?,
-            Ok(held) => batch.problem(
-                None,
-                GroomRule::PlanRecord,
-                format!(
-                    "{} is batch {}'s plan, not {id}'s",
-                    plan_path.display(),
-                    held.batch
+        Ok(text) => {
+            match parse_schema::<PlanRecord>(&text, "grooming plan", BATCH_SCHEMA_VERSION) {
+                Ok(held) if held.batch == id => protect(&mut batch, &held.plan, "plan.json")?,
+                Ok(held) => batch.problem(
+                    None,
+                    GroomRule::PlanRecord,
+                    format!(
+                        "{} is batch {}'s plan, not {id}'s",
+                        plan_path.display(),
+                        held.batch
+                    ),
                 ),
-            ),
-            Err(error) => batch.problem(
-                None,
-                GroomRule::PlanRecord,
-                format!(
-                    "{}: {error}; next: remove it, and check writes the plan",
-                    plan_path.display()
+                Err(error) => batch.problem(
+                    None,
+                    GroomRule::PlanRecord,
+                    format!(
+                        "{}: {error}; next: remove it, and check writes the plan",
+                        plan_path.display()
+                    ),
                 ),
-            ),
-        },
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(Error::Failed(format!(
@@ -625,7 +658,7 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
     work::write_text(
         &plan_path,
         &render(&PlanRecord {
-            schema_version: SCHEMA_VERSION,
+            schema_version: BATCH_SCHEMA_VERSION,
             batch: id.to_owned(),
             plan: checked.plan.clone(),
         }),
@@ -686,9 +719,10 @@ mod tests {
             listed("followups:settled", "2026-01-01T00:00:00Z"),
         ];
         let record = GroomBatch {
-            schema_version: 1,
+            schema_version: 2,
             batch: "groom-20261121T000000000Z".to_owned(),
             destination: "followups".to_owned(),
+            boards: Vec::new(),
             namespace: "orchestrator".to_owned(),
             verified_at: "2026-11-21T00:00:00Z".to_owned(),
             repositories: Vec::new(),
@@ -709,6 +743,7 @@ mod tests {
                 .iter()
                 .map(|one| (one.ticket.as_str(), one))
                 .collect(),
+            groups: BTreeMap::new(),
             problems: Vec::new(),
         };
         let judged = Judged {

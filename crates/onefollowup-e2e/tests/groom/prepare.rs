@@ -68,7 +68,7 @@ pub fn shards_carry_each_agents_task(runner: &dyn Runner) {
     assert!(!world.batch(&dry_batch).exists());
 
     let printed = world.json(runner, 0, &["groom", "prepare", "--shard-size", "10"]);
-    assert_eq!(printed["schema_version"], 1);
+    assert_eq!(printed["schema_version"], 2);
     assert_eq!(printed["destination"], "followups");
     assert_eq!(
         printed["selected"], 42,
@@ -287,6 +287,28 @@ pub fn an_unreachable_repository_fails_naming_it(runner: &dyn Runner) {
         ran.stderr
     );
     assert!(ran.stderr.contains("next:"), "{}", ran.stderr);
+
+    // A repository there with no commit: its origin's `HEAD` names no branch to verify at.
+    let empty = "github.com/example/empty";
+    let path = world.repository_path(empty);
+    std::fs::create_dir_all(&path).expect("the repository's directory");
+    world.git(&path, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::remove_file(world.ticket_path("lost")).expect("the first ticket removed");
+    world.ticket(
+        "empty",
+        "empty: a ticket about a repository with no commit",
+        "backlog",
+        &[empty],
+        "Its repository has no commit.",
+    );
+    let ran = runner.run(&world, &["groom", "prepare"]);
+    assert_eq!(ran.code, 1, "{}{}", ran.stderr, ran.stdout);
+    assert!(
+        ran.stderr
+            .contains("github.com/example/empty: its origin's `HEAD` names no branch"),
+        "{}",
+        ran.stderr
+    );
 }
 
 pub fn a_configured_task_template_and_persona_shape_the_task(runner: &dyn Runner) {

@@ -77,6 +77,7 @@ pub fn run(settings: &Settings, args: CommentsAnswerArgs) -> Result<CommentsAnsw
                         .unwrap_or_default();
                     failures.push((
                         launch.batch.clone(),
+                        launch.feedback.clone(),
                         format!(
                             "batch `{}`'s answering command failed (exit {}{said}), so nothing of it was settled",
                             launch.batch, ran.exit
@@ -93,6 +94,7 @@ pub fn run(settings: &Settings, args: CommentsAnswerArgs) -> Result<CommentsAnsw
             Err(error) => {
                 failures.push((
                     launch.batch.clone(),
+                    launch.feedback.clone(),
                     format!(
                         "batch `{}`'s answering command could not run ({error}), so nothing of it was settled",
                         launch.batch
@@ -108,7 +110,12 @@ pub fn run(settings: &Settings, args: CommentsAnswerArgs) -> Result<CommentsAnsw
         };
         launches.push(outcome);
     }
-    let failed: Vec<String> = failures.iter().map(|(batch, _)| batch.clone()).collect();
+    let mut failed: Vec<String> = Vec::new();
+    for (batch, _, _) in &failures {
+        if !failed.contains(batch) {
+            failed.push(batch.clone());
+        }
+    }
 
     let mut settled = settle::settle(
         settings,
@@ -136,7 +143,7 @@ pub fn run(settings: &Settings, args: CommentsAnswerArgs) -> Result<CommentsAnsw
         return Ok(answer);
     }
     let mut message = Vec::new();
-    for (_, why) in &failures {
+    for (_, _, why) in &failures {
         message.push(why.clone());
     }
     for one in &unanswered {
@@ -169,7 +176,13 @@ fn launched(
 ) -> Result<command::Ran, String> {
     let batch = launch.batch.clone();
     let feedback = launch.feedback.display().to_string();
-    let snapshot = snapshot.display().to_string();
+    // A launch by board group reads its group's view of the snapshot, and nothing of another.
+    let snapshot = launch
+        .snapshot
+        .as_deref()
+        .unwrap_or(snapshot)
+        .display()
+        .to_string();
     let values = [batch.as_str(), feedback.as_str(), snapshot.as_str()];
     let given: Vec<String> = argv
         .iter()

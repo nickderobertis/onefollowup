@@ -238,6 +238,22 @@ cases:
     key: 'governor.pace'
     message: 'unknown field `pace`'
   - document: |
+      governor: {max_content_writes_per_minute: 0}
+    key: 'governor.max_content_writes_per_minute'
+    message: 'would hold every content-creating write forever'
+  - document: |
+      governor: {state_dir: relative/state}
+    key: 'governor.state_dir'
+    message: 'is not an absolute path'
+  - document: |
+      hooks: {owner: {session: ' '}}
+    key: 'hooks.owner.session'
+    message: 'is blank'
+  - document: |
+      hooks: {owner: {session: s, run: 'run-${NOT CLOSED'}}
+    key: 'hooks.owner.run'
+    message: 'is neither a literal nor one whole `${NAME}` reference'
+  - document: |
       groom: {shard_size: 0}
     key: 'groom.shard_size'
     message: 'a shard holds at least one ticket'

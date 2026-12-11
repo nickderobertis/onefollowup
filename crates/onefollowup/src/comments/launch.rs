@@ -1,5 +1,7 @@
 //! `comments launches`: claim a snapshot once and write one feedback file per batch it selected
-//! comments for, from the snapshot alone — no destination read.
+//! comments for, from the snapshot alone — no destination read. When the listed boards form more
+//! than one board group, one per batch and group instead, each rendered from a view of the
+//! snapshot holding only that group's items, so no group's text reaches another's dispatch.
 //!
 //! Refused, with nothing written, for a snapshot already launched; for a dry run's snapshot
 //! older than `snapshot.launchable_for`; and for a snapshot whose gathering preceded the launch
@@ -10,9 +12,13 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 
 use crate::api::{CommentsLaunchesArgs, Launch, Launches, SCHEMA_VERSION};
+use std::path::PathBuf;
+
+use crate::boards::BoardGroup;
 use crate::comments::{
-    LAUNCHED_RECORD, Pass, Snapshotted, instant, last_written_file, precise, snapshot_directories,
-    span, write_once,
+    GATHERING_RECORD, LAUNCHED_RECORD, Pass, SNAPSHOT_RECORD, Snapshotted, TICKETS_AT_LAUNCH,
+    group_view, instant, last_written_file, last_written_text, precise, snapshot_directories, span,
+    write_once,
 };
 use crate::config::Settings;
 use crate::error::Error;
@@ -105,6 +111,12 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
     }
 
     let owners = crate::comments::owners(&pass)?;
+    // Where the listed boards are more than one board group, each launch is of one batch and
+    // one group, and names only that group's view of the snapshot.
+    let boards = pass.boards(&pass.store()?);
+    let groups = boards.groups();
+    let scoped = groups.len() > 1;
+    let mut views: Vec<BoardGroup> = Vec::new();
     let mut launches = Vec::new();
     for (batch_id, chosen) in &snapshotted.snapshot.selection {
         let batch = pass.batch(batch_id)?;
@@ -151,19 +163,161 @@ pub fn run(settings: &Settings, args: CommentsLaunchesArgs) -> Result<Launches, 
                 work::write_text(&snapshotted.ticket_at_launch(batch_id, &ticket.slug), &text)?;
             }
         }
-        let feedback = pass.work.feedback_file(batch_id, &snapshotted.stamp);
-        let text = render(&pass, &batch, &snapshotted, chosen, &feedback)?;
-        work::write_text(&feedback, &text)?;
-        launches.push(Launch {
-            batch: batch_id.clone(),
-            feedback,
-        });
+        if !scoped {
+            let feedback = pass.work.feedback_file(batch_id, &snapshotted.stamp);
+            let view = View::whole(&batch, &snapshotted);
+            let text = render(&pass, &batch, &snapshotted, &view, chosen, &feedback)?;
+            work::write_text(&feedback, &text)?;
+            launches.push(Launch {
+                batch: batch_id.clone(),
+                feedback,
+                group: None,
+                snapshot: None,
+            });
+            continue;
+        }
+        for group in &groups {
+            let part: Vec<Chosen> = chosen
+                .iter()
+                .filter(|one| boards.item_group(&one.issue) == *group)
+                .cloned()
+                .collect();
+            if part.is_empty() {
+                continue;
+            }
+            if !views.contains(group) {
+                write_view(&snapshotted, &boards, group)?;
+                views.push(group.clone());
+            }
+            let view = View::of_group(&batch, &snapshotted, group);
+            // The tickets this launch may change, copied as they stand into its group's view.
+            for one in &part {
+                if let Some(written) = snapshotted.last_written(&one.issue) {
+                    let from = batch.work.ticket(batch_id, &written.ticket);
+                    if let Some(text) = work::read_text(&from)? {
+                        work::write_text(&view.ticket(&written.ticket), &text)?;
+                    }
+                }
+            }
+            let feedback = pass
+                .work
+                .feedback_file(batch_id, &format!("{}.{}", snapshotted.stamp, group.key()));
+            let text = render(&pass, &batch, &snapshotted, &view, &part, &feedback)?;
+            work::write_text(&feedback, &text)?;
+            launches.push(Launch {
+                batch: batch_id.clone(),
+                feedback,
+                group: Some(group.key()),
+                snapshot: Some(view.directory.clone()),
+            });
+        }
     }
     Ok(Launches {
         schema_version: SCHEMA_VERSION,
         snapshot: directory,
         launches,
     })
+}
+
+/// What one launch's feedback names: the snapshot directory it reads, and where the tickets it
+/// changes are.
+struct View {
+    /// The snapshot, or its group's view.
+    directory: PathBuf,
+    /// The directory holding the tickets the launch changes.
+    tickets: PathBuf,
+}
+
+impl View {
+    /// The whole snapshot and the batch's own tickets: the listed boards are one group.
+    fn whole(batch: &crate::verify::context::Batch<'_>, snapshotted: &Snapshotted) -> Self {
+        Self {
+            directory: snapshotted.directory.clone(),
+            tickets: batch.work.tickets(&batch.batch),
+        }
+    }
+
+    /// `group`'s view of the snapshot, and the copies of the batch's tickets on its boards.
+    fn of_group(
+        batch: &crate::verify::context::Batch<'_>,
+        snapshotted: &Snapshotted,
+        group: &BoardGroup,
+    ) -> Self {
+        let directory = group_view(&snapshotted.directory, group);
+        Self {
+            tickets: directory.join(TICKETS_AT_LAUNCH).join(&batch.batch),
+            directory,
+        }
+    }
+
+    /// The file of the ticket `slug`.
+    fn ticket(&self, slug: &str) -> PathBuf {
+        self.tickets.join(format!("{slug}.md"))
+    }
+}
+
+/// Write `group`'s view of the snapshot: its record, its gathering and what onefollowup last
+/// wrote, each holding only what the gathering read of the group's boards.
+fn write_view(
+    snapshotted: &Snapshotted,
+    boards: &crate::boards::Boards,
+    group: &BoardGroup,
+) -> Result<(), Error> {
+    let directory = group_view(&snapshotted.directory, group);
+    let ours = |item: &str| boards.item_group(item) == *group;
+    let mut snapshot = snapshotted.snapshot.clone();
+    snapshot
+        .boards
+        .retain(|board| boards.board_group(board) == *group);
+    snapshot.board = snapshot.boards.first().cloned().unwrap_or_default();
+    snapshot
+        .starts
+        .retain(|board, _| boards.board_group(board) == *group);
+    snapshot.items.retain(|item| ours(&item.id));
+    for chosen in snapshot.selection.values_mut() {
+        chosen.retain(|one| ours(&one.issue));
+    }
+    snapshot.selection.retain(|_, chosen| !chosen.is_empty());
+    snapshot
+        .boundaries
+        .retain(|batch, _| snapshot.selection.contains_key(batch));
+    snapshot.left.retain(|left| ours(&left.issue));
+    snapshot.unanswered.retain(|one| ours(&one.item));
+    let mut gathering = snapshotted.gathering.clone();
+    for listing in gathering
+        .listings
+        .values_mut()
+        .chain(gathering.history.values_mut())
+    {
+        listing.comments.retain(|comment| ours(&comment.item));
+        listing.tasks.retain(|task| ours(&task.item));
+    }
+    gathering
+        .listings
+        .retain(|board, _| boards.board_group(board) == *group);
+    gathering
+        .history
+        .retain(|board, _| boards.board_group(board) == *group);
+    gathering.takeovers.retain(|task| ours(&task.item));
+    gathering.last_written.retain(|written| ours(&written.item));
+    gathering.relations.retain(|held| ours(&held.item));
+    for held in &mut gathering.relations {
+        held.children.retain(|child| ours(child));
+        held.links.retain(|link| ours(&link.other));
+        if held.parent.as_deref().is_some_and(|parent| !ours(parent)) {
+            held.parent = None;
+        }
+    }
+    gathering.related.retain(|read| ours(&read.item.id));
+    work::write_text(&directory.join(SNAPSHOT_RECORD), &snapshot.render())?;
+    work::write_text(&directory.join(GATHERING_RECORD), &gathering.render())?;
+    for written in &gathering.last_written {
+        work::write_text(
+            &directory.join(last_written_file(&written.item)),
+            &last_written_text(written),
+        )?;
+    }
+    Ok(())
 }
 
 /// The body of the authored ticket file `text`, after its front matter.
@@ -241,6 +395,7 @@ fn render(
     pass: &Pass<'_>,
     batch: &crate::verify::context::Batch<'_>,
     snapshotted: &Snapshotted,
+    view: &View,
     chosen: &[Chosen],
     feedback: &std::path::Path,
 ) -> Result<String, Error> {
@@ -277,8 +432,8 @@ fn render(
                 snapshot_id: last_written_file(&one.issue),
                 version: written.version.clone(),
             }.render(),
-            "last_written": snapshotted.directory.join(last_written_file(&one.issue)),
-            "ticket": batch.work.ticket(&batch.batch, &written.ticket),
+            "last_written": view.directory.join(last_written_file(&one.issue)),
+            "ticket": view.ticket(&written.ticket),
             "item_version": written.version,
             "reply_opening": reply_opening(&batch.batch, &url, listed.author.as_deref()),
             "reply_confirms": reply_shape(pass, batch, &one.issue, written, &url, listed.author.as_deref(), &one.comment, Verdict::Confirms)?,
@@ -346,11 +501,11 @@ fn render(
             "estimate": pass.config.estimate,
             "fields": fields,
             "ticket_template": example_ticket,
-            "tickets": batch.work.tickets(&batch.batch),
+            "tickets": view.tickets,
             "feedback": feedback,
             "responses": responses,
             "check": check,
-            "snapshot": snapshotted.directory,
+            "snapshot": view.directory,
             "boundary": "none",
             "comments": comments,
             "response_example": response_example,
@@ -359,7 +514,7 @@ fn render(
     Ok(format!(
         "{}\n{}\n\n{}",
         FeedbackBoundary(None).render(namespace),
-        FeedbackSnapshot(snapshotted.directory.display().to_string()).render(namespace),
+        FeedbackSnapshot(view.directory.display().to_string()).render(namespace),
         task
     ))
 }

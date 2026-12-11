@@ -785,6 +785,90 @@ pub fn directory(store: Option<&Path>, working_directory: &Path) -> Result<PathB
     }
 }
 
+/// What a store's configuration declares, read from it alone, sending nothing: each source
+/// it declares, who it declares can read each, and where each source's routes send items.
+pub struct Declared {
+    visibilities: BTreeMap<String, Visibility>,
+    routes: Routes,
+}
+
+fn visibility_of(declared: SourceVisibility) -> Visibility {
+    match declared {
+        SourceVisibility::Public => Visibility::Public,
+        SourceVisibility::Private => Visibility::Private,
+        SourceVisibility::Unknown => Visibility::Unknown,
+    }
+}
+
+/// Every source onetaskgraph's `routes` may send an item of `source` to, `source` first, each
+/// once: the boards a ticket filed there can land on.
+fn reachable_by(routes: &Routes, source: &str) -> Vec<String> {
+    SourceName::new(source).map_or_else(
+        |_| vec![source.to_owned()],
+        |name| {
+            routes
+                .reachable(&name)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        },
+    )
+}
+
+impl Declared {
+    /// Read the onetaskgraph configuration `store` names, or the nearest one at or above
+    /// `working_directory`, as [`Store::open`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// Refused when `store` is not an onetaskgraph configuration, none is found, or
+    /// onetaskgraph refuses it.
+    pub fn load(
+        store: Option<&Path>,
+        working_directory: &Path,
+        environment: &[(String, String)],
+    ) -> Result<Self, StoreError> {
+        let directory = directory(store, working_directory)?;
+        let environment = Environment::from_pairs(environment.iter().cloned());
+        let loaded = config::load(&directory, &environment, &Layer::new(Vec::new()))
+            .map_err(|error| StoreError::Refused(error.to_string()))?;
+        Ok(Self {
+            visibilities: loaded
+                .config
+                .sources()
+                .iter()
+                .map(|(name, source)| (name.to_string(), visibility_of(source.visibility())))
+                .collect(),
+            routes: loaded.config.routes(),
+        })
+    }
+
+    /// Whether the configuration declares the source `name`.
+    #[must_use]
+    pub fn declares(&self, name: &str) -> bool {
+        self.visibilities.contains_key(name)
+    }
+
+    /// Every source the configuration declares, by name.
+    #[must_use]
+    pub fn sources(&self) -> Vec<String> {
+        self.visibilities.keys().cloned().collect()
+    }
+
+    /// Who the configuration declares can read the source `name`; `None` for one it does not
+    /// declare.
+    #[must_use]
+    pub fn declared_visibility(&self, name: &str) -> Option<Visibility> {
+        self.visibilities.get(name).copied()
+    }
+
+    /// Every source the routes may send an item of `source` to, `source` first, each once.
+    #[must_use]
+    pub fn reachable(&self, source: &str) -> Vec<String> {
+        reachable_by(&self.routes, source)
+    }
+}
+
 fn source_name(name: &str) -> Result<SourceName, StoreError> {
     SourceName::new(name)
         .map_err(|error| StoreError::Invalid(format!("`{name}` is not a source name: {error}")))
@@ -863,14 +947,7 @@ impl Store {
             .config
             .sources()
             .iter()
-            .map(|(name, source)| {
-                let declared = match source.visibility() {
-                    SourceVisibility::Public => Visibility::Public,
-                    SourceVisibility::Private => Visibility::Private,
-                    SourceVisibility::Unknown => Visibility::Unknown,
-                };
-                (name.to_string(), declared)
-            })
+            .map(|(name, source)| (name.to_string(), visibility_of(source.visibility())))
             .collect();
         // Every source of one backend kind shares one governor state on the host.
         let backends = loaded
@@ -1048,6 +1125,14 @@ impl Store {
     #[must_use]
     pub fn declared_visibility(&self, name: &str) -> Option<Visibility> {
         self.visibilities.get(name).copied()
+    }
+
+    /// Every source onetaskgraph's `routes` may send an item of `source` to — each route of
+    /// `source` that serves no other purpose — `source` first, each once, read from the
+    /// configuration alone.
+    #[must_use]
+    pub fn reachable(&self, source: &str) -> Vec<String> {
+        reachable_by(&self.routes, source)
     }
 
     /// Whether the store's public boundary is active: a `write_policy` it asks before a write

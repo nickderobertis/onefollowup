@@ -121,3 +121,41 @@ fn the_store_a_snapshot_names_is_the_one_the_workspace_pins() {
         .expect("the workspace pins onetaskgraph-core exactly");
     assert_eq!(store::STORE_LINE, format!("onetaskgraph {pinned}"));
 }
+
+/// A search naming a status that is no category, or keeping no item, is refused before the
+/// store is asked; a well-formed one over the same source answers.
+#[test]
+fn a_search_naming_no_status_category_or_keeping_nothing_is_refused() {
+    use onefollowup::store::Search;
+
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    local_md_store(directory.path());
+    let environment = isolated(directory.path());
+    let opened = Store::open(None, directory.path(), &environment).expect("the store opens");
+    let search = |statuses: &[&str], limit: Option<usize>| Search {
+        key: "one".to_owned(),
+        text: Some("slider".to_owned()),
+        statuses: statuses.iter().map(|word| (*word).to_owned()).collect(),
+        limit,
+        ..Search::default()
+    };
+    let Err(error) = opened.find("drafts", &[search(&["shelved"], None)]) else {
+        panic!("a status that is no category is refused")
+    };
+    assert!(
+        matches!(&error, StoreError::Invalid(message) if message.contains("`shelved` is not a status category")),
+        "{error}"
+    );
+    let Err(error) = opened.find("drafts", &[search(&[], Some(0))]) else {
+        panic!("a search keeping no item is refused")
+    };
+    assert!(
+        matches!(&error, StoreError::Invalid(message) if message.contains("the search `one` keeps no item")),
+        "{error}"
+    );
+    let found = opened
+        .find("drafts", &[search(&["backlog"], Some(1))])
+        .expect("a well-formed search answers");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].total, 0, "the empty source holds nothing");
+}

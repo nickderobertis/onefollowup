@@ -14,6 +14,7 @@ pub const KEYS: &[&str] = &[
     "store",
     "drafts_source",
     "destination",
+    "ticket_sources",
     "namespace",
     "host_label",
     "batch_id_pattern",
@@ -48,6 +49,10 @@ pub struct Config {
     pub drafts_source: String,
     /// The source every ticket is copied to unless its kind names another.
     pub destination: String,
+    /// The store sources, beside the destinations and the boards their routes reach, that
+    /// grooming and the comment pass list: boards a person moves tickets to by hand, which no
+    /// route predicts. Each is a source the store declares.
+    pub ticket_sources: Vec<String>,
     /// The prefix of every comment marker and of the ticket record's metadata key.
     pub namespace: String,
     /// The label a ticket records as the host that verified it.

@@ -127,3 +127,131 @@ fn domain_export_checks_guard_the_local_store() {
         }
     }
 }
+
+/// Inside a sealed sandbox (`ONEHARNESS_DOMAIN` with `ONEPIPELINE_RELAY_SPOOL`), `draft` writes
+/// nothing itself: it spools its arguments and standard input as one request, waits for the
+/// host's answer, and relays only that answer's stderr and exit — never its stdout. A flag or
+/// stamp outside what the relay carries is refused before anything is spooled.
+#[test]
+fn a_sandboxed_draft_is_relayed_through_the_spool() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let run = |root: &std::path::Path, args: &[&str]| {
+        let spool = root.join("relay");
+        let mut command = isolated::command(
+            env!("CARGO_BIN_EXE_onefollowup"),
+            root,
+            [
+                ("ONEHARNESS_DOMAIN", "synthetic-domain".as_ref()),
+                ("ONEPIPELINE_RELAY_SPOOL", spool.as_os_str()),
+            ],
+        );
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Preserve only the coverage sink, so the measured child contributes its execution.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            command.env("LLVM_PROFILE_FILE", profile);
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"BODY_CANARY")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let spooled = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root.join("relay/in"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let draft = [
+        "draft",
+        "--title",
+        "TITLE_CANARY",
+        "--repository=github.com/example/widgets",
+        "--path",
+        "PATH_CANARY",
+        "--stamp",
+        "branch=BRANCH_CANARY",
+    ];
+
+    for exit in [0_u8, 1] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        for side in ["in", "out"] {
+            std::fs::create_dir_all(root.join("relay").join(side)).unwrap();
+        }
+        let host = root.clone();
+        let responder = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the relay request never arrived"
+                );
+                let requests: Vec<_> = std::fs::read_dir(host.join("relay/in"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .collect();
+                if let Some(request) = requests.first() {
+                    std::fs::write(
+                        host.join("relay/out").join(request.file_name().unwrap()),
+                        serde_json::json!({
+                            "exit": exit,
+                            "stdout": "PRIVATE_HOST_PATH",
+                            "stderr": "relay verdict\n",
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let output = run(&root, &draft);
+        responder.join().unwrap();
+        assert_eq!(output.status.code(), Some(i32::from(exit)));
+        assert!(output.stdout.is_empty(), "the host's stdout never crosses");
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "relay verdict\n");
+        let requests = spooled(&root);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let request: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&requests[0]).unwrap()).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({
+                "verb": "follow-up-draft",
+                "args": &draft[1..],
+                "stdin": "BODY_CANARY",
+            })
+        );
+    }
+
+    for refused in [
+        &["draft", "--title", "T", "--batch", "b"][..],
+        &["draft", "--stamp", "transcript=PRIVATE_CANARY"],
+        &["draft", "--stamp", "no-equals"],
+        &["draft", "--title"],
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("relay/in")).unwrap();
+        let output = run(root, refused);
+        assert_eq!(output.status.code(), Some(2), "{refused:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "onefollowup: domain relay request refused or errored\n",
+            "{refused:?}"
+        );
+        assert!(spooled(root).is_empty(), "{refused:?} spooled nothing");
+    }
+}

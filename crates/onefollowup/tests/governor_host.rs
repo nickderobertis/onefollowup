@@ -336,6 +336,56 @@ fn one_comment_add_many_over_the_minute_cap_writes_up_to_it_waits_for_the_window
     );
 }
 
+/// A `governor.state_dir` that cannot be used — here a file where the directory would be — is
+/// said once, and the process governs itself on its own: its writes still land, held to the
+/// caps as before.
+#[test]
+fn a_state_directory_that_cannot_be_used_is_said_and_the_process_governs_itself() {
+    let state = tempfile::tempdir().unwrap();
+    let file = state.path().join("not-a-directory");
+    std::fs::write(&file, "a file where the state directory would be").unwrap();
+    let settings = GovernorSettings {
+        max_content_writes_per_minute: 10,
+        max_content_writes_per_hour: 1000,
+        ..sharing(&file)
+    };
+    let clock = Simulated::at(instant(T0));
+    let alpha = Arc::new(Process::new("alpha"));
+    let landed = Landed::watch(&clock, vec![Arc::clone(&alpha)]);
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    publish(
+        &alpha,
+        &clock,
+        &settings,
+        posts(&alpha, 0..12),
+        &notices,
+        None,
+    )
+    .join()
+    .unwrap()
+    .unwrap();
+
+    let writes = landed.all(&[Arc::clone(&alpha)], clock.now());
+    assert_eq!(per_instant(&writes), vec![(0, 10), (60, 2)]);
+    each_once(&alpha, 0..12);
+    let said: Vec<String> = notices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("cannot be used"))
+        .cloned()
+        .collect();
+    assert_eq!(said.len(), 1, "said once: {said:?}");
+    assert!(
+        said[0].contains(&format!(
+            "the governor's state directory {} cannot be used",
+            file.display()
+        )) && said[0].contains("governing this process on its own"),
+        "{}",
+        said[0]
+    );
+}
+
 /// Two processes and a restart sharing one content-write window of `span` seconds, capped at
 /// 10, the other cap not binding.
 fn a_shared_window_holds_both_processes_and_a_restart(span: i64, reason: Reason) {

@@ -147,12 +147,51 @@ impl Settings {
         };
         settings
             .templates_exist()
+            .and_then(|()| settings.ticket_sources_declared())
             .map_err(|(key, message)| ConfigError {
                 key,
                 origin: Origin::Default,
                 message,
             })?;
         Ok(settings)
+    }
+
+    /// Refuse a `ticket_sources` naming a source the store does not declare, naming the key;
+    /// read from the store's configuration only when the key names any source.
+    fn ticket_sources_declared(&self) -> Result<(), (String, String)> {
+        let sources = &self.config.ticket_sources;
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let key = "ticket_sources".to_owned();
+        let named = self
+            .config
+            .store
+            .as_deref()
+            .map(|path| self.path("store", path));
+        let declared = crate::store::Declared::load(
+            named.as_deref(),
+            &self.working_directory,
+            &self.environment,
+        )
+        .map_err(|error| {
+            (
+                key.clone(),
+                format!(
+                    "names store sources, and the store that would declare them cannot be read: {error}"
+                ),
+            )
+        })?;
+        match sources.iter().find(|source| !declared.declares(source)) {
+            Some(source) => Err((
+                key,
+                format!(
+                    "`{source}` is no source the store declares; name one of {}, or declare it in the store's configuration",
+                    declared.sources().join(", ")
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Refuse a `render_template`, the estimate line's template or a comment template that names no shipped file and no file
@@ -416,6 +455,7 @@ pub fn resolve(inputs: &Inputs) -> Result<Settings, ConfigError> {
     };
     settings
         .templates_exist()
+        .and_then(|()| settings.ticket_sources_declared())
         .map_err(|(key, message)| ConfigError {
             origin: origin_of(&merged, &key),
             key,

@@ -3,11 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::boards::Boards;
 use crate::config::{Config, Kind, Settings, StatusRole};
 use crate::error::Error;
 use crate::formats::batch::BatchState;
 use crate::formats::outbox::Outbox;
-use crate::store::{self, Store};
+use crate::store::{self, Declared, Store};
 use crate::verify::template::Located;
 use crate::verify::ticket::{self, TicketFile};
 use crate::work::{self, Work};
@@ -22,6 +23,8 @@ pub struct Batch<'a> {
     pub batch: String,
     /// The working files.
     pub work: Work,
+    /// The listed boards, read on first use.
+    boards: std::cell::OnceCell<Option<Boards>>,
 }
 
 /// Whether `id` is a batch id under `pattern`, matched in full.
@@ -65,6 +68,7 @@ impl<'a> Batch<'a> {
             config,
             batch: batch.to_owned(),
             work: Work::beside(&store_directory(settings)?),
+            boards: std::cell::OnceCell::new(),
         })
     }
 
@@ -173,25 +177,45 @@ impl<'a> Batch<'a> {
             .unwrap_or_else(|| self.config.destination.clone())
     }
 
-    /// Every destination source: the top-level one and each a kind names, each once.
+    /// Every destination source: the top-level one and each a kind names, each once
+    /// ([`crate::boards::destinations`]).
     #[must_use]
     pub fn destinations(&self) -> Vec<String> {
-        let mut found = vec![self.config.destination.clone()];
-        for kind in &self.config.kinds {
-            let destination = self.destination_of(kind);
-            if !found.contains(&destination) {
-                found.push(destination);
-            }
-        }
-        found
+        crate::boards::destinations(self.config)
     }
 
-    /// Whether `item` is a qualified id of a destination source.
+    /// The listed boards ([`Boards`]), read from the store's configuration once; `None` when
+    /// it cannot be read.
+    fn boards(&self) -> Option<&Boards> {
+        self.boards
+            .get_or_init(|| {
+                let named = self
+                    .config
+                    .store
+                    .as_deref()
+                    .map(|path| self.settings.path("store", path));
+                Declared::load(
+                    named.as_deref(),
+                    self.settings.working_directory(),
+                    self.settings.environment(),
+                )
+                .ok()
+                .map(|declared| Boards::declared(self.config, &declared))
+            })
+            .as_ref()
+    }
+
+    /// Whether `item` is a qualified id of a listed board ([`Boards::listed`]): a destination,
+    /// a board the routes reach from one, or a `ticket_sources` board. Where the store's
+    /// configuration cannot be read, of a destination.
     #[must_use]
     pub fn is_destination_item(&self, item: &str) -> bool {
-        item.split_once(':').is_some_and(|(source, native)| {
-            !native.is_empty() && self.destinations().iter().any(|one| one == source)
-        })
+        match self.boards() {
+            Some(boards) => boards.is_listed_item(item),
+            None => item.split_once(':').is_some_and(|(source, native)| {
+                !native.is_empty() && self.destinations().iter().any(|one| one == source)
+            }),
+        }
     }
 
     /// A kind's ticket template.

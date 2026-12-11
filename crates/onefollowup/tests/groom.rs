@@ -1,6 +1,7 @@
 //! The grooming journeys (`onefollowup-e2e`'s `tests/groom/`), each running the library in
 //! process: the command line parses the arguments, the settings resolve from the world's own
-//! environment, and the verb's library function runs.
+//! environment, and the verb's library function runs — a `groom` verb, or one of the comment
+//! pass's, which the journeys over several boards run beside grooming.
 
 #[path = "../../onefollowup-e2e/tests/groom/mod.rs"]
 mod groom;
@@ -9,7 +10,7 @@ mod isolated;
 
 use clap::Parser as _;
 use groom::world::{Ran, Runner, World};
-use onefollowup::cli::{Cli, Command, GroomCommand, print};
+use onefollowup::cli::{Cli, Command, CommentsCommand, GroomCommand, print};
 use onefollowup::config::{self, Inputs};
 use onefollowup::{Error, api};
 
@@ -42,7 +43,18 @@ impl Runner for InProcess {
                 Command::Groom(GroomCommand::Publish(args)) => {
                     api::groom_publish(&settings, args).map(|result| print(&result))
                 }
-                other => panic!("a grooming journey runs only `groom` verbs, not {other:?}"),
+                Command::Comments(CommentsCommand::Gather(args)) => {
+                    api::comments_gather(&settings, args).map(|result| print(&result))
+                }
+                Command::Comments(CommentsCommand::Launches(args)) => {
+                    api::comments_launches(&settings, args).map(|result| print(&result))
+                }
+                Command::Comments(CommentsCommand::Answer(args)) => {
+                    api::comments_answer(&settings, args).map(|result| print(&result))
+                }
+                other => panic!(
+                    "a grooming journey runs only `groom` verbs and the comment pass, not {other:?}"
+                ),
             });
         match ran {
             Ok(stdout) => Ran {

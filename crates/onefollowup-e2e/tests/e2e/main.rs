@@ -19,6 +19,7 @@ mod comment_forms;
 mod comment_hosts;
 mod comment_refusals;
 mod comments;
+mod comments_across_boards;
 mod comments_answer;
 mod configuration;
 mod crowded_filing;

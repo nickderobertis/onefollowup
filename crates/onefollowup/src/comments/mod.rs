@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 
+use crate::boards::Boards;
 use crate::config::{Config, Settings};
 use crate::error::Error;
 use crate::formats::batch::BatchState;
@@ -54,6 +55,17 @@ pub const LAUNCHED_RECORD: &str = "launched.json";
 pub const LAST_WRITTEN: &str = "last-written";
 /// The directory holding each launched batch's tickets as they stood at the launch.
 pub const TICKETS_AT_LAUNCH: &str = "tickets";
+/// The directory holding each board group's view of a snapshot, where the listed boards are
+/// more than one group.
+pub const GROUPS: &str = "groups";
+
+/// `group`'s view of the snapshot at `directory`: `groups/<group>/` under it, holding the
+/// snapshot record, the gathering and what onefollowup last wrote, each of only the group's
+/// boards, and under `tickets/<batch>/` the tickets each launch of the group changes.
+#[must_use]
+pub fn group_view(directory: &Path, group: &crate::boards::BoardGroup) -> PathBuf {
+    directory.join(GROUPS).join(group.key())
+}
 
 /// What every comment verb shares: the settings, the configuration and the working files.
 pub struct Pass<'a> {
@@ -124,20 +136,10 @@ impl<'a> Pass<'a> {
         format!("{}.follow-up", self.config.namespace)
     }
 
-    /// Every destination source: the top-level one and each a kind names, each once.
+    /// The listed boards ([`Boards`]), by what `store` declares.
     #[must_use]
-    pub fn destinations(&self) -> Vec<String> {
-        let mut found = vec![self.config.destination.clone()];
-        for kind in &self.config.kinds {
-            let destination = kind
-                .destination
-                .clone()
-                .unwrap_or_else(|| self.config.destination.clone());
-            if !found.contains(&destination) {
-                found.push(destination);
-            }
-        }
-        found
+    pub fn boards(&self, store: &Store) -> Boards {
+        Boards::of(self.config, store)
     }
 
     /// The store categories of the status roles whose comments are answered, each once.
@@ -249,6 +251,78 @@ impl Snapshotted {
             snapshot,
             gathering,
         })
+    }
+
+    /// Each launch's feedback file, by its batch, as `comments launches` wrote them: one per
+    /// batch it selected comments for, or — where it launched each board group apart — one per
+    /// batch and group, the groups in the order of their names.
+    ///
+    /// # Errors
+    ///
+    /// A group's view that does not read.
+    pub fn feedback_files(&self, work: &Work) -> Result<Vec<(String, PathBuf)>, Error> {
+        let views = self.views()?;
+        let mut files = Vec::new();
+        for batch in self.snapshot.selection.keys() {
+            if views.is_empty() {
+                files.push((batch.clone(), work.feedback_file(batch, &self.stamp)));
+            }
+            for (key, view) in &views {
+                if view.snapshot.selection.contains_key(batch) {
+                    files.push((
+                        batch.clone(),
+                        work.feedback_file(batch, &format!("{}.{key}", self.stamp)),
+                    ));
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Each board group's view of the snapshot, by its group's name, in name order; none where
+    /// the snapshot was launched whole.
+    ///
+    /// # Errors
+    ///
+    /// A view that does not read.
+    pub fn views(&self) -> Result<Vec<(String, Self)>, Error> {
+        let mut found: Vec<PathBuf> = entries(&self.directory.join(GROUPS))?
+            .into_iter()
+            .filter(|path| path.join(SNAPSHOT_RECORD).is_file())
+            .collect();
+        found.sort();
+        found
+            .into_iter()
+            .map(|path| {
+                let key = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Ok((key, Self::read(&path)?))
+            })
+            .collect()
+    }
+
+    /// The comments the feedback file `feedback` of `batch` quotes: its group's, where the
+    /// snapshot was launched by board group, else every one the snapshot selected for it.
+    ///
+    /// # Errors
+    ///
+    /// A group's view that does not read.
+    pub fn quoted_in(&self, batch: &str, feedback: &Path) -> Result<Vec<Chosen>, Error> {
+        let stem = feedback
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let selection = match stem.strip_prefix(&format!("{}.", self.stamp)) {
+            Some(key) => Self::read(&self.directory.join(GROUPS).join(key))?
+                .snapshot
+                .selection
+                .get(batch)
+                .cloned(),
+            None => self.snapshot.selection.get(batch).cloned(),
+        };
+        Ok(selection.unwrap_or_default())
     }
 
     /// Its launch, when it was launched.

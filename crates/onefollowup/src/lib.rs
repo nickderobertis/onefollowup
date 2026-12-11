@@ -14,6 +14,7 @@
 //! `README.md` documents the command surface, the configuration and the formats.
 
 pub mod api;
+pub mod boards;
 pub mod cli;
 pub mod comments;
 pub mod config;

@@ -205,22 +205,22 @@ fn collect(pass: &Pass<'_>, args: &CommentsGatherArgs) -> Result<Collected, Erro
     if let Some(batch) = &args.batch {
         pass.batch(batch)?;
     }
-    let destinations = pass.destinations();
+    let store = pass.store()?;
+    let listed = pass.boards(&store).listed().to_vec();
     let boards: Vec<String> = match &args.item {
         Some(item) => {
             let source = source_of(item);
-            if !destinations.contains(&source) {
+            if !listed.contains(&source) {
                 return Err(Error::Refused(format!(
-                    "`{item}` is on no destination this host's configuration names ({}); nothing was gathered",
-                    destinations.join(", ")
+                    "`{item}` is on no destination this host's configuration names, nor any board it lists ({}); nothing was gathered",
+                    listed.join(", ")
                 )));
             }
             vec![source]
         }
-        None => destinations,
+        None => listed,
     };
     let queried_at = Utc::now();
-    let store = pass.store()?;
     let host = &pass.config.host_label;
     let key = pass.record_key();
     let admits = |batch: &str| pass.batch(batch).is_ok();
@@ -690,12 +690,14 @@ pub fn quoted_versions(
         let Ok(snapshotted) = Snapshotted::read(&directory) else {
             continue;
         };
-        for (batch, chosen) in &snapshotted.snapshot.selection {
-            let path = pass
-                .work
-                .feedback()
-                .join(batch)
-                .join(format!("{}.responses.json", snapshotted.stamp));
+        let Ok(files) = snapshotted.feedback_files(&pass.work) else {
+            continue;
+        };
+        for (batch, feedback) in &files {
+            let Some(chosen) = snapshotted.snapshot.selection.get(batch) else {
+                continue;
+            };
+            let path = comments::check::responses_path(feedback);
             let Ok(Some(responses)) = work::read::<Responses>(&path) else {
                 continue;
             };

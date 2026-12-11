@@ -3,7 +3,8 @@
 //! of a shard's `verdicts.jsonl`; the batch and plan `groom prepare` and `groom check` write; and
 //! the receipts and report `groom publish` writes.
 //!
-//! Each is `schema_version` 1 and refuses unknown keys. The `groom` record is the contract every
+//! The batch, its snapshots and its plan are `schema_version` 2 ([`BATCH_SCHEMA_VERSION`]);
+//! every other record is `schema_version` 1 ([`SCHEMA_VERSION`]). Each refuses unknown keys. The `groom` record is the contract every
 //! later pass reads off the tickets, on any machine: `groom publish` writes it with
 //! [`GroomRecord`] and [`content_digest`], and nothing restates them.
 
@@ -15,8 +16,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::FormatError;
 
-/// The schema every grooming record is.
+/// The schema of the `groom` record, the verdict record, the receipts and the report.
 pub const SCHEMA_VERSION: u64 = 1;
+
+/// The schema of the batch, its snapshots and its plan: 2 since a batch lists several boards,
+/// each shard holds one board's tickets and each board group has its own snapshot.
+pub const BATCH_SCHEMA_VERSION: u64 = 2;
 
 /// The metadata key a groomed ticket's record sits under: `<namespace>.groom`.
 #[must_use]
@@ -118,6 +123,8 @@ pub enum GroomRule {
     DuplicateOfSelf,
     /// A verdict names a duplicate that is no open ticket of the snapshot.
     DuplicateOfUnknown,
+    /// A verdict names a duplicate on another board, in its board group or another.
+    DuplicateAcrossBoards,
     /// A verdict names a ticket its shard does not list.
     UnknownTicket,
     /// A shard's ticket has no verdict.
@@ -142,7 +149,7 @@ pub enum GroomRule {
 
 impl GroomRule {
     /// Every rule, in the order `README.md` states them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::VerdictRecord,
         Self::SchemaVersion,
         Self::UnknownKey,
@@ -153,6 +160,7 @@ impl GroomRule {
         Self::RootCauseRequired,
         Self::DuplicateOfSelf,
         Self::DuplicateOfUnknown,
+        Self::DuplicateAcrossBoards,
         Self::UnknownTicket,
         Self::MissingVerdict,
         Self::DuplicateVerdict,
@@ -179,6 +187,7 @@ impl GroomRule {
             Self::RootCauseRequired => "root-cause-required",
             Self::DuplicateOfSelf => "duplicate-of-self",
             Self::DuplicateOfUnknown => "duplicate-of-unknown",
+            Self::DuplicateAcrossBoards => "duplicate-across-boards",
             Self::UnknownTicket => "unknown-ticket",
             Self::MissingVerdict => "missing-verdict",
             Self::DuplicateVerdict => "duplicate-verdict",
@@ -654,8 +663,39 @@ pub struct Shard {
     pub task: String,
     /// The absolute path of the verdicts its agent writes.
     pub verdicts: String,
+    /// The board its tickets are all of.
+    pub source: String,
+    /// The absolute path of its board group's snapshot, which its task names.
+    pub snapshot: String,
     /// Its tickets, by qualified id.
     pub tickets: Vec<String>,
+}
+
+/// One board a batch listed: its group and that group's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroomBoard {
+    /// The board's source.
+    pub source: String,
+    /// Its board group: `shared`, or `private-<board>` for a board the store declares private.
+    pub group: String,
+    /// The absolute path of its group's snapshot.
+    pub snapshot: String,
+}
+
+/// What `groom prepare` found on one listed board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCount {
+    /// The board's source.
+    pub source: String,
+    /// Every open ticket its listing found.
+    pub open: usize,
+    /// How many of them hold no follow-up record, on a board other than the top-level
+    /// destination: never groomed.
+    pub not_filed: usize,
+    /// How many of them it selected.
+    pub selected: usize,
 }
 
 /// One open ticket as a batch's snapshot holds it, for duplicate detection.
@@ -682,19 +722,21 @@ pub struct SnapshotTicket {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroomBatch {
-    /// [`SCHEMA_VERSION`].
+    /// [`BATCH_SCHEMA_VERSION`].
     pub schema_version: u64,
     /// The batch id.
     pub batch: String,
-    /// The destination source.
+    /// The top-level destination source.
     pub destination: String,
+    /// Every board it listed, in order.
+    pub boards: Vec<GroomBoard>,
     /// The namespace its record key is under.
     pub namespace: String,
     /// When its comment read began, RFC 3339: every record it publishes says so.
     pub verified_at: String,
     /// Each repository it fetched.
     pub repositories: Vec<FetchedRepository>,
-    /// Every open ticket it listed, by qualified id, with its protection.
+    /// Every groomable open ticket it listed, by qualified id, with its protection.
     pub open: BTreeMap<String, Protection>,
     /// Each ticket it selected.
     pub selected: Vec<SelectedTicket>,
@@ -782,7 +824,7 @@ pub struct GroomPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanRecord {
-    /// [`SCHEMA_VERSION`].
+    /// [`BATCH_SCHEMA_VERSION`].
     pub schema_version: u64,
     /// The batch.
     pub batch: String,
@@ -790,7 +832,7 @@ pub struct PlanRecord {
     pub plan: GroomPlan,
 }
 
-/// Read a batch record of schema [`SCHEMA_VERSION`] named `format`.
+/// Read a record of schema [`SCHEMA_VERSION`] named `format`.
 ///
 /// # Errors
 ///
@@ -799,16 +841,30 @@ pub fn parse<T: serde::de::DeserializeOwned>(
     text: &str,
     format: &'static str,
 ) -> Result<T, FormatError> {
+    parse_schema(text, format, SCHEMA_VERSION)
+}
+
+/// Read a record of schema `reads` named `format`: the batch, a snapshot and the plan are
+/// [`BATCH_SCHEMA_VERSION`].
+///
+/// # Errors
+///
+/// A record of another schema, or not of the shape.
+pub fn parse_schema<T: serde::de::DeserializeOwned>(
+    text: &str,
+    format: &'static str,
+    reads: u64,
+) -> Result<T, FormatError> {
     let value: Value = serde_json::from_str(text).map_err(|error| FormatError::Malformed {
         format,
         message: format!("it is not JSON: {error}"),
     })?;
     let schema = value.get("schema_version");
-    if schema.and_then(Value::as_u64) != Some(SCHEMA_VERSION) {
+    if schema.and_then(Value::as_u64) != Some(reads) {
         return Err(FormatError::Schema {
             format,
             found: schema.map_or_else(|| "absent".to_owned(), ToString::to_string),
-            reads: SCHEMA_VERSION,
+            reads,
         });
     }
     serde_path_to_error::deserialize(value).map_err(|error| FormatError::Malformed {
@@ -825,15 +881,20 @@ pub fn render<T: Serialize>(record: &T) -> String {
     text
 }
 
-/// Every open ticket a batch listed, for duplicate detection: `snapshot.json`.
+/// Every groomable open ticket of one board group, for duplicate detection: `snapshot.json`
+/// where the listed boards are one group, else `snapshot-<group>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroomSnapshot {
-    /// [`SCHEMA_VERSION`].
+    /// [`BATCH_SCHEMA_VERSION`].
     pub schema_version: u64,
     /// The batch.
     pub batch: String,
-    /// Every open ticket, by qualified id.
+    /// The board group: `shared`, or `private-<board>`.
+    pub group: String,
+    /// The group's listed boards, in order.
+    pub sources: Vec<String>,
+    /// Every groomable open ticket of those boards, by qualified id.
     pub tickets: Vec<SnapshotTicket>,
 }
 

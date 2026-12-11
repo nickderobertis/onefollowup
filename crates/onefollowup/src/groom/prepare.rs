@@ -1,10 +1,12 @@
-//! `groom prepare`: list a destination's open tickets, fetch each repository they name, select
-//! the tickets to verify, and write the batch the verifying agents work from.
+//! `groom prepare`: list every listed board's open tickets, fetch each repository they name,
+//! select the tickets to verify, and write the batch the verifying agents work from.
 //!
-//! **Three store operations**: the open-item listing (every page of the destination's tasks at
-//! an open status category, bodies included), one `comments_since` read of every comment made or edited on
-//! an open ticket since the window start, and one batched read of the selected tickets'
-//! comments. `--dry-run` skips the last.
+//! **Two store operations per listed board, then one**: each board's open-item listing (every
+//! page of its tasks at an open status category, bodies included) and one `comments_since` read
+//! of every comment made or edited on its open tickets since the window start; then one batched
+//! read across boards of the selected tickets' comments. `--dry-run` skips the last. On a shared
+//! board only tickets holding a follow-up record are groomed; each shard is one board's, and each
+//! board group gets a snapshot of its own (see [`crate::boards`]).
 //!
 //! **The comment window is derived on every pass, never stored**: it opens at the earliest
 //! `verified_at` among the open tickets' records, less `groom.comment_overlap_seconds`, floored
@@ -19,16 +21,17 @@ use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, SNAPSHOT_RECORD, TASK, VERDICTS, git};
+use super::{BATCH_RECORD, Groom, OPEN_CATEGORIES, TASK, VERDICTS, git};
 use crate::api::{GroomPrepareArgs, GroomPrepared, GroomShard};
+use crate::boards::{Boards, source_of};
 use crate::config::Settings;
 use crate::error::Error;
 use crate::formats::groom::{
-    FetchedRepository, GroomBatch, GroomRecord, GroomSnapshot, HeldStatus, OverlapComment,
-    Protection, SCHEMA_VERSION, SelectedTicket, Shard, SnapshotTicket, content_digest,
-    is_repository, record_key, render,
+    BATCH_SCHEMA_VERSION, FetchedRepository, GroomBatch, GroomBoard, GroomRecord, GroomSnapshot,
+    HeldStatus, OverlapComment, Protection, SelectedTicket, Shard, SnapshotTicket, SourceCount,
+    content_digest, is_repository, record_key, render,
 };
-use crate::store::{ListedComment, Narrowing, StoreComment, StoreItem};
+use crate::store::{ListedComment, Narrowing, Store, StoreComment, StoreItem};
 use crate::verify::template::{self, Located};
 use crate::work;
 
@@ -164,12 +167,55 @@ fn reasons(
     Ok(reasons)
 }
 
+/// Every open ticket of the listed boards as prepare reads them: the groomable ones, each
+/// with its board, in board order then by id, and each board's counts.
+struct Listed {
+    boards: Boards,
+    items: Vec<StoreItem>,
+    counts: Vec<SourceCount>,
+}
+
+/// List each board's open tickets, one listing per board, keeping on a shared board only the
+/// tickets holding the follow-up record.
+fn list(groom: &Groom<'_>, store: &Store, statuses: &[String]) -> Result<Listed, Error> {
+    let boards = Boards::of(groom.config, store);
+    let filed = groom.follow_up_key();
+    let mut items = Vec::new();
+    let mut counts = Vec::new();
+    for board in boards.listed() {
+        let mut listed = store.list(board, statuses)?;
+        listed.retain(|item| OPEN_CATEGORIES.contains(&item.status.category.as_str()));
+        listed.sort_by(|one, other| one.id.cmp(&other.id));
+        listed.dedup_by(|one, other| one.id == other.id);
+        let open = listed.len();
+        if boards.is_shared(board) {
+            listed.retain(|item| item.metadata.contains_key(&filed));
+        }
+        counts.push(SourceCount {
+            source: board.clone(),
+            open,
+            not_filed: open - listed.len(),
+            selected: 0,
+        });
+        items.extend(listed);
+    }
+    Ok(Listed {
+        boards,
+        items,
+        counts,
+    })
+}
+
 /// Run `groom prepare`.
 ///
 /// # Errors
 ///
 /// A refused shard size, the store's refusal, a repository that cannot be fetched, or a batch
 /// that cannot be written.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass: list each board, read its comments, fetch, select, shard and write"
+)]
 pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared, Error> {
     let groom = Groom::new(settings)?;
     let config = groom.config;
@@ -189,10 +235,11 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
     let store = groom.store()?;
     let statuses: Vec<String> = OPEN_CATEGORIES.iter().map(|&one| one.to_owned()).collect();
 
-    let mut items = store.list(destination, &statuses)?;
-    items.retain(|item| OPEN_CATEGORIES.contains(&item.status.category.as_str()));
-    items.sort_by(|one, other| one.id.cmp(&other.id));
-    items.dedup_by(|one, other| one.id == other.id);
+    let Listed {
+        boards,
+        items,
+        mut counts,
+    } = list(&groom, &store, &statuses)?;
 
     let records: Vec<Option<Result<GroomRecord, String>>> = items
         .iter()
@@ -212,17 +259,20 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         .min()
         .map_or(verified_at, |earliest| earliest.min(verified_at));
     let start = (earliest - overlap).max(verified_at - max_age - overlap);
-    let listing = store.comments_since(
-        destination,
-        &start,
-        &Narrowing {
-            statuses,
-            ..Narrowing::default()
-        },
-    )?;
+    let mut listings = Vec::new();
+    for board in boards.listed() {
+        listings.push(store.comments_since(
+            board,
+            &start,
+            &Narrowing {
+                statuses: statuses.clone(),
+                ..Narrowing::default()
+            },
+        )?);
+    }
     let marker = grooming_marker(&config.namespace);
     let mut activity: BTreeMap<&str, Vec<&ListedComment>> = BTreeMap::new();
-    for comment in &listing.comments {
+    for comment in listings.iter().flat_map(|listing| &listing.comments) {
         if !marker.is_match(&comment.body) {
             activity
                 .entry(comment.item.as_str())
@@ -285,25 +335,49 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             selected.push((item, why));
         }
     }
+    for count in &mut counts {
+        count.selected = selected
+            .iter()
+            .filter(|(item, _)| source_of(&item.id) == count.source)
+            .count();
+    }
 
     let batch = format!("groom-{}", verified_at.format("%Y%m%dT%H%M%S%3fZ"));
     let directory = groom.batch(&batch);
-    let shards: Vec<Shard> = selected
-        .chunks(shard_size)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let shard = format!("{batch}-{}", index + 1);
-            Shard {
+    let groups = boards.groups();
+    let snapshot_of = |board: &str| {
+        directory
+            .join(super::snapshot_file(
+                &boards.board_group(board),
+                groups.len(),
+            ))
+            .display()
+            .to_string()
+    };
+    // Each shard holds the tickets of one board, the boards in their listed order.
+    let mut shards: Vec<Shard> = Vec::new();
+    for board in boards.listed() {
+        let of_board: Vec<&(&StoreItem, Vec<String>)> = selected
+            .iter()
+            .filter(|(item, _)| source_of(&item.id) == board)
+            .collect();
+        for chunk in of_board.chunks(shard_size) {
+            let shard = format!("{batch}-{}", shards.len() + 1);
+            shards.push(Shard {
                 task: directory.join(&shard).join(TASK).display().to_string(),
                 verdicts: directory.join(&shard).join(VERDICTS).display().to_string(),
                 shard,
+                source: board.clone(),
+                snapshot: snapshot_of(board),
                 tickets: chunk.iter().map(|(item, _)| item.id.clone()).collect(),
-            }
-        })
-        .collect();
+            });
+        }
+    }
     let protected = selected
         .iter()
-        .filter(|(item, _)| groom.protection(&item.status.category) == Protection::Claimed)
+        .filter(|(item, _)| {
+            groom.protection_on(source_of(&item.id), &item.status.category) == Protection::Claimed
+        })
         .count();
 
     if !args.dry_run && !shards.is_empty() {
@@ -323,12 +397,22 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             .cloned()
             .zip(read.into_iter().map(|one| one.comments.unwrap_or_default()))
             .collect();
+        let listed_boards: Vec<GroomBoard> = boards
+            .listed()
+            .iter()
+            .map(|board| GroomBoard {
+                source: board.clone(),
+                group: boards.board_group(board).key(),
+                snapshot: snapshot_of(board),
+            })
+            .collect();
         let written = Written {
             groom: &groom,
             batch: &batch,
             verified_at: &verified_at,
             overlap,
             items: &items,
+            boards: &listed_boards,
             selected: &selected,
             activity: &activity,
             fetched: &fetched,
@@ -339,12 +423,13 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
     }
 
     Ok(GroomPrepared {
-        schema_version: SCHEMA_VERSION,
+        schema_version: BATCH_SCHEMA_VERSION,
         batch,
         destination: destination.clone(),
         selected: selected.len(),
         unchanged: items.len() - selected.len(),
         protected,
+        sources: counts,
         shards: shards
             .into_iter()
             .map(|shard| GroomShard {
@@ -366,6 +451,7 @@ struct Written<'a> {
     verified_at: &'a DateTime<Utc>,
     overlap: Duration,
     items: &'a [StoreItem],
+    boards: &'a [GroomBoard],
     selected: &'a [(&'a StoreItem, Vec<String>)],
     activity: &'a BTreeMap<&'a str, Vec<&'a ListedComment>>,
     fetched: &'a BTreeMap<String, FetchedRepository>,
@@ -381,23 +467,45 @@ impl Written<'_> {
             category: item.status.category.clone(),
             name: item.status.name.clone(),
         };
-        let snapshot = GroomSnapshot {
-            schema_version: SCHEMA_VERSION,
-            batch: self.batch.to_owned(),
-            tickets: self
-                .items
+        // One snapshot per board group, holding only the groomable tickets of its boards.
+        let mut snapshots: Vec<(&str, GroomSnapshot)> = Vec::new();
+        for board in self.boards {
+            let at = match snapshots
                 .iter()
-                .map(|item| SnapshotTicket {
-                    ticket: item.id.clone(),
-                    title: item.title.clone(),
-                    status: held(item),
-                    url: item.url.clone(),
-                    repositories: item.repositories.clone(),
-                    created_at: item.created_at.clone(),
-                    content: item.content.clone(),
-                })
-                .collect(),
-        };
+                .position(|(path, _)| *path == board.snapshot)
+            {
+                Some(at) => at,
+                None => {
+                    snapshots.push((
+                        &board.snapshot,
+                        GroomSnapshot {
+                            schema_version: BATCH_SCHEMA_VERSION,
+                            batch: self.batch.to_owned(),
+                            group: board.group.clone(),
+                            sources: Vec::new(),
+                            tickets: Vec::new(),
+                        },
+                    ));
+                    snapshots.len() - 1
+                }
+            };
+            let snapshot = &mut snapshots[at].1;
+            snapshot.sources.push(board.source.clone());
+            snapshot.tickets.extend(
+                self.items
+                    .iter()
+                    .filter(|item| source_of(&item.id) == board.source)
+                    .map(|item| SnapshotTicket {
+                        ticket: item.id.clone(),
+                        title: item.title.clone(),
+                        status: held(item),
+                        url: item.url.clone(),
+                        repositories: item.repositories.clone(),
+                        created_at: item.created_at.clone(),
+                        content: item.content.clone(),
+                    }),
+            );
+        }
         let since = *self.verified_at - self.overlap;
         let selected: Vec<SelectedTicket> = self
             .selected
@@ -406,7 +514,7 @@ impl Written<'_> {
                 ticket: item.id.clone(),
                 title: item.title.clone(),
                 status: held(item),
-                protection: groom.protection(&item.status.category),
+                protection: groom.protection_on(source_of(&item.id), &item.status.category),
                 repositories: item.repositories.clone(),
                 created_at: item.created_at.clone(),
                 content_digest: content_digest(&item.title, &item.content),
@@ -428,25 +536,32 @@ impl Written<'_> {
             })
             .collect();
         let record = GroomBatch {
-            schema_version: SCHEMA_VERSION,
+            schema_version: BATCH_SCHEMA_VERSION,
             batch: self.batch.to_owned(),
             destination: groom.config.destination.clone(),
+            boards: self.boards.to_vec(),
             namespace: groom.config.namespace.clone(),
             verified_at: stamp(self.verified_at),
             repositories: self.fetched.values().cloned().collect(),
             open: self
                 .items
                 .iter()
-                .map(|item| (item.id.clone(), groom.protection(&item.status.category)))
+                .map(|item| {
+                    (
+                        item.id.clone(),
+                        groom.protection_on(source_of(&item.id), &item.status.category),
+                    )
+                })
                 .collect(),
             selected,
             shards: shards.to_vec(),
         };
         let persona = self.persona()?;
-        let snapshot_path = directory.join(SNAPSHOT_RECORD);
-        work::write_text(&snapshot_path, &render(&snapshot))?;
+        for (path, snapshot) in &snapshots {
+            work::write_text(std::path::Path::new(path), &render(snapshot))?;
+        }
         for shard in shards {
-            let task = self.task(shard, &record, &persona, &snapshot_path)?;
+            let task = self.task(shard, &record, &persona)?;
             work::write_text(&PathBuf::from(&shard.task), &task)?;
         }
         work::write_text(&directory.join(BATCH_RECORD), &render(&record))?;
@@ -466,13 +581,7 @@ impl Written<'_> {
         })
     }
 
-    fn task(
-        &self,
-        shard: &Shard,
-        record: &GroomBatch,
-        persona: &Value,
-        snapshot: &std::path::Path,
-    ) -> Result<String, Error> {
+    fn task(&self, shard: &Shard, record: &GroomBatch, persona: &Value) -> Result<String, Error> {
         let tickets: Vec<Value> = shard
             .tickets
             .iter()
@@ -518,9 +627,10 @@ impl Written<'_> {
                 "batch": self.batch,
                 "shard": shard.shard,
                 "destination": self.groom.config.destination,
+                "board": shard.source,
                 "namespace": self.groom.config.namespace,
                 "verdicts": shard.verdicts,
-                "snapshot": snapshot,
+                "snapshot": shard.snapshot,
                 "persona": persona,
                 "repositories": repositories,
                 "tickets": tickets,

@@ -38,7 +38,7 @@ use crate::formats::markers;
 use crate::formats::outbox::Outbox;
 use crate::formats::pending::{Pending, PendingEntry, PendingState, PendingWrite, WritePart};
 use crate::formats::receipts::HELD_TO_BOARD;
-use crate::formats::snapshot::Unanswered;
+use crate::formats::snapshot::{Chosen, Unanswered};
 use crate::formats::ticket::TicketRecord;
 use crate::formats::watermark::Watermark;
 use crate::formats::{Level, Versioned as _};
@@ -163,8 +163,9 @@ pub fn run(settings: &Settings, args: CommentsSettleArgs) -> Result<CommentsSett
 }
 
 /// Each batch, and the reason, whose comments a settle names unanswered because it settles no
-/// account of the batch: what `comments answer` passes for each batch whose command failed.
-pub type NotSettled = (String, String);
+/// account of the batch: what `comments answer` passes for each launch whose command failed —
+/// its batch, its feedback file and the reason.
+pub type NotSettled = (String, PathBuf, String);
 
 /// Settle as [`run`] does, naming each comment of each batch of `failed` unanswered for its
 /// reason, and settling no account of it.
@@ -193,14 +194,11 @@ pub fn settle(
     }
     let mut named: Vec<(String, PathBuf)> = Vec::new();
     if args.launched.is_empty() {
-        for batch in snapshotted.snapshot.selection.keys() {
-            if failed.iter().any(|(one, _)| one == batch) {
+        for (batch, feedback) in snapshotted.feedback_files(&pass.work)? {
+            if failed.iter().any(|(_, one, _)| *one == feedback) {
                 continue;
             }
-            named.push((
-                batch.clone(),
-                pass.work.feedback_file(batch, &snapshotted.stamp),
-            ));
+            named.push((batch, feedback));
         }
     } else {
         for pair in &args.launched {
@@ -283,24 +281,48 @@ pub fn settle(
             unanswered.push(gather::unanswered(listed, reason));
         }
     };
+    let mut failures: Vec<(&String, Vec<Chosen>, &String)> = Vec::new();
+    for (batch, feedback, why) in failed {
+        failures.push((batch, snapshotted.quoted_in(batch, feedback)?, why));
+    }
+    let same =
+        |one: &Chosen, other: &Chosen| one.issue == other.issue && one.comment == other.comment;
     for (batch, chosen) in &snapshotted.snapshot.selection {
-        let reason = if let Some((_, why)) = failed.iter().find(|(one, _)| one == batch) {
-            Some(why.clone())
-        } else if let Some(account) = accounts.iter().find(|account| &account.batch == batch) {
-            (!account.sound()).then(|| {
-                format!(
-                    "batch `{batch}`'s account is unsound, so nothing of it was settled: {}",
-                    account.problems.join("; ")
-                )
-            })
-        } else {
-            Some(format!(
-                "batch `{batch}`'s answers were not settled: it is not among the batches this settle was given"
-            ))
-        };
-        if let Some(reason) = reason {
-            for one in chosen {
-                name(&one.issue, &one.comment, reason.clone());
+        for one in chosen {
+            let failure = failures
+                .iter()
+                .find(|(of, quoted, _)| *of == batch && quoted.iter().any(|held| same(held, one)));
+            let account = accounts.iter().find(|account| {
+                &account.batch == batch && account.quoted.iter().any(|held| same(held, one))
+            });
+            let reason = if let Some((_, _, why)) = failure {
+                Some((*why).clone())
+            } else if let Some(account) = account {
+                (!account.sound()).then(|| {
+                    format!(
+                        "batch `{batch}`'s account is unsound, so nothing of it was settled: {}",
+                        account.problems.join("; ")
+                    )
+                })
+            } else {
+                Some(format!(
+                    "batch `{batch}`'s answers were not settled: it is not among the batches this settle was given"
+                ))
+            };
+            if let Some(reason) = reason {
+                name(&one.issue, &one.comment, reason);
+            }
+        }
+    }
+    // A launch by board group changed copies of its batch's tickets: each is the batch's own
+    // ticket again, as the agent left it.
+    for account in &accounts {
+        for ticket in &account.changed {
+            let own = pass.work.ticket(&account.batch, &ticket.slug);
+            if ticket.path != own
+                && let Some(text) = work::read_text(&ticket.path)?
+            {
+                work::write_text(&own, &text)?;
             }
         }
     }
@@ -528,11 +550,24 @@ pub fn settle(
                 ..HeldUpdate::default()
             });
         }
-        if let Some(launch) = results
-            .iter_mut()
-            .find(|launch| launch.batch == write.batch)
+        // Counted on the launch that quoted the item — its board group's, when a batch launched
+        // once per group — and otherwise on the batch's first.
+        if let Some(at) = accounts
+            .iter()
+            .position(|account| {
+                account.batch == write.batch
+                    && account
+                        .quoted
+                        .iter()
+                        .any(|one| one.issue == write.update.item)
+            })
+            .or_else(|| {
+                results
+                    .iter()
+                    .position(|launch| launch.batch == write.batch)
+            })
         {
-            launch.writes += 1;
+            results[at].writes += 1;
         }
     }
     if !drafts.is_empty() {

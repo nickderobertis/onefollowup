@@ -3,7 +3,9 @@
 //! running test executable, so the journeys that write it and the runner that reads it agree
 //! on it whatever the target directory is. [`DIRECTORY`] names another. A budget measured by
 //! several journeys keeps one file per journey under a directory named after it instead, and
-//! its figure is the largest of theirs. A journey's own record — what it observed, for a reader
+//! its figure is the largest of theirs. A breakdown a journey measures beside a budget's figure
+//! — never judged, only added to its detail — sits under `breakdowns/<budget>/<journey>.json`.
+//! A journey's own record — what it observed, for a reader
 //! after the run — sits beside them as `<journey>.json`.
 
 use std::path::PathBuf;
@@ -51,6 +53,65 @@ pub fn record_part(budget: &str, journey: &str, value: usize, detail: &str) {
         json!({"value": value, "detail": detail}).to_string(),
     )
     .expect("the telemetry file is writable");
+}
+
+/// The directory under the telemetry directory holding each budget's breakdowns.
+const BREAKDOWNS: &str = "breakdowns";
+
+/// Record what `journey` measured beside `budget`'s figure: a breakdown the report adds to the
+/// budget's detail and nothing judges, such as what each board beyond the first adds.
+pub fn record_breakdown(budget: &str, journey: &str, detail: &str) {
+    let directory = directory().join(BREAKDOWNS).join(budget);
+    std::fs::create_dir_all(&directory).expect("the telemetry directory is writable");
+    std::fs::write(
+        directory.join(format!("{journey}.json")),
+        json!({"detail": detail}).to_string(),
+    )
+    .expect("the telemetry file is writable");
+}
+
+/// The breakdowns journeys recorded beside `budget`'s figure, each `[<journey>: <detail>]` in
+/// journey order; `None` when there are none.
+fn breakdowns(budget: &str) -> Result<Option<String>, String> {
+    let directory = directory().join(BREAKDOWNS).join(budget);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return Ok(None);
+    };
+    let mut found: Vec<(String, String)> = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("{budget}: {} is unreadable ({error})", directory.display()))?
+            .path();
+        let Some(journey) = path
+            .extension()
+            .filter(|extension| *extension == "json")
+            .and(path.file_stem())
+        else {
+            continue;
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{budget}: {} is unreadable ({error})", path.display()))?;
+        let recorded: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|error| format!("{budget}: {} is not JSON ({error})", path.display()))?;
+        let detail = recorded["detail"].as_str().ok_or_else(|| {
+            format!(
+                "{budget}: {} records no `detail` string: {text}",
+                path.display()
+            )
+        })?;
+        found.push((journey.to_string_lossy().into_owned(), detail.to_owned()));
+    }
+    found.sort();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        found
+            .iter()
+            .map(|(journey, detail)| format!("[{journey}: {detail}]"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    ))
 }
 
 /// Keep what `journey` observed, for a reader after the run.
@@ -117,10 +178,21 @@ pub fn recorded(budget: &str) -> Result<(f64, Option<String>), String> {
             onebudgetspec_core::model::ID_PATTERN
         ));
     }
-    if let Some(parts) = recorded_parts(budget)? {
-        return Ok(parts);
-    }
-    read(budget, &directory().join(format!("{budget}.json")))
+    let (value, detail) = match recorded_parts(budget)? {
+        Some(parts) => parts,
+        None => read(budget, &directory().join(format!("{budget}.json")))?,
+    };
+    let Some(breakdowns) = breakdowns(budget)? else {
+        return Ok((value, detail));
+    };
+    let unjudged = format!("Beside the figure, unjudged: {breakdowns}");
+    Ok((
+        value,
+        Some(match detail {
+            Some(detail) => format!("{detail}. {unjudged}"),
+            None => unjudged,
+        }),
+    ))
 }
 
 /// The figure and detail one telemetry file of `budget` holds.

@@ -4,10 +4,13 @@
 //! [`groom_journeys!`] with it; everything else — the world, its git repositories, its local-md
 //! destination and every assertion — is shared.
 
+pub mod across_boards;
+pub mod board_groups;
 pub mod check;
 pub mod prepare;
 pub mod publish;
 pub mod selection;
+pub mod shared_boards;
 pub mod watermark;
 pub mod workload;
 pub mod world;
@@ -16,6 +19,13 @@ pub mod world;
 macro_rules! groom_journeys {
     ($runner:expr) => {
         $crate::groom::groom_journeys!(@each $runner;
+            across_boards::routed_and_moved_tickets_are_groomed_on_their_own_boards,
+            across_boards::a_kinds_destination_and_its_routed_board_are_groomed_and_answered,
+            across_boards::nothing_configured_lists_only_the_destination,
+            across_boards::a_board_refusing_its_writes_stops_no_other_board,
+            board_groups::each_private_board_is_groomed_apart,
+            board_groups::each_private_boards_comments_are_answered_apart,
+            shared_boards::shared_boards_groom_only_filed_tickets_and_leave_unmapped_statuses_to_people,
             prepare::shards_carry_each_agents_task,
             prepare::nothing_to_select_answers_no_shard,
             prepare::a_zero_shard_size_is_refused,
@@ -40,6 +50,7 @@ macro_rules! groom_journeys {
             publish::publish_closes_what_its_status_read_admits_and_leaves_the_rest,
             publish::publish_refuses_a_batch_no_check_passed,
             publish::a_refused_close_is_sent_again_by_the_rerun,
+            publish::a_rerun_receipts_what_landed_with_its_answer_lost,
             publish::a_ticket_under_review_is_claimed_and_never_closed_or_folded,
             watermark::a_partial_publish_leaves_the_refused_ticket_selected,
             watermark::an_abandoned_batch_moves_no_record,

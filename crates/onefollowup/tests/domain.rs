@@ -2,8 +2,6 @@
 #[path = "../../onefollowup-e2e/tests/isolated/mod.rs"]
 mod isolated;
 
-use std::ffi::OsStr;
-
 /// The real `oneharness` CLI (`just setup-oneharness` installs the pinned release into
 /// `target/oneharness`), run against a test domain declared here. Each draft is written
 /// inside a live area of the domain (`oneharness domain exec`) in which a sealed session
@@ -17,6 +15,7 @@ use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 #[test]
 fn the_real_domain_export_guards_the_local_store() {
+    use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
 

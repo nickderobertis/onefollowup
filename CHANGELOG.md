@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0](https://github.com/nickderobertis/onefollowup/compare/v0.22.0...v0.23.0) - 2026-12-12
+
+### Added
+
+- *(groom)* [**breaking**] groom by ticket kind, settle tickets on a kind's fix check, reopen regressions, post new evidence once ([#154](https://github.com/nickderobertis/onefollowup/pull/154))
+
+### Fixed
+
+- *(domain)* send a draft to the domain export in the input shape the oneharness CLI defines ([#159](https://github.com/nickderobertis/onefollowup/pull/159))
+
 ## [0.22.0](https://github.com/nickderobertis/onefollowup/compare/v0.21.0...v0.22.0) - 2026-12-11
 
 ### Added

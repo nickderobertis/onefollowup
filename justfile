@@ -131,6 +131,11 @@ session-setup:
 setup-llmlint:
     ./scripts/setup-llmlint.sh
 
+# Install the pinned oneharness CLI (.github/ci-tool-versions) into target/oneharness, which
+# the crate's domain-export test runs on Linux. Idempotent.
+setup-oneharness:
+    bash scripts/setup-oneharness.sh
+
 # LLM-judge lint (llmlint), on demand over the configured set (or the given paths). Kept
 # out of `check` on purpose: the gate stays deterministic and offline.
 lint-llm *paths:

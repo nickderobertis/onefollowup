@@ -229,6 +229,10 @@ jobs:
       - name: Bootstrap
         shell: bash
         run: just bootstrap
+      # The crate's domain-export test runs the real oneharness CLI inside a live area.
+      - name: Install the pinned oneharness CLI
+        shell: bash
+        run: just setup-oneharness
       - name: Test the affected projects
         shell: bash
         # .config/nextest.toml: run every test past a failure, so the run names them all.

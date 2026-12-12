@@ -18,6 +18,7 @@
       "inputs": [
         "testInputs",
         "{workspaceRoot}/scripts/crate-test.sh",
+        "{workspaceRoot}/scripts/setup-oneharness.sh",
         "{workspaceRoot}/README.md",
         "{workspaceRoot}/crates/onefollowup-e2e/tests/groom/**/*",
         "{workspaceRoot}/crates/onefollowup-e2e/tests/recorded_burn/**/*",

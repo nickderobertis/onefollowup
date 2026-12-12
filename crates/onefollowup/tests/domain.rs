@@ -2,73 +2,74 @@
 #[path = "../../onefollowup-e2e/tests/isolated/mod.rs"]
 mod isolated;
 
+use std::ffi::OsStr;
+
+/// The real `oneharness` CLI (`just setup-oneharness` installs the pinned release into
+/// `target/oneharness`), run against a test domain declared here: a draft written inside the
+/// domain's live area (`oneharness domain exec`) is checked by the domain's `follow-up` export
+/// before anything is filed. A clean draft passes and is filed exactly as checked; a draft
+/// carrying the value the domain's check refuses files nothing and reports only the verdict
+/// line; an export that errors (here: `--live-history` outside any live area) is reported as
+/// an error, not a refusal, and files nothing.
+#[cfg(target_os = "linux")]
 #[test]
-fn domain_export_checks_guard_the_local_store() {
+fn the_real_domain_export_guards_the_local_store() {
     use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
 
-    for verdict in ["pass", "fail", "error"] {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        std::fs::create_dir_all(root.join("drafts-root/tasks")).unwrap();
-        std::fs::create_dir(root.join("bin")).unwrap();
-        std::fs::write(root.join("onefollowup.yaml"), "{}").unwrap();
-        std::fs::write(
-            root.join("onetaskgraph.yaml"),
-            "sources:\n  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n",
-        )
-        .unwrap();
-        let tool = root.join("bin/oneharness");
-        std::fs::write(
-            &tool,
-            format!(
-                "#!/bin/sh\ncat > checked.json\necho '{{\"verdict\":\"{verdict}\"}}'\nexit {}\n",
-                match verdict {
-                    "pass" => 0,
-                    "fail" => 1,
-                    _ => 2,
-                }
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut command =
-            isolated::command(env!("CARGO_BIN_EXE_onefollowup"), root, isolated::NOTHING);
+    let installed =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/oneharness/bin");
+    assert!(
+        installed.join("oneharness").is_file(),
+        "the pinned oneharness CLI is not at {}: run `just setup-oneharness`",
+        installed.display()
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("drafts-root/tasks")).unwrap();
+    std::fs::write(root.join("onefollowup.yaml"), "{}").unwrap();
+    std::fs::write(
+        root.join("onetaskgraph.yaml"),
+        "sources:\n  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n",
+    )
+    .unwrap();
+    // The domain's one follow-up check: record the request, refuse the refused value.
+    let check = root.join("check.sh");
+    std::fs::write(
+        &check,
+        format!(
+            "#!/bin/sh\ncat > '{0}/checked.json'\n! grep -q REFUSED_CANARY '{0}/checked.json'\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&check, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join("oneharness.toml"),
+        format!(
+            "[domains.follow-up-test]\nroot = \"{0}/domain\"\nkey = {{ file = \"{0}/key\" }}\n\n\
+             [[domains.follow-up-test.export.follow-up]]\nname = \"canary\"\ncommand = [\"{1}\"]\n",
+            root.display(),
+            check.display()
+        ),
+    )
+    .unwrap();
+    let binary = OsStr::new(env!("CARGO_BIN_EXE_onefollowup"));
+    let search_path = isolated::search_path(Some(&installed), &["/usr/bin", "/bin"]);
+    // Only a draft run outside the live area names the domain itself.
+    let run = |program: &OsStr, args: &[&OsStr], body: &str| {
+        let domain: &[(&str, &str)] = if program == binary {
+            &[("ONEHARNESS_DOMAIN", "follow-up-test")]
+        } else {
+            &[]
+        };
+        let mut command = isolated::command(program, root, domain.iter().copied());
         command
             .current_dir(root)
             .env("HOME", root)
-            .env(
-                "PATH",
-                isolated::search_path(Some(&root.join("bin")), &["/usr/bin", "/bin"]),
-            )
-            .env("ONEHARNESS_DOMAIN", "synthetic-domain")
-            .args([
-                "draft",
-                "--batch",
-                "batch",
-                "--title",
-                "TITLE_CANARY",
-                "--repository",
-                "github.com/example/widgets",
-                "--path",
-                "PATH_CANARY",
-                "--author",
-                "node:AUTHOR_CANARY",
-                "--stamp",
-                "node=OVERRIDDEN_CANARY",
-                "--stamp",
-                "branch=BRANCH_CANARY",
-                "--stamp",
-                "head=HEAD_CANARY",
-                "--stamp",
-                "run_id=RUN_CANARY",
-                "--stamp",
-                "transcript=PRIVATE_CANARY",
-            ])
+            .env("PATH", &search_path)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -81,51 +82,109 @@ fn domain_export_checks_guard_the_local_store() {
             .stdin
             .take()
             .unwrap()
-            .write_all(b"BODY_CANARY")
+            .write_all(body.as_bytes())
             .unwrap();
-        let output = child.wait_with_output().unwrap();
-        let checked: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("checked.json")).unwrap()).unwrap();
-        assert_eq!(
-            checked,
-            serde_json::json!({
-                "title":"TITLE_CANARY", "text":"BODY_CANARY\n", "fields": {
-                    "repository":"github.com/example/widgets", "run":"batch", "paths":["PATH_CANARY"],
-                    "node":"AUTHOR_CANARY", "branch":"BRANCH_CANARY", "head":"HEAD_CANARY",
-                    "run_id":"RUN_CANARY"
-                }
-            })
-        );
-        let files: Vec<_> = std::fs::read_dir(root.join("drafts-root/tasks"))
+        child.wait_with_output().unwrap()
+    };
+    let initialized = run(
+        installed.join("oneharness").as_os_str(),
+        &["domain", "init", "follow-up-test"].map(OsStr::new),
+        "",
+    );
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let draft: Vec<&OsStr> = [
+        "draft",
+        "--batch",
+        "batch",
+        "--title",
+        "TITLE_CANARY",
+        "--repository",
+        "github.com/example/widgets",
+        "--path",
+        "PATH_CANARY",
+        "--author",
+        "node:AUTHOR_CANARY",
+        "--stamp",
+        "node=OVERRIDDEN_CANARY",
+        "--stamp",
+        "branch=BRANCH_CANARY",
+        "--stamp",
+        "head=HEAD_CANARY",
+        "--stamp",
+        "run_id=RUN_CANARY",
+        "--stamp",
+        "transcript=PRIVATE_CANARY",
+    ]
+    .map(OsStr::new)
+    .to_vec();
+    let mut in_live_area: Vec<&OsStr> = ["domain", "exec", "follow-up-test", "--"]
+        .map(OsStr::new)
+        .to_vec();
+    in_live_area.push(binary);
+    in_live_area.extend(&draft);
+    let filed = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root.join("drafts-root/tasks"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .collect();
-        if verdict == "pass" {
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(files.len(), 1);
-            let filed = std::fs::read_to_string(&files[0]).unwrap();
-            assert!(filed.contains("AUTHOR_CANARY"));
-            assert!(filed.contains("BODY_CANARY"));
-            assert!(!filed.contains("PRIVATE_CANARY"));
-            assert!(!filed.contains("OVERRIDDEN_CANARY"));
-        } else {
-            assert!(!output.status.success());
-            assert!(files.is_empty());
-            assert!(output.stdout.is_empty());
-            assert_eq!(
-                String::from_utf8(output.stderr).unwrap(),
-                if verdict == "fail" {
-                    "onefollowup: domain export verdict: fail\n"
-                } else {
-                    "onefollowup: domain export check errored\n"
-                }
-            );
-        }
-    }
+            .collect()
+    };
+    let oneharness = installed.join("oneharness");
+
+    let clean = run(oneharness.as_os_str(), &in_live_area, "BODY_CANARY");
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let checked: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("checked.json")).unwrap()).unwrap();
+    assert_eq!(
+        checked["content"],
+        serde_json::json!({
+            "title":"TITLE_CANARY", "text":"BODY_CANARY\n", "fields": {
+                "repository":"github.com/example/widgets", "run":"batch", "paths":["PATH_CANARY"],
+                "node":"AUTHOR_CANARY", "branch":"BRANCH_CANARY", "head":"HEAD_CANARY",
+                "run_id":"RUN_CANARY"
+            }
+        })
+    );
+    assert_eq!(checked["kind"], "follow-up");
+    assert!(checked["history_ids"].is_array(), "{checked}");
+    let files = filed();
+    assert_eq!(files.len(), 1);
+    let record = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(record.contains("AUTHOR_CANARY"));
+    assert!(record.contains("BODY_CANARY"));
+    assert!(!record.contains("PRIVATE_CANARY"));
+    assert!(!record.contains("OVERRIDDEN_CANARY"));
+    std::fs::remove_file(&files[0]).unwrap();
+    std::fs::remove_file(root.join("checked.json")).unwrap();
+
+    let refused = run(oneharness.as_os_str(), &in_live_area, "REFUSED_CANARY");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(refused.stderr).unwrap(),
+        "onefollowup: domain export verdict: fail\n"
+    );
+    assert!(root.join("checked.json").is_file(), "the check ran");
+    assert!(filed().is_empty());
+    std::fs::remove_file(root.join("checked.json")).unwrap();
+
+    // Outside any live area the real export refuses `--live-history` with exit 2.
+    let errored = run(binary, &draft, "BODY_CANARY");
+    assert_eq!(errored.status.code(), Some(1));
+    assert!(errored.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(errored.stderr).unwrap(),
+        "onefollowup: domain export check errored\n"
+    );
+    assert!(!root.join("checked.json").exists(), "no check ran");
+    assert!(filed().is_empty());
 }
 
 /// Inside a sealed sandbox (`ONEHARNESS_DOMAIN` with `ONEPIPELINE_RELAY_SPOOL`), `draft` writes
@@ -157,12 +216,11 @@ fn a_sandboxed_draft_is_relayed_through_the_spool() {
             command.env("LLVM_PROFILE_FILE", profile);
         }
         let mut child = command.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"BODY_CANARY")
-            .unwrap();
+        // A refused request exits before reading its standard input, closing the pipe.
+        match child.stdin.take().unwrap().write_all(b"BODY_CANARY") {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.unwrap(),
+        }
         child.wait_with_output().unwrap()
     };
     let spooled = |root: &std::path::Path| -> Vec<std::path::PathBuf> {

@@ -65,12 +65,13 @@ in this release.
 With `ONEHARNESS_DOMAIN` set, `draft` first runs `oneharness` from `PATH`:
 
 ```text
-oneharness domain export --domain "$ONEHARNESS_DOMAIN" --kind follow-up --live-history --input -
+oneharness domain export --domain "$ONEHARNESS_DOMAIN" --kind follow-up --live-history --input - --json
 ```
 
-The domain must declare checks for the `follow-up` export kind. Stdin is JSON with
-`title`, `text` and `fields`: the resolved record's repository, paths, branch, head,
-author node or member, run_id and batch id (`run`), when present. The filed title,
+The domain must declare checks for the `follow-up` export kind. Stdin is oneharness's
+export input document `{"content": {...}}`, whose `content` holds `title`, `text` and
+`fields`: the resolved record's repository, paths, branch, head, author node or member,
+run_id and batch id (`run`), when present. The verdict is read from the `--json` output. The filed title,
 body and metadata are exactly those checked. `--live-history` lets oneharness add the
 author's live area's sealed history ids to its checks; onefollowup never reads or
 stores those ids. Domain drafts have an empty `cwd` and no transcript, session or

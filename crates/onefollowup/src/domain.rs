@@ -30,7 +30,8 @@ pub(crate) fn check(
             fields[key] = json!(value);
         }
     }
-    let content = json!({"title": title, "text": text, "fields": fields});
+    // oneharness's export input document; `--live-history` adds the live area's history ids.
+    let input = json!({"content": {"title": title, "text": text, "fields": fields}});
     let argv = [
         "oneharness",
         "domain",
@@ -42,6 +43,7 @@ pub(crate) fn check(
         "--live-history",
         "--input",
         "-",
+        "--json",
     ]
     .map(str::to_owned);
     let environment = std::env::vars_os()
@@ -54,7 +56,7 @@ pub(crate) fn check(
         .collect::<Result<Vec<_>, Error>>()?;
     let output = crate::verify::command::run(
         &argv,
-        &content.to_string(),
+        &input.to_string(),
         &std::env::current_dir().map_err(|_| errored())?,
         &environment,
     )

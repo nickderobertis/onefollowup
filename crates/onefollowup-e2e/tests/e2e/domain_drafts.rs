@@ -98,10 +98,13 @@ fn domain_drafts_check_resolved_content_and_strip_domain_locations() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let exported: Value = serde_json::from_slice(
+        let document: Value = serde_json::from_slice(
             &std::fs::read(w.root.join("WORKING_DIRECTORY_CANARY/exported")).unwrap(),
         )
         .unwrap();
+        // oneharness's export input document: the draft is its only `content`.
+        assert_eq!(document.as_object().unwrap().len(), 1, "{document}");
+        let exported = document["content"].clone();
         let mut fields = json!({"repository":REPOSITORY,"paths":["PATH_CANARY","PATH_TWO_CANARY"],
             "branch":"BRANCH_CANARY","head":"HEAD_CANARY","run_id":"RUN_CANARY","run":"domain-batch"});
         fields[key] = json!(value);
@@ -111,7 +114,7 @@ fn domain_drafts_check_resolved_content_and_strip_domain_locations() {
         );
         assert_eq!(
             std::fs::read_to_string(w.root.join("WORKING_DIRECTORY_CANARY/argv")).unwrap(),
-            "domain\nexport\n--domain\nsynthetic-domain\n--kind\nfollow-up\n--live-history\n--input\n-\n"
+            "domain\nexport\n--domain\nsynthetic-domain\n--kind\nfollow-up\n--live-history\n--input\n-\n--json\n"
         );
         assert_eq!(
             std::fs::read_to_string(w.root.join("WORKING_DIRECTORY_CANARY/domain")).unwrap(),

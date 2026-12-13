@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0](https://github.com/nickderobertis/onefollowup/compare/v0.23.0...v0.24.0) - 2026-12-13
+
+### Added
+
+- *(domain)* screen a sealed draft through the domain ONEPIPELINE_SEALED_CONFIG declares ([#163](https://github.com/nickderobertis/onefollowup/pull/163))
+
 ## [0.23.0](https://github.com/nickderobertis/onefollowup/compare/v0.22.0...v0.23.0) - 2026-12-12
 
 ### Added

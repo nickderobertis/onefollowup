@@ -32,7 +32,7 @@ pub(crate) fn check(
     }
     // oneharness's export input document; `--live-history` adds the live area's history ids.
     let input = json!({"content": {"title": title, "text": text, "fields": fields}});
-    let argv = [
+    let mut argv = [
         "oneharness",
         "domain",
         "export",
@@ -45,7 +45,16 @@ pub(crate) fn check(
         "-",
         "--json",
     ]
-    .map(str::to_owned);
+    .map(str::to_owned)
+    .to_vec();
+    // onepipeline's `CONFIG_ENV`: the sealed member's oneharness configuration, which then
+    // declares the domain instead of whatever discovery finds from this working directory.
+    if let Some(config) = std::env::var_os("ONEPIPELINE_SEALED_CONFIG").filter(|c| !c.is_empty()) {
+        argv.push("--config".to_owned());
+        // Untested: unreachable through the CLI, whose settings resolution reads the whole
+        // environment as UTF-8 first; kept so the library errors rather than panics.
+        argv.push(config.into_string().map_err(|_| errored())?);
+    }
     let environment = std::env::vars_os()
         .map(|(key, value)| {
             Ok((

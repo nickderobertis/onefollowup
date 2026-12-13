@@ -68,6 +68,12 @@ With `ONEHARNESS_DOMAIN` set, `draft` first runs `oneharness` from `PATH`:
 oneharness domain export --domain "$ONEHARNESS_DOMAIN" --kind follow-up --live-history --input - --json
 ```
 
+With `ONEPIPELINE_SEALED_CONFIG` set and non-empty — onepipeline's `CONFIG_ENV`, the
+absolute path of the sealed member's oneharness configuration — the command also gets
+`--config "$ONEPIPELINE_SEALED_CONFIG"`, so the draft is screened against the domain that
+configuration declares, not one discovered from the working directory. Unset or empty, the
+command is exactly as above.
+
 The domain must declare checks for the `follow-up` export kind. Stdin is oneharness's
 export input document `{"content": {...}}`, whose `content` holds `title`, `text` and
 `fields`: the resolved record's repository, paths, branch, head, author node or member,

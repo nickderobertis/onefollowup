@@ -14,6 +14,17 @@ fn world(exit: i32) -> World {
     w
 }
 
+/// `ONEPIPELINE_SEALED_CONFIG` unset, then empty: either leaves the export command as it was.
+const UNSEALED: [Option<&str>; 2] = [None, Some("")];
+
+fn with_sealed_config(mut w: World, sealed: Option<&str>) -> World {
+    if let Some(value) = sealed {
+        w.variables
+            .push(("ONEPIPELINE_SEALED_CONFIG".into(), value.into()));
+    }
+    w
+}
+
 fn args(author: &str) -> Vec<&str> {
     vec![
         "draft",
@@ -85,13 +96,16 @@ fn assert_no_canary_files(root: &std::path::Path) {
 #[test]
 fn domain_drafts_check_resolved_content_and_strip_domain_locations() {
     let canaries = regex::Regex::new(r"[A-Z_]+CANARY").unwrap();
-    for (author, key, value) in [
+    for ((author, key, value), sealed) in [
         ("node", "node", "NODE_STAMP_CANARY"),
         ("node:AUTHOR_CANARY", "node", "AUTHOR_CANARY"),
         ("monitor:AUTHOR_CANARY", "member", "AUTHOR_CANARY"),
         ("pacemaker:AUTHOR_CANARY", "member", "AUTHOR_CANARY"),
-    ] {
-        let w = world(0);
+    ]
+    .into_iter()
+    .flat_map(|case| UNSEALED.map(|sealed| (case, sealed)))
+    {
+        let w = with_sealed_config(world(0), sealed);
         let output = run(&w, author, " BODY_CANARY \n");
         assert!(
             output.status.success(),
@@ -200,8 +214,11 @@ fn domain_drafts_check_resolved_content_and_strip_domain_locations() {
 
 #[test]
 fn domain_export_refusal_discloses_only_fixed_diagnostic() {
-    for exit in [1, 2] {
-        let w = world(exit);
+    for (exit, sealed) in [1, 2]
+        .into_iter()
+        .flat_map(|exit| UNSEALED.map(|s| (exit, s)))
+    {
+        let w = with_sealed_config(world(exit), sealed);
         let output = run(&w, "node:AUTHOR_CANARY", "BODY_CANARY");
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
@@ -328,4 +345,255 @@ fn domain_relay_spools_content_and_returns_only_stderr() {
             );
         }
     }
+}
+
+/// The real `oneharness` CLI (`just setup-oneharness` installs the pinned release into
+/// `target/oneharness`). Two configurations declare a domain of one name: the sealed one,
+/// `ONEPIPELINE_SEALED_CONFIG`, whose `follow-up` check refuses content repeating a value
+/// only its live area's seeded session history holds; and the one discovery finds in the
+/// draft's working directory, whose check passes anything and leaves a mark. Each draft is
+/// written inside a live area of the sealed domain. With the variable set, the sealed
+/// domain screens it: a clean draft is filed and one repeating the history-only value is
+/// refused and filed nowhere, and the discovered domain's check never runs. Unset, discovery
+/// picks the other declaration, so the sealed domain's check never sees the draft.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sealed_configuration_screens_drafts_through_its_own_domain() {
+    use std::ffi::OsStr;
+
+    let installed =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/oneharness/bin");
+    let oneharness = installed.join("oneharness");
+    assert!(
+        oneharness.is_file(),
+        "the pinned oneharness CLI is not at {}: run `just setup-oneharness`",
+        installed.display()
+    );
+    let w = World::new(&[], "{}");
+    let root = w.root.clone();
+    let shell = |path: &std::path::Path| path.display().to_string();
+    let script = |name: &str, body: String| {
+        w.script(name, &body);
+        root.join("bin").join(name)
+    };
+    let sealed = root.join("sealed/oneharness.toml");
+    let launch = root.join("launch");
+    std::fs::create_dir_all(sealed.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&launch).unwrap();
+    // The sealed domain's one follow-up check: record the request, decrypt every history id
+    // it names, and refuse content repeating a `HISTORY_ONLY_` value that history holds.
+    let check = script(
+        "sealed-check",
+        format!(
+            r#"request=$(cat)
+printf %s "$request" > '{root}/checked.json'
+for id in $(printf %s "$request" | sed -n 's/.*"history_ids":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' ' '); do
+  '{oh}' history show --domain follow-up-test "$id" --config '{sealed}' --format json > '{root}/history.json' || exit 3
+  for value in $(grep -o 'HISTORY_ONLY_[A-Z0-9_]*' '{root}/history.json' | sort -u); do
+    printf %s "$request" | grep -q "$value" && exit 1
+  done
+done
+exit 0"#,
+            root = shell(&root),
+            oh = shell(&oneharness),
+            sealed = shell(&sealed),
+        ),
+    );
+    let discovered_check = script(
+        "discovered-check",
+        format!(
+            "cat > /dev/null\ntouch '{}/discovered-checked'\nexit 0",
+            shell(&root)
+        ),
+    );
+    // Only the paid provider is replaced: the variant's `bin` is oneharness's own
+    // deterministic mock harness, so the sealed run, its history and the export are real.
+    let mock = script(
+        "mock-claude",
+        format!(
+            "ONEHARNESS_INTERNAL_MOCK_HARNESS=1 exec '{}' \"$@\"",
+            shell(&oneharness)
+        ),
+    );
+    let declaration = |name: &str, check: &std::path::Path| {
+        format!(
+            r#"harnesses = ["claude-code:api-key"]
+history = true
+history_dir = '{root}/{name}-history'
+[domains.follow-up-test]
+root = '{root}/{name}-domain'
+key = {{ file = '{root}/{name}-key' }}
+billing = "api-key"
+[[domains.follow-up-test.export.follow-up]]
+name = "history"
+command = ['{check}']
+[harness.claude-code.variant.api-key]
+bin = '{mock}'
+billing = "api-key"
+cleared_domains = ["follow-up-test"]
+env = {{ ANTHROPIC_API_KEY = "test-key" }}
+"#,
+            root = shell(&root),
+            check = shell(check),
+            mock = shell(&mock),
+        )
+    };
+    std::fs::write(&sealed, declaration("sealed", &check)).unwrap();
+    std::fs::write(
+        launch.join("oneharness.toml"),
+        declaration("discovered", &discovered_check),
+    )
+    .unwrap();
+    // A value only the sealed session holds, fresh each run.
+    let secret = format!(
+        "HISTORY_ONLY_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let transcript = format!(
+        "{{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"ANTHROPIC_API_KEY\",\"session_id\":\"s\"}}\n\
+         {{\"type\":\"result\",\"result\":\"the session saw {secret}\",\"session_id\":\"s\"}}\n"
+    );
+    let mut environment = w.environment();
+    environment.retain(|(key, _)| key != "PATH");
+    environment.extend([
+        (
+            "PATH".to_owned(),
+            crate::isolated::search_path(Some(&installed), &["/usr/bin", "/bin"]),
+        ),
+        // The mock provider's scripted Claude Code turn and the account it bills.
+        ("MOCK_CLAUDE_VERSION".to_owned(), "2.1.337".to_owned()),
+        (
+            "MOCK_BILLING_ACCOUNT".to_owned(),
+            r#"{"apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty","tokenSource":"none"}"#
+                .to_owned(),
+        ),
+        ("MOCK_STDOUT".to_owned(), transcript),
+    ]);
+    let run = |command: &[&OsStr]| {
+        let output = crate::isolated::command(command[0], &root, environment.iter().cloned())
+            .args(&command[1..])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let public = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output, public)
+    };
+    let (initialized, public) = run(&[
+        oneharness.as_os_str(),
+        OsStr::new("domain"),
+        OsStr::new("init"),
+        OsStr::new("follow-up-test"),
+        OsStr::new("--config"),
+        sealed.as_os_str(),
+    ]);
+    assert!(initialized.status.success(), "{public}");
+    // Seed the sealed live area with one session, then draft from the launch checkout,
+    // whose discovered configuration declares the other `follow-up-test`.
+    let draft_in_live_area = |variable: &str, body: &str| {
+        std::fs::write(root.join("body"), body).unwrap();
+        let in_live_area = script(
+            "in-live-area",
+            format!(
+                "cd \"$_ONEHARNESS_DOMAIN_LIVE/work\" || exit 90\n\
+                 '{oh}' run --config '{sealed}' --prompt seed --timeout 30 --format json > /dev/null || exit 91\n\
+                 cd '{launch}' || exit 92\n\
+                 {variable} exec '{binary}' --config '{root}/onefollowup.yaml' --store '{root}' \
+                 draft --batch batch --title TITLE_CANARY --repository {REPOSITORY} \
+                 --author node:AUTHOR_CANARY < '{root}/body'",
+                oh = shell(&oneharness),
+                sealed = shell(&sealed),
+                launch = shell(&launch),
+                binary = shell(&crate::isolated::binary()),
+                root = shell(&root),
+            ),
+        );
+        let outcome = run(&[
+            oneharness.as_os_str(),
+            OsStr::new("domain"),
+            OsStr::new("exec"),
+            OsStr::new("follow-up-test"),
+            OsStr::new("--config"),
+            sealed.as_os_str(),
+            OsStr::new("--"),
+            in_live_area.as_os_str(),
+        ]);
+        let checked = std::fs::read(root.join("checked.json"))
+            .ok()
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+        let discovered = root.join("discovered-checked").exists();
+        for name in ["checked.json", "history.json", "discovered-checked"] {
+            let _absent = std::fs::remove_file(root.join(name));
+        }
+        (outcome, checked, discovered)
+    };
+    let sealed_variable = format!("ONEPIPELINE_SEALED_CONFIG='{}'", shell(&sealed));
+
+    let ((clean, public), checked, discovered) =
+        draft_in_live_area(&sealed_variable, "BODY_CANARY");
+    assert!(clean.status.success(), "{public}");
+    let checked = checked.expect("the sealed domain's check ran");
+    assert_eq!(checked["content"]["text"], "BODY_CANARY\n");
+    assert_eq!(
+        checked["history_ids"].as_array().unwrap().len(),
+        1,
+        "{checked}"
+    );
+    assert!(!discovered, "the discovered domain's check never ran");
+    let filed = w.items("drafts");
+    assert_eq!(filed.len(), 1);
+    assert!(filed[0].1.contains("BODY_CANARY"));
+    std::fs::remove_file(root.join(format!("drafts-root/tasks/{}.md", filed[0].0))).unwrap();
+
+    let ((refused, public), checked, discovered) =
+        draft_in_live_area(&sealed_variable, &format!("this repeats {secret}"));
+    assert_eq!(refused.status.code(), Some(1), "{public}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "onefollowup: domain export verdict: fail\n"
+    );
+    let checked = checked.expect("the sealed domain's check ran");
+    assert!(
+        checked["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&secret)
+    );
+    assert!(!discovered, "the discovered domain's check never ran");
+    assert!(
+        w.items("drafts").is_empty(),
+        "the refused draft is filed nowhere"
+    );
+
+    // Unset, discovery from the launch checkout declares the domain instead.
+    let ((_, public), checked, _) = draft_in_live_area("", &format!("this repeats {secret}"));
+    assert!(
+        checked.is_none(),
+        "the sealed domain never saw it: {public}"
+    );
+}
+
+/// A sealed configuration is appended to the export command as `--config <path>`.
+#[test]
+fn a_sealed_configuration_is_named_to_the_export_command() {
+    let sealed = with_sealed_config(world(0), Some("/sealed/member/oneharness.toml"));
+    let output = run(&sealed, "node", "BODY_CANARY");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(sealed.root.join("WORKING_DIRECTORY_CANARY/argv"))
+            .unwrap()
+            .ends_with("--json\n--config\n/sealed/member/oneharness.toml\n")
+    );
+    assert_eq!(sealed.items("drafts").len(), 1);
 }

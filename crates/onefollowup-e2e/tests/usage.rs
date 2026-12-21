@@ -17,12 +17,24 @@
     reason = "shared with the e2e suite; this journey uses part of it"
 )]
 mod answering;
+#[path = "e2e/boundary_boards.rs"]
+#[allow(
+    dead_code,
+    reason = "shared with the e2e suite; this journey uses part of it"
+)]
+mod boundary_boards;
 #[path = "e2e/comment_boards.rs"]
 #[allow(
     dead_code,
     reason = "shared with the e2e suite; this journey uses part of it"
 )]
 mod comment_boards;
+#[path = "e2e/duplicate_boards.rs"]
+#[allow(
+    dead_code,
+    reason = "shared with the e2e suite; this journey uses part of it"
+)]
+mod duplicate_boards;
 #[path = "e2e/graphql_cost.rs"]
 #[allow(
     dead_code,
@@ -36,8 +48,14 @@ mod groom {
     )]
     pub mod world;
 }
+#[path = "e2e/hooks.rs"]
+mod hooks;
 #[path = "isolated/mod.rs"]
 mod isolated;
+/// What `boundary_boards` takes of the e2e suite's main journey, without its journeys.
+mod journey {
+    pub use crate::hooks::{HOOKED, hooks, inputs};
+}
 #[path = "e2e/loopback_boards.rs"]
 #[allow(
     dead_code,
@@ -164,9 +182,13 @@ fn by_api(requests: &[loopback_github::Charged]) -> (usize, usize) {
 /// The journey's world, the board it files to, and the scratch store its verbs record into.
 struct Journey {
     github: LoopbackGitHub,
+    /// Every further stand-in the world's store names.
+    others: Vec<LoopbackGitHub>,
+    /// The GitHub sources a record may name.
+    sources: &'static [&'static str],
     world: World,
     store: tempfile::TempDir,
-    _state: tempfile::TempDir,
+    _state: Option<tempfile::TempDir>,
 }
 
 impl Journey {
@@ -177,7 +199,18 @@ impl Journey {
     /// A journey whose board holds `items`, configured by `config`.
     fn over(items: Vec<Item>, config: &str) -> Self {
         let github = LoopbackGitHub::commenting(board(items));
-        let (mut world, state) = comment_boards::world(&github, config);
+        let (world, state) = comment_boards::world(&github, config);
+        Self::adopt(github, world, Some(state), &["followups"])
+    }
+
+    /// A journey over `github` and `world`, whose records name one of `sources`: the world's
+    /// verbs record into a scratch store under the inherited labels.
+    fn adopt(
+        github: LoopbackGitHub,
+        mut world: World,
+        state: Option<tempfile::TempDir>,
+        sources: &'static [&'static str],
+    ) -> Self {
         let store = tempfile::tempdir().expect("a usage store");
         let inherited: serde_json::Map<String, Value> = INHERITED
             .iter()
@@ -197,10 +230,22 @@ impl Journey {
         world.script("answer-batch", "exit 0");
         Self {
             github,
+            others: Vec::new(),
+            sources,
             world,
             store,
             _state: state,
         }
+    }
+
+    /// Every stand-in, the board first.
+    fn stand_ins(&self) -> impl Iterator<Item = &LoopbackGitHub> {
+        std::iter::once(&self.github).chain(&self.others)
+    }
+
+    /// How many requests each stand-in has answered so far.
+    fn answered(&self) -> Vec<usize> {
+        self.stand_ins().map(|one| one.charged().len()).collect()
     }
 
     /// Run `args` as the verb `verb`, handling `run`'s follow-ups where it names one, and hold
@@ -215,12 +260,30 @@ impl Journey {
         args: &[&str],
         stdin: &str,
     ) -> Value {
-        let (received, recorded) = (
-            self.github.charged().len(),
-            records(self.store.path()).len(),
-        );
-        let printed = self.world.ok(verb, args, stdin);
-        let requests = self.github.charged()[received..].to_vec();
+        self.verb_exiting(verb, run, sends, args, stdin, 0)
+    }
+
+    /// [`Self::verb`], the verb required to exit `code`.
+    fn verb_exiting(
+        &mut self,
+        verb: &str,
+        run: Option<&str>,
+        sends: bool,
+        args: &[&str],
+        stdin: &str,
+        code: i32,
+    ) -> Value {
+        let (received, recorded) = (self.answered(), records(self.store.path()).len());
+        let printed = if code == 0 {
+            self.world.ok(verb, args, stdin)
+        } else {
+            self.world.fails_printing(code, args, stdin).0
+        };
+        let requests: Vec<loopback_github::Charged> = self
+            .stand_ins()
+            .zip(received)
+            .flat_map(|(one, before)| one.charged()[before..].to_vec())
+            .collect();
         let new = records(self.store.path())[recorded..].to_vec();
         assert_eq!(
             !requests.is_empty(),
@@ -245,7 +308,12 @@ impl Journey {
                 Some(run) => assert_eq!(labels["onefollowup.run"], run, "{record:#}"),
                 None => assert!(labels.get("onefollowup.run").is_none(), "{record:#}"),
             }
-            assert_eq!(labels["onetaskgraph.source"], "followups", "{record:#}");
+            assert!(
+                labels["onetaskgraph.source"]
+                    .as_str()
+                    .is_some_and(|source| self.sources.contains(&source)),
+                "{record:#}"
+            );
             assert!(labels["onetaskgraph.verb"].is_string(), "{record:#}");
             for (key, value) in INHERITED {
                 assert_eq!(labels[*key], *value, "{record:#}");
@@ -586,6 +654,116 @@ fn the_agents_tools_record_each_search_they_send_under_their_verb_and_run() {
         "The layout reset again after a resize.\n",
     );
     assert_eq!(staged["write"]["item"], ITEM, "{staged}");
+}
+
+/// A public ticket's evidence addressing an issue of the private repository the `vault` board
+/// holds, which the public-boundary screen asks that board about.
+const ADDRESSING: &str = "The ledger run in https://github.com/example-private/quillmark/issues/3 showed the layout losing its size.";
+
+#[test]
+fn checks_boundary_screen_records_what_it_asks_the_private_board() {
+    let mut boards = boundary_boards::configured(RUN, &[], boundary_boards::AUTHORED);
+    let github = boards.github;
+    let world = std::mem::replace(&mut boards.world, World::new(&[], "{}\n"));
+    let mut journey = Journey::adopt(github, world, None, &["followups", "vault"]);
+    let draft = journey.world.draft_in(
+        RUN,
+        boundary_boards::PUBLIC,
+        TITLE,
+        &["src/layout.rs"],
+        "Lost.\n",
+    );
+    journey.verb("prepare", Some(RUN), true, &["prepare", "--batch", RUN], "");
+    let mut written = Ticket::new(SLUG, TITLE, &[&draft]);
+    written.evidence = ADDRESSING.to_owned();
+    journey.world.ticket(RUN, &written);
+    journey
+        .world
+        .ok("agent", &["ticket", "copy", "--batch", RUN, SLUG], "");
+    journey.world.answer(
+        RUN,
+        &[answer(&draft, "root-cause", "filed", &[SLUG], "Verified.")],
+    );
+    let checked = journey.verb("check", Some(RUN), true, &["check", "--batch", RUN], "");
+    assert_eq!(checked["sound"], true, "{checked}");
+}
+
+/// The drafts board's owner and number, on a stand-in of its own.
+const DRAFTS_OWNER: &str = "example";
+const DRAFTS_NUMBER: u64 = 9;
+
+#[test]
+fn drafting_into_a_github_board_records_each_request_under_draft_and_snapshot() {
+    let drafts = LoopbackGitHub::commenting(board(Vec::new()));
+    drafts.edit_ledger(|ledger| {
+        *ledger = loopback_comments::Ledger::new(DRAFTS_OWNER, DRAFTS_NUMBER, "example/widgets");
+    });
+    let github = LoopbackGitHub::commenting(board(Vec::new()));
+    let (world, state) = comment_boards::world(&github, CONFIG);
+    let store = world.root.join("onetaskgraph.yaml");
+    let declared = std::fs::read_to_string(&store).expect("the store");
+    let local = "  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n";
+    assert!(declared.contains(local), "{declared}");
+    std::fs::write(
+        &store,
+        declared.replace(
+            local,
+            &format!(
+                "  drafts:
+    plugin: github-projects
+    config:
+      owner: {DRAFTS_OWNER}
+      project_number: {DRAFTS_NUMBER}
+      endpoint: {endpoint}
+      token_env: LOOPBACK_TOKEN
+      repository: example/widgets
+      priority_mapping: {{}}
+      pacing:
+        min_mutation_interval_ms: 0
+",
+                endpoint = drafts.endpoint()
+            ),
+        ),
+    )
+    .expect("the store");
+    let mut journey = Journey::adopt(github, world, Some(state), &["drafts"]);
+    journey.others.push(drafts);
+
+    let drafted = journey.verb(
+        "draft",
+        Some(RUN),
+        true,
+        &[
+            "draft",
+            "--batch",
+            RUN,
+            "--title",
+            TITLE,
+            "--repository",
+            crate::world::REPOSITORY,
+            "--path",
+            "src/layout.rs",
+        ],
+        "Lost.\n",
+    );
+    assert!(drafted["draft"].is_string(), "{drafted}");
+    let snapshotted = journey.verb(
+        "snapshot",
+        Some(RUN),
+        true,
+        &["snapshot", "--batch", RUN],
+        "",
+    );
+    // It searches the drafts board for the run's drafts. The stand-in's search reads an issue's
+    // visible text alone, not its metadata slot, so what it finds is not asserted here.
+    assert_eq!(
+        snapshotted["store_operations"][0]["op"], "find",
+        "{snapshotted}"
+    );
+    assert_eq!(
+        snapshotted["store_operations"][0]["source"], "drafts",
+        "{snapshotted}"
+    );
 }
 
 #[test]

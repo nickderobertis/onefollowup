@@ -11,32 +11,7 @@ use crate::world::{Ticket, World, answer, filed_body, filed_item};
 
 const BATCH: &str = "nightly-2026-11-01";
 
-/// The configuration of a host with both hooks on `PATH`.
-pub const HOOKED: &str = "host_label: build-host-1\nhooks:\n  batch_preparing: [inputs-hook]\n  batch_settled: [settled-hook]\n";
-
-/// The hooks: each logs its stdin, and the preparing hook prints `inputs.json`.
-pub fn hooks(world: &World) {
-    let root = world.shell_root();
-    world.script(
-        "inputs-hook",
-        &format!(
-            "cat >> {root}/preparing.log\necho >> {root}/preparing.log\ncat {root}/inputs.json"
-        ),
-    );
-    world.script(
-        "settled-hook",
-        &format!("cat >> {root}/settled.log\necho >> {root}/settled.log"),
-    );
-}
-
-/// What the preparing hook prints next.
-pub fn inputs(world: &World, inputs: &Value) {
-    std::fs::write(
-        world.root.join("inputs.json"),
-        json!({"schema_version": 1, "inputs": inputs}).to_string(),
-    )
-    .expect("written");
-}
+pub use crate::hooks::{HOOKED, hooks, inputs};
 
 /// The front matter of an item, as YAML read into JSON.
 pub fn front(text: &str) -> Value {

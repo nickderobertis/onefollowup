@@ -691,6 +691,35 @@ pub fn answer(boards: &[Board], received: &Received) -> Answered {
             rows = u64::from(node.is_some());
             json!({"node": node})
         }
+        // The issues a text's references name, each by its repository and number: what a
+        // public body's screen asks a private board about the addresses it names.
+        "ISSUES_BY_REFERENCE" => {
+            let mut result = serde_json::Map::new();
+            for slot in 0..onetaskgraph_github_projects::REFERENCE_BATCH {
+                let repository = format!(
+                    "{}/{}",
+                    variables[format!("owner{slot}")]
+                        .as_str()
+                        .unwrap_or_default(),
+                    variables[format!("name{slot}")]
+                        .as_str()
+                        .unwrap_or_default()
+                );
+                let number = variables[format!("number{slot}")].as_u64();
+                let issue = boards.iter().find_map(|board| {
+                    board
+                        .issues
+                        .iter()
+                        .find(|issue| {
+                            issue.repository == repository && Some(issue.number) == number
+                        })
+                        .map(|issue| node(board, issue))
+                });
+                rows += u64::from(issue.is_some());
+                result.insert(format!("r{slot}"), json!({"issue": issue}));
+            }
+            Value::Object(result)
+        }
         other => panic!(
             "the loopback boards answer no {other} (variables {variables}); grow loopback_boards.rs"
         ),

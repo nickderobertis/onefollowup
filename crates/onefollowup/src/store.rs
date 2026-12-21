@@ -59,7 +59,7 @@ pub const STATUS_CATEGORIES: &[&str] = &[
 
 /// The store a snapshot records it was gathered through: onetaskgraph at the version this
 /// crate pins. `tests/store.rs` holds it to the workspace's pin.
-pub const STORE_LINE: &str = "onetaskgraph 0.18.5";
+pub const STORE_LINE: &str = "onetaskgraph 0.21.0";
 
 /// The name of the onetaskgraph configuration document a `store` directory holds.
 pub const STORE_DOCUMENT: &str = "onetaskgraph.yaml";
@@ -2099,6 +2099,7 @@ impl Store {
             destination: source_name(&batch.destination)?,
             match_by: None,
             target_task: None,
+            into: None,
             recreate: false,
             create: batch.create,
             dry_run: false,

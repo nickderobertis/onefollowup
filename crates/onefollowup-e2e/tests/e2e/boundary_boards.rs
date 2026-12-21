@@ -475,6 +475,7 @@ pub fn copy_alone(world: &World, item: &str) -> Vec<String> {
         destination: onetaskgraph_plugin_api::SourceName::new("followups").expect("a source"),
         match_by: None,
         target_task: None,
+        into: None,
         recreate: false,
         create: true,
         dry_run: false,

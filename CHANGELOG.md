@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/nickderobertis/onefollowup/compare/v0.25.0...v0.26.0) - 2026-12-21
+
+### Added
+
+- *(usage)* label the follow-up loop's GitHub calls with its verb and run ([#171](https://github.com/nickderobertis/onefollowup/pull/171))
+
 ## [0.25.0](https://github.com/nickderobertis/onefollowup/compare/v0.24.0...v0.25.0) - 2026-12-21
 
 ### Added

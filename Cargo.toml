@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 # onetaskgraph's crates require 1.97; nothing here needs newer.
 rust-version = "1.97"
@@ -15,8 +15,11 @@ authors = ["Nick DeRobertis"]
 # Every store access: the engine and, through its features, every destination plugin
 # (local-md built in, GitHub Projects and Linear switched on). onetaskgraph's pre-1.0
 # crates release in lock step and are not compatible across patches, so the pin is exact.
-# 0.21.0 records every GitHub request the GitHub Projects source sends into the local usage
-# store `onevcs-usage` keeps.
+# 0.21.0 reads a Linear source that keeps each plan in a single issue (`plans: issue`) and
+# narrows its writes (`write_teams`, `write_items`); 0.18.5 refused a whole configuration file
+# naming any of them, even on a source no follow-up is filed into. It also records every
+# GitHub request the GitHub Projects source sends into the local usage store `onevcs-usage`
+# keeps.
 onetaskgraph-core = { version = "=0.21.0", features = ["github-projects", "linear"] }
 # The contract crate, for the status vocabulary a status role maps to.
 onetaskgraph-plugin-api = "=0.21.0"

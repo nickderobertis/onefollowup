@@ -10,6 +10,8 @@
 //!   GitHub's filter does, and `no:host` the items whose field is empty. The filter reads the
 //!   field **index**, which can lag a person's edit ([`Item::indexed_host`]): until it catches
 //!   up, the filter still answers the Host the item held before.
+//! - **`OPEN_ITEMS`**, the board's `items(query:"is:open")`: every open item, as grooming lists
+//!   a destination's open tickets.
 //! - **`SEARCH_ISSUES`**, the board-scoped issue search with an `updated:>=` qualifier, newest
 //!   first, over every state unless `is:open` narrows it.
 //! - **`ISSUE_COMMENTS`**, **`ISSUE_DETAIL`**, **`ISSUE_DETAILS`** and **`ISSUE`**: an issue by
@@ -688,6 +690,26 @@ impl Ledger {
                     .as_array()
                     .map_or(0, Vec::len) as u64;
                 json!({"fieldItems": answer})
+            }
+            // What a listing of every open ticket reads: the board's open items, `is:open`.
+            "OPEN_ITEMS" => {
+                let filter = variables["filter"].as_str().unwrap_or_default();
+                assert_eq!(
+                    filter, "is:open",
+                    "the loopback board filters open items alone"
+                );
+                searches.push(filter.to_owned());
+                let items: Vec<Value> = self
+                    .items
+                    .iter()
+                    .filter(|item| item.open)
+                    .map(|item| self.board_item(item))
+                    .collect();
+                let answer = board(self, items);
+                rows = answer["projectV2"]["items"]["nodes"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u64;
+                json!({"openItems": answer})
             }
             // What a create reads first: the board's fields and the repository's node id.
             "CREATION_CONTEXT" => {

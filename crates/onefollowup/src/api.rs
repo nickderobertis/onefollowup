@@ -28,7 +28,7 @@ use crate::governor::Report;
 use crate::store::{Store, StoreOperation};
 pub use crate::verify::candidates::{Candidate as DuplicateCandidate, QueryKind};
 pub use crate::verify::relations::{Absent, MissingLink};
-use crate::{comments, verify};
+use crate::{comments, usage, verify};
 
 fn no_operations(operations: &[StoreOperation]) -> bool {
     operations.is_empty()
@@ -759,7 +759,8 @@ pub struct DraftArgs {
 /// A refused batch id, title, repository, author or stamp, an empty body, or the store's
 /// refusal.
 pub fn draft(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
-    verify::draft::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("draft", Some(&run), || verify::draft::run(settings, args))
 }
 
 /// `onefollowup snapshot`: snapshot a batch's input set alone and say whether it is empty.
@@ -802,7 +803,10 @@ pub struct Snapshotted {
 /// A refused batch id or alias, a failing `hooks.batch_preparing` command (nothing written),
 /// or the store's refusal.
 pub fn snapshot(settings: &Settings, args: SnapshotArgs) -> Result<Snapshotted, Error> {
-    verify::snapshot::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("snapshot", Some(&run), || {
+        verify::snapshot::run(settings, args)
+    })
 }
 
 /// `onefollowup prepare`: snapshot a batch's inputs and write the verifying agent's task.
@@ -897,7 +901,10 @@ pub struct DuplicateQuery {
 /// A refused batch id or alias, a failing `hooks.batch_preparing` command (nothing
 /// snapshotted and nothing read), a template that cannot be rendered, or the store's refusal.
 pub fn prepare(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
-    verify::prepare::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("prepare", Some(&run), || {
+        verify::prepare::run(settings, args)
+    })
 }
 
 /// `onefollowup ticket validate`: hold one ticket to the rules.
@@ -920,7 +927,10 @@ pub fn ticket_validate(
     settings: &Settings,
     args: TicketValidateArgs,
 ) -> Result<TicketValidated, Error> {
-    verify::tools::validate(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket validate", Some(&run), || {
+        verify::tools::validate(settings, args)
+    })
 }
 
 /// `onefollowup ticket board-status`: read one destination item's state and comments.
@@ -943,7 +953,10 @@ pub fn ticket_board_status(
     settings: &Settings,
     args: TicketBoardStatusArgs,
 ) -> Result<BoardStatus, Error> {
-    verify::tools::board_status(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket board-status", Some(&run), || {
+        verify::tools::board_status(settings, args)
+    })
 }
 
 /// `onefollowup ticket search`: search the destination for a ticket's duplicates.
@@ -969,7 +982,10 @@ pub struct TicketSearchArgs {
 ///
 /// A batch not prepared, a question narrowed by nothing, or the store's refusal.
 pub fn ticket_search(settings: &Settings, args: TicketSearchArgs) -> Result<SearchResults, Error> {
-    verify::tools::search(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket search", Some(&run), || {
+        verify::tools::search(settings, args)
+    })
 }
 
 /// `onefollowup ticket copy`: stage a ticket's copy to its destination.
@@ -989,7 +1005,10 @@ pub struct TicketCopyArgs {
 ///
 /// A batch not prepared, or a ticket `ticket validate` refuses: nothing is staged.
 pub fn ticket_copy(settings: &Settings, args: TicketCopyArgs) -> Result<Staged, Error> {
-    verify::tools::copy(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket copy", Some(&run), || {
+        verify::tools::copy(settings, args)
+    })
 }
 
 /// `onefollowup ticket comment`: stage the batch's evidence comment on an item. The
@@ -1034,7 +1053,10 @@ pub struct TicketCommentArgs {
 /// read or that is its own, empty evidence, or an item less specific than the existing
 /// ticket the fields name: nothing is staged.
 pub fn ticket_comment(settings: &Settings, args: TicketCommentArgs) -> Result<Staged, Error> {
-    verify::tools::comment(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket comment", Some(&run), || {
+        verify::tools::comment(settings, args)
+    })
 }
 
 /// `onefollowup ticket re-estimate`: stage an item's re-estimate.
@@ -1057,7 +1079,10 @@ pub fn ticket_re_estimate(
     settings: &Settings,
     args: TicketReEstimateArgs,
 ) -> Result<Staged, Error> {
-    verify::tools::re_estimate(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket re-estimate", Some(&run), || {
+        verify::tools::re_estimate(settings, args)
+    })
 }
 
 /// `onefollowup ticket relate`: stage an edge of a configured relation.
@@ -1085,7 +1110,10 @@ pub struct TicketRelateArgs {
 /// wrong kinds, or a second edge from one ticket of a many-to-one relation: nothing is
 /// staged.
 pub fn ticket_relate(settings: &Settings, args: TicketRelateArgs) -> Result<Staged, Error> {
-    verify::tools::relate(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("ticket relate", Some(&run), || {
+        verify::tools::relate(settings, args)
+    })
 }
 
 /// The arguments of a verb over one batch.
@@ -1102,7 +1130,8 @@ pub struct BatchArgs {
 ///
 /// A batch not prepared, or a working file that cannot be read or written.
 pub fn check(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
-    verify::check::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("check", Some(&run), || verify::check::run(settings, args))
 }
 
 /// Send the batch's staged writes, with every write an earlier publish of the pass left
@@ -1114,7 +1143,10 @@ pub fn check(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
 /// stands, refused with nothing written; a read-back that cannot tell whether an earlier write
 /// landed, with nothing written; or a journal that could not record every answer.
 pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
-    verify::publish::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("publish", Some(&run), || {
+        verify::publish::run(settings, args)
+    })
 }
 
 /// Close out a published batch.
@@ -1125,7 +1157,8 @@ pub fn publish(settings: &Settings, args: BatchArgs) -> Result<Published, Error>
 /// [`Error::Unresolved`], carrying the settle's answer as the CLI prints it, while a recorded
 /// write is unsent, unconfirmed or refused as a whole call — then nothing was closed out.
 pub fn settle(settings: &Settings, args: BatchArgs) -> Result<Settled, Error> {
-    verify::settle::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("settle", Some(&run), || verify::settle::run(settings, args))
 }
 
 /// `onefollowup comments gather`: gather people's comments to answer.
@@ -1155,7 +1188,10 @@ pub struct CommentsGatherArgs {
 /// A scope naming an item no batch of this host filed, or a batch that filed none; the
 /// store's refusal; or a working file that cannot be read or written.
 pub fn comments_gather(settings: &Settings, args: CommentsGatherArgs) -> Result<Gathered, Error> {
-    comments::gather::run(settings, args)
+    let run = args.batch.clone();
+    usage::labelled("comments gather", run.as_deref(), || {
+        comments::gather::run(settings, args)
+    })
 }
 
 /// `onefollowup comments launches`: the answering dispatches a snapshot launches.
@@ -1176,7 +1212,9 @@ pub fn comments_launches(
     settings: &Settings,
     args: CommentsLaunchesArgs,
 ) -> Result<Launches, Error> {
-    comments::launch::run(settings, args)
+    usage::labelled("comments launches", None, || {
+        comments::launch::run(settings, args)
+    })
 }
 
 /// `onefollowup comments check`: hold a gathering's responses to the rules.
@@ -1196,7 +1234,9 @@ pub fn comments_check(
     settings: &Settings,
     args: CommentsCheckArgs,
 ) -> Result<CommentsChecked, Error> {
-    comments::check::run(settings, args)
+    usage::labelled("comments check", None, || {
+        comments::check::run(settings, args)
+    })
 }
 
 /// `onefollowup comments settle`: settle a snapshot's answers.
@@ -1221,7 +1261,9 @@ pub fn comments_settle(
     settings: &Settings,
     args: CommentsSettleArgs,
 ) -> Result<CommentsSettled, Error> {
-    comments::settle::run(settings, args)
+    usage::labelled("comments settle", None, || {
+        comments::settle::run(settings, args)
+    })
 }
 
 /// `onefollowup comments answer`: gather, launch every batch's answering, and settle.
@@ -1249,7 +1291,9 @@ pub fn comments_answer(
     settings: &Settings,
     args: CommentsAnswerArgs,
 ) -> Result<CommentsAnswered, Error> {
-    comments::answer::run(settings, args)
+    usage::labelled("comments answer", None, || {
+        comments::answer::run(settings, args)
+    })
 }
 
 /// `onefollowup groom prepare`: select a destination's open tickets to verify, and write
@@ -1325,7 +1369,9 @@ pub struct GroomPrepared {
 /// A shard size of 0, the store's refusal, a repository that cannot be fetched, or a batch
 /// that cannot be written.
 pub fn groom_prepare(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared, Error> {
-    crate::groom::prepare::run(settings, args)
+    usage::labelled("groom prepare", None, || {
+        crate::groom::prepare::run(settings, args)
+    })
 }
 
 /// `onefollowup groom check`: hold a grooming batch's verdicts to the rules.
@@ -1365,7 +1411,9 @@ pub struct GroomChecked {
 /// A batch not prepared, a file that cannot be read or written, or [`Error::Unpassed`] — at
 /// exit 2, its answer printed — while any problem stands.
 pub fn groom_check(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Error> {
-    crate::groom::check::run(settings, args)
+    usage::labelled("groom check", None, || {
+        crate::groom::check::run(settings, args)
+    })
 }
 
 /// `onefollowup groom publish`: send what a grooming batch's passing check planned.
@@ -1408,7 +1456,9 @@ pub struct GroomPublished {
 /// refusal of a whole call, or [`Error::Unpublished`] — at exit 1, its answer printed — while a
 /// refused write or a read-back mismatch stands.
 pub fn groom_publish(settings: &Settings, args: GroomPublishArgs) -> Result<GroomPublished, Error> {
-    crate::groom::publish::run(settings, args)
+    usage::labelled("groom publish", None, || {
+        crate::groom::publish::run(settings, args)
+    })
 }
 
 /// The arguments of a verb that takes none.

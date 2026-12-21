@@ -14,3 +14,10 @@ target-dir = "target"
 # (`debug = 2`) stays off the disk. `release` is untouched.
 [profile.dev]
 debug = 1
+
+# The suites ask loopback stand-ins for GitHub, and a usage record of one of those would be a
+# false line in this machine's or this CI job's account of its quota. So nothing cargo starts
+# records unless it says otherwise: a value already in the environment wins, and a journey
+# starting the binary with a cleared environment names its own store.
+[env]
+ONEVCS_USAGE_DISABLE = "1"

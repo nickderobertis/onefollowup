@@ -31,6 +31,7 @@ indexmap.workspace = true
 minijinja.workspace = true
 onetaskgraph-core.workspace = true
 onetaskgraph-plugin-api.workspace = true
+onevcs-usage.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

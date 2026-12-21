@@ -3,7 +3,9 @@
 //! The built binary runs the follow-up loop against the loopback GitHub Projects board
 //! (`e2e/loopback_github.rs`), with `ONEVCS_USAGE_DIR` naming a scratch store and
 //! `ONEVCS_USAGE_LABELS` the labels a launcher hands down: a batch files a ticket, a person
-//! comments on it and the comment pass answers, then `comments answer` runs over the board.
+//! comments on it and the comment pass answers, then `comments answer` runs over the board;
+//! and, under kinds that match duplicates by field, the verifying agent's tools search the
+//! board for what the batch's reads do not yet cover.
 //! For each verb that sends GitHub a request, the store holds exactly one record per request
 //! the board received while it ran — of the same API — each labelled with `onefollowup.verb`,
 //! `onefollowup.run` where the verb handles one run's follow-ups, onetaskgraph's source labels
@@ -100,19 +102,24 @@ const INHERITED: &[(&str, &str)] = &[
 const CONFIG: &str =
     "host_label: build-host-1\ncomments:\n  launch_command: [answer-batch, '{batch}']\n";
 
-/// The run's project issue on the board, its origin naming the drafts project: a copy files the
+/// `run`'s project issue on the board, its origin naming the drafts project: a copy files the
 /// run's ticket under it.
-fn project() -> Item {
-    let mut project = ticket(1, "unused", THIS_HOST, &[RUN], ago(900));
-    project.title = RUN.to_owned();
+fn project_of(run: &str) -> Item {
+    let mut project = ticket(1, "unused", THIS_HOST, &[run], ago(900));
+    project.title = run.to_owned();
     project.body = format!(
         "\n\n<!-- onetaskgraph.metadata\n{}\n-->",
         json!({"onetaskgraph.item_kind": "project"})
     );
     project.host = None;
     project.runs = None;
-    project.origin = Some(format!("drafts:{RUN}"));
+    project.origin = Some(format!("drafts:{run}"));
     project
+}
+
+/// The journey's run's project issue.
+fn project() -> Item {
+    project_of(RUN)
 }
 
 /// Every record the store at `root` holds, in the order written.
@@ -164,8 +171,13 @@ struct Journey {
 
 impl Journey {
     fn new() -> Self {
-        let github = LoopbackGitHub::commenting(board(vec![project()]));
-        let (mut world, state) = comment_boards::world(&github, CONFIG);
+        Self::over(vec![project()], CONFIG)
+    }
+
+    /// A journey whose board holds `items`, configured by `config`.
+    fn over(items: Vec<Item>, config: &str) -> Self {
+        let github = LoopbackGitHub::commenting(board(items));
+        let (mut world, state) = comment_boards::world(&github, config);
         let store = tempfile::tempdir().expect("a usage store");
         let inherited: serde_json::Map<String, Value> = INHERITED
             .iter()
@@ -419,6 +431,161 @@ fn every_request_a_verb_sends_is_recorded_once_under_its_verb_and_run() {
         "",
     );
     assert_eq!(published["confirmed"], 1, "{published}");
+}
+
+/// A host whose kinds find duplicates by exact field values, a client's error the more
+/// specific ticket of its error.
+const TRIAGE: &str = "host_label: build-host-1
+fields:
+  error_code:
+    description: The error's code, as the log prints it.
+  client:
+    description: The client that saw it.
+kinds:
+  - name: root-cause
+    description: One root cause.
+  - name: error
+    description: One error, whoever saw it.
+    duplicates: {same: [error_code]}
+  - name: client-error
+    description: One client's error.
+    duplicates: {same: [error_code, client]}
+relations:
+  - name: of-error
+    from: client-error
+    to: error
+    cardinality: many-to-one
+    decided_by: {match: [error_code]}
+    store: parent
+";
+
+/// An earlier run, whose filed ticket the journey's run reads and comments on.
+const EARLIER: &str = "nightly-2026-11-19";
+const EARLIER_CAUSE: &str = "layout-resets-on-resize";
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "an earlier run's filing, then each agent tool that searches, verb by verb"
+)]
+fn the_agents_tools_record_each_search_they_send_under_their_verb_and_run() {
+    let mut journey = Journey::over(vec![project_of(EARLIER)], TRIAGE);
+    mark(&journey.world, ago(120));
+
+    // An earlier run files its ticket, the board's second issue.
+    let earlier = journey.world.draft(
+        EARLIER,
+        "a layout resets on resize",
+        &["src/layout.rs"],
+        "Reset.\n",
+    );
+    journey
+        .world
+        .ok("earlier", &["prepare", "--batch", EARLIER], "");
+    journey.world.ticket(
+        EARLIER,
+        &Ticket::new(EARLIER_CAUSE, "a layout resets on resize", &[&earlier]),
+    );
+    journey.world.ok(
+        "earlier",
+        &["ticket", "copy", "--batch", EARLIER, EARLIER_CAUSE],
+        "",
+    );
+    journey.world.answer(
+        EARLIER,
+        &[answer(
+            &earlier,
+            "root-cause",
+            "filed",
+            &[EARLIER_CAUSE],
+            "Verified.",
+        )],
+    );
+    journey
+        .world
+        .ok("earlier", &["check", "--batch", EARLIER], "");
+    journey
+        .world
+        .ok("earlier", &["publish", "--batch", EARLIER], "");
+    journey
+        .world
+        .ok("earlier", &["settle", "--batch", EARLIER], "");
+
+    // The journey's run writes a client's error.
+    let draft = journey
+        .world
+        .draft(RUN, TITLE, &["src/layout.rs"], "Lost.\n");
+    journey.verb("prepare", Some(RUN), true, &["prepare", "--batch", RUN], "");
+    let mut written = Ticket::new(SLUG, TITLE, &[&draft]);
+    written.kind = Some("client-error".to_owned());
+    written.fields = vec![
+        ("error_code".to_owned(), "E42".to_owned()),
+        ("client".to_owned(), "acme".to_owned()),
+    ];
+    journey.world.ticket(RUN, &written);
+
+    // Validating asks the board for the error the ticket's `error_code` names.
+    let validated = journey.verb(
+        "ticket validate",
+        Some(RUN),
+        true,
+        &["ticket", "validate", "--batch", RUN, SLUG],
+        "",
+    );
+    assert_eq!(validated["sound"], true, "{validated}");
+    // Copying asks for a ticket of both values: the `client` value no search covered yet.
+    journey.verb(
+        "ticket copy",
+        Some(RUN),
+        true,
+        &["ticket", "copy", "--batch", RUN, SLUG],
+        "",
+    );
+    // Asked again, every value is covered: nothing is sent.
+    journey.verb(
+        "ticket validate",
+        Some(RUN),
+        false,
+        &["ticket", "validate", "--batch", RUN, SLUG],
+        "",
+    );
+    // A search of the board, which finds the earlier run's ticket.
+    let found = journey.verb(
+        "ticket search",
+        Some(RUN),
+        true,
+        &[
+            "ticket",
+            "search",
+            "--batch",
+            RUN,
+            "--ticket",
+            SLUG,
+            "layout resets",
+        ],
+        "",
+    );
+    assert!(found.to_string().contains(ITEM), "{found}");
+    // Evidence naming an `error_code` no search covered asks the board for its ticket.
+    let staged = journey.verb(
+        "ticket comment",
+        Some(RUN),
+        true,
+        &[
+            "ticket",
+            "comment",
+            "--batch",
+            RUN,
+            "--item",
+            ITEM,
+            "--root-cause",
+            EARLIER_CAUSE,
+            "--field",
+            "error_code=E77",
+        ],
+        "The layout reset again after a resize.\n",
+    );
+    assert_eq!(staged["write"]["item"], ITEM, "{staged}");
 }
 
 #[test]

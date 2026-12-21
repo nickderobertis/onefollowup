@@ -33,6 +33,7 @@ mod filing_duplicates;
 mod governed_publish;
 mod graphql_cost;
 mod hook_context;
+mod hooks;
 mod host_governor;
 mod interrupted_publish;
 #[path = "../isolated/mod.rs"]

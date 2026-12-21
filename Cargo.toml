@@ -17,13 +17,18 @@ authors = ["Nick DeRobertis"]
 # crates release in lock step and are not compatible across patches, so the pin is exact.
 # 0.21.0 reads a Linear source that keeps each plan in a single issue (`plans: issue`) and
 # narrows its writes (`write_teams`, `write_items`); 0.18.5 refused a whole configuration file
-# naming any of them, even on a source no follow-up is filed into.
+# naming any of them, even on a source no follow-up is filed into. It also records every
+# GitHub request the GitHub Projects source sends into the local usage store `onevcs-usage`
+# keeps.
 onetaskgraph-core = { version = "=0.21.0", features = ["github-projects", "linear"] }
 # The contract crate, for the status vocabulary a status role maps to.
 onetaskgraph-plugin-api = "=0.21.0"
 # The e2e loopback GitHub names the documents it answers by the GitHub Projects plugin's own
 # constants: the release onetaskgraph-core's `github-projects` feature already resolves.
 onetaskgraph-github-projects = "=0.21.0"
+# The labels each verb's GitHub requests are recorded under: the onevcs-usage release
+# onetaskgraph-core records through, so both read one label context.
+onevcs-usage = "=0.1.1"
 # The request gate onetaskgraph's engine asks is an `async_trait`.
 async-trait = "0.1.92"
 clap = { version = "4.6.6", features = ["derive"] }

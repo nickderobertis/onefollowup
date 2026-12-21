@@ -1347,6 +1347,7 @@ dependencies = [
  "onetaskgraph-core",
  "onetaskgraph-github-projects",
  "onetaskgraph-plugin-api",
+ "onevcs-usage",
  "regex",
  "schemars",
  "serde",

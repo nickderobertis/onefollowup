@@ -71,6 +71,7 @@ pub fn name_of(document: &str) -> String {
         ("UPDATE_FIELD_TOKEN", documents::UPDATE_FIELD_TOKEN),
         ("CLEAR_FIELD_TOKEN", documents::CLEAR_FIELD_TOKEN),
         ("PROJECT_VISIBILITY", documents::PROJECT_VISIBILITY),
+        ("ISSUES_BY_REFERENCE", documents::ISSUES_BY_REFERENCE),
     ] {
         if document == known {
             return name.to_owned();

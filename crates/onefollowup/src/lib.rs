@@ -30,3 +30,4 @@ pub use config::{Config, Inputs, Settings};
 pub use error::Error;
 
 mod domain;
+mod usage;

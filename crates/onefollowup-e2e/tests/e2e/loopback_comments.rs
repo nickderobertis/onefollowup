@@ -10,6 +10,8 @@
 //!   GitHub's filter does, and `no:host` the items whose field is empty. The filter reads the
 //!   field **index**, which can lag a person's edit ([`Item::indexed_host`]): until it catches
 //!   up, the filter still answers the Host the item held before.
+//! - **`OPEN_ITEMS`**, the board's `items(query:"is:open")`: every open item, as grooming lists
+//!   a destination's open tickets.
 //! - **`SEARCH_ISSUES`**, the board-scoped issue search with an `updated:>=` qualifier, newest
 //!   first, over every state unless `is:open` narrows it.
 //! - **`ISSUE_COMMENTS`**, **`ISSUE_DETAIL`**, **`ISSUE_DETAILS`** and **`ISSUE`**: an issue by
@@ -17,6 +19,9 @@
 //! - **`WRITE_TASKS`**: an update-many's issue bodies and titles and its text field writes, and
 //!   **`ADD_COMMENT`** / **`ADD_COMMENTS`**: the answering agent's replies, as the token's
 //!   account. Each write moves the issue's `updatedAt` to the instant GitHub answers at.
+//! - **`CREATE_ISSUE`** of an issue off the board, then **`addProjectV2ItemById`** adding it:
+//!   how a drafts board's project and draft are created; and **`addSubIssue`**, filing the draft
+//!   under its project.
 //!
 //! An item's fields are its own: a person may have edited one so it differs from the record in
 //! the body's metadata slot ([`Item::host`], [`Item::runs`]), or a projection may have shortened
@@ -157,6 +162,8 @@ pub struct Ledger {
     pub items: Vec<Item>,
     pub writes: Vec<Write>,
     added: u64,
+    /// Each issue created off the board and not yet added to it.
+    off_board: Vec<String>,
 }
 
 const HOST_FIELD: &str = "F_host";
@@ -227,6 +234,7 @@ impl Ledger {
             items: Vec::new(),
             writes: Vec::new(),
             added: 0,
+            off_board: Vec::new(),
         }
     }
 
@@ -578,11 +586,16 @@ impl Ledger {
             Some(format!("R_{}", self.repository).as_str()),
             "an issue created in another repository: {input}"
         );
-        assert_eq!(
-            input["projectV2Ids"],
-            json!([self.project_id()]),
-            "an issue created off the board: {input}"
-        );
+        // An issue created off the board is added to it next, as onetaskgraph creates a
+        // project, or a task under none; every other issue is created on it.
+        let off_board = input["projectV2Ids"].is_null();
+        if !off_board {
+            assert_eq!(
+                input["projectV2Ids"],
+                json!([self.project_id()]),
+                "an issue created off the board: {input}"
+            );
+        }
         let number = self.items.iter().map(|item| item.number).max().unwrap_or(0) + 1;
         let item = Item {
             id: format!("I_{number}"),
@@ -610,6 +623,9 @@ impl Ledger {
             "number": number,
             "url": format!("https://github.com/{}/issues/{number}", self.repository),
         }});
+        if off_board {
+            self.off_board.push(item.id.clone());
+        }
         self.items.push(item);
         answer
     }
@@ -688,6 +704,26 @@ impl Ledger {
                     .as_array()
                     .map_or(0, Vec::len) as u64;
                 json!({"fieldItems": answer})
+            }
+            // What a listing of every open ticket reads: the board's open items, `is:open`.
+            "OPEN_ITEMS" => {
+                let filter = variables["filter"].as_str().unwrap_or_default();
+                assert_eq!(
+                    filter, "is:open",
+                    "the loopback board filters open items alone"
+                );
+                searches.push(filter.to_owned());
+                let items: Vec<Value> = self
+                    .items
+                    .iter()
+                    .filter(|item| item.open)
+                    .map(|item| self.board_item(item))
+                    .collect();
+                let answer = board(self, items);
+                rows = answer["projectV2"]["items"]["nodes"]
+                    .as_array()
+                    .map_or(0, Vec::len) as u64;
+                json!({"openItems": answer})
             }
             // What a create reads first: the board's fields and the repository's node id.
             "CREATION_CONTEXT" => {
@@ -1046,6 +1082,40 @@ impl Ledger {
             }
             _ if received.adds_comment() => {
                 json!({"addComment": self.add_comment(&variables["input"], now)})
+            }
+            // An issue filed under its parent, as a draft is filed under its run's project.
+            _ if received.document.contains("addSubIssue(") => {
+                let input = &variables["input"];
+                let parent = input["issueId"].as_str().unwrap_or_default().to_owned();
+                assert!(
+                    self.find(&parent).is_some(),
+                    "a parent the board holds: {input}"
+                );
+                let child = input["subIssueId"].as_str().unwrap_or_default();
+                let item = self
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == child)
+                    .unwrap_or_else(|| panic!("a sub-issue the board holds: {input}"));
+                item.parent = Some(parent.clone());
+                item.updated_at = now;
+                json!({"addSubIssue": {"issue": {"id": parent}, "subIssue": {"id": child}}})
+            }
+            // An issue created off the board, added to it.
+            _ if received.document.contains("addProjectV2ItemById(") => {
+                let input = &variables["input"];
+                assert_eq!(input["projectId"], json!(self.project_id()), "{input}");
+                let id = input["contentId"].as_str().unwrap_or_default();
+                let at = self
+                    .off_board
+                    .iter()
+                    .position(|one| one == id)
+                    .unwrap_or_else(|| panic!("an issue created off the board: {input}"));
+                self.off_board.remove(at);
+                let item = self
+                    .find(input["contentId"].as_str().unwrap_or_default())
+                    .unwrap_or_else(|| panic!("an issue the board created: {input}"));
+                json!({"addProjectV2ItemById": {"item": {"id": self.board_item(item)["id"]}}})
             }
             other => panic!(
                 "the loopback comment board answers no {other} (variables {variables}); grow loopback_comments.rs"

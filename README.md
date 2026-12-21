@@ -880,6 +880,17 @@ println!("{}", shown.config.destination);
 Settings can also be given directly: `Settings::new(config)` holds a `Config` to the same
 rules a file is held to.
 
+### GitHub usage records
+
+Every request a verb sends to a GitHub Projects destination is recorded by onetaskgraph into
+the local usage store onevcs reads (`ONEVCS_USAGE_DIR`, else `$ONEVCS_HOME/usage`, else
+`~/.onevcs/usage`; `ONEVCS_USAGE_DISABLE=1` records nothing). Each record carries
+`onefollowup.verb`, the verb as the command line spells it (`prepare`, `comments answer`), and,
+for a verb over one batch, `onefollowup.run`, the batch id; beside onetaskgraph's
+`onetaskgraph.source` and `onetaskgraph.verb` and the labels inherited through
+`ONEVCS_USAGE_LABELS`. A verb another verb runs, as `comments answer` gathers, is recorded
+under the verb that was run. Recording sends no request and never fails a verb.
+
 ## Configuration
 
 Every setting is resolved from, first to last, the first layer that states it winning:

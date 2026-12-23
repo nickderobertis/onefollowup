@@ -69,7 +69,9 @@ evidence rather than a second item.
   never clone. A repository with no checkout available cannot be verified.
 - **The tickets.** Write each ticket as a Markdown file under {{ tickets_at }}, named
   `<root-cause>.md`, where `<root-cause>` is a kebab-case slug naming the invariant rather
-  than a file.
+  than a file. A ticket shows an image by referencing a file beside it as
+  `![<alt>](./<name>.png)`; an image a draft carries is beside the draft's file, under
+  `<draft file>.assets/`, to copy next to the ticket that shows it.
 - **The destination.** `{{ destination }}` is where verified tickets go, unless a kind names
   another. Never list a destination whole: ask it one narrowing question at a time with
   `onefollowup ticket search`, naming the ticket the question is for. Read one item's state

@@ -16,7 +16,8 @@
 //!   first, over every state unless `is:open` narrows it.
 //! - **`ISSUE_COMMENTS`**, **`ISSUE_DETAIL`**, **`ISSUE_DETAILS`** and **`ISSUE`**: an issue by
 //!   its node id, with its comments, oldest first, where the document asks for them.
-//! - **`WRITE_TASKS`**: an update-many's issue bodies and titles and its text field writes, and
+//! - **`WRITE_TASKS`**: an update-many's issue bodies, titles and states (`stateInput`: a
+//!   status write closing or reopening the issue) and its field writes, and
 //!   **`ADD_COMMENT`** / **`ADD_COMMENTS`**: the answering agent's replies, as the token's
 //!   account. Each write moves the issue's `updatedAt` to the instant GitHub answers at.
 //! - **`CREATE_ISSUE`** of an issue off the board, then **`addProjectV2ItemById`** adding it:
@@ -101,6 +102,16 @@ impl Item {
             Some(indexed) => indexed.as_deref(),
             None => self.host.as_deref(),
         }
+    }
+}
+
+/// The reason a closed issue reads as closed for: `NOT_PLANNED` at the Cancelled option, as
+/// onetaskgraph closes a cancelled one, else `COMPLETED`; `null` while it is open.
+fn reason(item: &Item) -> Value {
+    match (item.open, item.status.as_str()) {
+        (true, _) => Value::Null,
+        (false, "Cancelled") => json!("NOT_PLANNED"),
+        (false, _) => json!("COMPLETED"),
     }
 }
 
@@ -335,7 +346,7 @@ impl Ledger {
             "createdAt": "2026-10-01T00:00:00Z",
             "updatedAt": spelled(&item.updated_at),
             "state": if item.open { "OPEN" } else { "CLOSED" },
-            "stateReason": if item.open { Value::Null } else { json!("COMPLETED") },
+            "stateReason": reason(item),
             "repository": {"nameWithOwner": self.repository},
             "parent": item.parent.as_ref().map(|id| json!({"id": id})),
             "subIssuesSummary": {"total": self.items.iter().filter(|one| one.parent.as_ref() == Some(&item.id)).count()},
@@ -630,15 +641,20 @@ impl Ledger {
         answer
     }
 
-    /// Rewrite the title and body one `UpdateIssueInput` gives.
+    /// Rewrite the title, body and state one `UpdateIssueInput` gives: its `stateInput` closes
+    /// the issue (the reason its Status option then reads, [`reason`]) or reopens it.
     fn update_issue(&mut self, input: &Value, now: DateTime<Utc>) -> String {
         assert!(
             input["state"].is_null() && input["labelIds"].is_null(),
-            "a comment pass updates an issue's title and body alone: {input}"
+            "a pass updates an issue's title, body and `stateInput` alone: {input}"
         );
         let id = input["id"].as_str().unwrap_or_default().to_owned();
         let mut written = Vec::new();
         let item = self.item_mut(&id);
+        if let Some(state) = input["stateInput"]["value"].as_str() {
+            item.open = state == "OPEN";
+            written.push(("state", state.to_owned()));
+        }
         for key in ["title", "body"] {
             if let Some(text) = input[key].as_str() {
                 if key == "title" {

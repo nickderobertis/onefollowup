@@ -346,18 +346,42 @@ fn settle_refuses_to_close_out_a_batch_while_its_writes_are_unsent_and_a_publish
     whole(&world);
 }
 
-#[test]
-fn a_delivered_copy_settles_after_its_slugs_saved_identity_changed_since_its_receipt() {
+/// Publish the staged batch whole; when `unconfirmed`, take each copy receipt's version
+/// confirmation away, keeping the saved ticket identity it names; then move each new ticket's
+/// live saved identity in the batch state to another drafts-source item, and settle. Answers
+/// the settle's document.
+fn settled_after_a_resave(unconfirmed: bool) -> Value {
     let mut world = staged();
     let published = world.ok("publish", &["publish", "--batch", BATCH], "");
     whole(&world);
-    let receipts = world.receipts(BATCH).len();
     let created: Vec<Value> = world
         .receipts(BATCH)
         .into_iter()
         .filter(|receipt| receipt["command"] == "copy" && receipt["outcome"]["action"] == "created")
         .collect();
     assert_eq!(created.len(), NEW.len(), "{published}");
+    for receipt in &created {
+        assert!(
+            receipt["outcome"]["result"]["version"].is_string(),
+            "the copy's answer confirms its version: {receipt}"
+        );
+    }
+
+    let journal = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    if unconfirmed {
+        let lines: Vec<String> = world
+            .receipts(BATCH)
+            .into_iter()
+            .map(|mut receipt| {
+                if receipt["command"] == "copy" {
+                    receipt["outcome"]["result"]["version"] = Value::Null;
+                }
+                serde_json::to_string(&receipt).expect("JSON")
+            })
+            .collect();
+        std::fs::write(&journal, lines.join("\n") + "\n").expect("the journal is written");
+    }
+    let receipts = std::fs::read_to_string(&journal).expect("the journal");
 
     // After the original copy receipts were written, each slug's live saved identity in the
     // batch state moves to another drafts-source item.
@@ -387,9 +411,32 @@ fn a_delivered_copy_settles_after_its_slugs_saved_identity_changed_since_its_rec
     assert!(settled.get("pending").is_none(), "{settled}");
     assert!(world.root.join("settled.log").is_file(), "the hook ran");
     assert_eq!(
-        world.receipts(BATCH).len(),
+        std::fs::read_to_string(&journal).expect("the journal"),
         receipts,
         "nothing was published again"
     );
     whole(&world);
+    settled
+}
+
+#[test]
+fn a_delivered_copy_settles_after_its_slugs_saved_identity_changed_since_its_receipt() {
+    let settled = settled_after_a_resave(false);
+    assert_eq!(
+        settled["read_back"], 0,
+        "each receipt confirmed its copy: {settled}"
+    );
+}
+
+#[test]
+fn a_delivered_copy_its_receipt_left_unconfirmed_is_read_back_after_its_saved_identity_changed() {
+    let settled = settled_after_a_resave(true);
+    assert_eq!(
+        settled["read_back"], 2,
+        "both copies were read back: {settled}"
+    );
+    assert_eq!(
+        settled["confirmed"], 2,
+        "the read-back found both copies delivered: {settled}"
+    );
 }

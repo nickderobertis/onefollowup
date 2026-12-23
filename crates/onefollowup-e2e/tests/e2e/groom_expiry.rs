@@ -17,6 +17,11 @@ fn a_batch_of_only_expiries_is_written_checked_and_published_once() {
 }
 
 #[test]
+fn an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish() {
+    expiry::an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish(&Binary);
+}
+
+#[test]
 fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record() {
     expiry::unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record(
         &Binary,

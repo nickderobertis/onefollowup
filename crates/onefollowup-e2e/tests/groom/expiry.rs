@@ -435,6 +435,128 @@ pub fn a_batch_of_only_expiries_is_written_checked_and_published_once(runner: &d
     );
 }
 
+/// `id`'s entry in the plan list `list`.
+fn planned<'a>(plan: &'a Value, list: &str, id: &str) -> &'a Value {
+    plan[list]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|one| one["ticket"] == World::qualified(id))
+        .unwrap_or_else(|| panic!("{id} is in `{list}`: {plan:#}"))
+}
+
+pub fn an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish(runner: &dyn Runner) {
+    let (world, _) = world_of(
+        KEYED,
+        &[
+            Filed::new("stale-a"),
+            Filed::new("stale-b"),
+            Filed {
+                status: "todo",
+                ..Filed::new("stale-todo")
+            },
+            Filed {
+                status: "in-progress",
+                ..Filed::new("stale-in-progress")
+            },
+            Filed {
+                evidence_at: Some(days(2)),
+                ..Filed::new("current-one")
+            },
+        ],
+    );
+    let prepared = world.json(runner, 0, &["groom", "prepare"]);
+    assert_eq!(prepared["expiring"], 4, "{prepared:#}");
+    let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+    let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(checked["problems"], json!([]), "{checked:#}");
+    let path = world.batch(&batch).join("plan.json");
+    let saved = std::fs::read_to_string(&path).expect("plan.json");
+    let checked_plan: Value = serde_json::from_str(&saved).expect("JSON");
+
+    // A plan expiring what prepare left for a person, or what it never found expiring.
+    let expiring = |id: &str, as_id: &str| {
+        let mut plan = checked_plan.clone();
+        let mut entry = planned(&checked_plan["plan"], "kept", id).clone();
+        entry["ticket"] = json!(World::qualified(as_id));
+        entry["left_for_person"] = Value::Null;
+        plan["plan"]["expired"]
+            .as_array_mut()
+            .expect("expired")
+            .push(entry);
+        serde_json::to_string_pretty(&plan).expect("JSON")
+    };
+    for (case, id, as_id, rule) in [
+        (
+            "a plan expiring a Todo ticket",
+            "stale-todo",
+            "stale-todo",
+            "todo-close-below-bar",
+        ),
+        (
+            "a plan expiring a claimed ticket",
+            "stale-in-progress",
+            "stale-in-progress",
+            "claimed-closed",
+        ),
+        (
+            "a plan expiring a ticket the batch never found expiring",
+            "stale-todo",
+            "current-one",
+            "plan-record",
+        ),
+    ] {
+        let plan = expiring(id, as_id);
+        std::fs::write(&path, &plan).expect("the plan edited");
+        let printed = world.json(runner, 2, &["groom", "check", "--batch", &batch]);
+        assert!(
+            printed["problems"]
+                .as_array()
+                .expect("problems")
+                .iter()
+                .any(|one| one["rule"] == rule
+                    && one["ticket"] == World::qualified(as_id)
+                    && one["detail"]
+                        .as_str()
+                        .is_some_and(|why| why.contains("expires"))),
+            "{case}: check names `{rule}`: {printed:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("plan.json"),
+            plan,
+            "{case}: nothing is written over the plan"
+        );
+        std::fs::write(&path, &saved).expect("the plan corrected");
+    }
+    let rechecked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(rechecked["problems"], json!([]), "{rechecked:#}");
+
+    // Moved to Todo and to a claimed status after check: publish's status read leaves both.
+    world.move_to("stale-a", "todo");
+    world.move_to("stale-b", "in-progress");
+    let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    let report = report(&published);
+    for (id, status, why) in [
+        ("stale-a", "todo", "which grooming never expires"),
+        ("stale-b", "in-progress", "claimed"),
+    ] {
+        assert_eq!(world.status(id), status, "{id} stays where it was moved");
+        assert_eq!(
+            held(&world, id, &expiry_key()),
+            None,
+            "{id}: no expiry record"
+        );
+        let outcome = outcome_of(&report, id);
+        assert_eq!(outcome["outcome"], "left-for-person", "{id}: {outcome}");
+        assert!(
+            outcome["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains(why)),
+            "{id}: {outcome}"
+        );
+    }
+}
+
 /// `tickets` with every evidence and expiry record removed: a board holding no evidence
 /// record, as grooming found every board before expiry.
 fn without_records(tickets: &[Filed]) -> Vec<Filed> {
@@ -476,6 +598,20 @@ pub fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_
         })),
         ..Filed::new("person-reopened")
     });
+    // Reopened by a person and selected, so the batch writes its groom record: the mark rides
+    // that same entry.
+    placed.push(Filed {
+        groomed_at: None,
+        comments: vec![days(3)],
+        expiry: Some(json!({
+            "schema_version": 1,
+            "expired_at": days(20),
+            "latest_evidence_at": days(60),
+            "by": "plan-store-sweep",
+            "reopened_at": null,
+        })),
+        ..Filed::new("person-reopened-verified")
+    });
     let (world, _) = world_of("{}\n", &placed);
     let (bare, _) = world_of("{}\n", &without_records(&placed));
 
@@ -504,7 +640,7 @@ pub fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_
 
     for one in &placed {
         assert_ne!(world.status(one.id), "cancelled", "{} stays open", one.id);
-        if one.id != "person-reopened" {
+        if !one.id.starts_with("person-reopened") {
             assert_eq!(
                 held(&world, one.id, &expiry_key()),
                 one.expiry,
@@ -538,6 +674,15 @@ pub fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_
         "{marked}"
     );
     assert_eq!(marked["by"], "plan-store-sweep", "{marked}");
+    let verified =
+        held(&world, "person-reopened-verified", &expiry_key()).expect("the expiry record");
+    assert_eq!(verified["reopened_at"], marked["reopened_at"], "{verified}");
+    // Published again, nothing is marked twice.
+    let resent = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert!(
+        calls(&resent).iter().all(|(op, _)| op != "update-many"),
+        "a publish re-run writes nothing: {resent:#}"
+    );
 
     // A keyed pass now: the rewritten evidence record keeps `evidence-5-days` open.
     std::fs::write(world.root.join("onefollowup.yaml"), KEYED).expect("the configuration");

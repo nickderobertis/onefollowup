@@ -560,19 +560,26 @@ const KEYED: &str = "host_label: build-host-1\ngroom: {expire_after_days: 30}\n"
 
 /// Expire `id` as grooming does: closed at `cancelled`, an expiry record by its batch.
 fn expire(world: &World, id: &str) {
+    close(
+        world,
+        id,
+        "cancelled",
+        expiry("groom-20261222T000000000Z", None),
+    );
+}
+
+/// Close `id` at `status`, writing `record` as its expiry record.
+fn close(world: &World, id: &str, status: &str, record: Value) {
     store(world)
         .update_task(
             &format!("followups:{id}"),
             &TaskChange {
-                status: Some("cancelled".to_owned()),
-                metadata: BTreeMap::from([(
-                    "orchestrator.expiry".to_owned(),
-                    expiry("groom-20261222T000000000Z", None),
-                )]),
+                status: Some(status.to_owned()),
+                metadata: BTreeMap::from([("orchestrator.expiry".to_owned(), record)]),
                 ..TaskChange::default()
             },
         )
-        .expect("expired");
+        .expect("closed");
 }
 
 fn near(id: &'static str, days: f64) -> Target {
@@ -588,12 +595,48 @@ fn near(id: &'static str, days: f64) -> Target {
 
 #[test]
 fn a_target_grooming_expires_after_prepare_is_reopened_after_the_comments() {
-    let mut world = staged(KEYED, &[near("near", 29.5), near("overdue", 40.0)]);
+    let mut world = staged(
+        KEYED,
+        &[
+            near("near", 29.5),
+            near("overdue", 40.0),
+            near("unreadable", 35.0),
+            near("fixed", 35.0),
+        ],
+    );
     expire(&world, "near");
     expire(&world, "overdue");
+    // Closed meanwhile with an expiry record this does not read, and fixed meanwhile.
+    let unreadable = json!({"schema_version": 9});
+    close(&world, "unreadable", "cancelled", unreadable.clone());
+    let fixed = expiry(GROOMED, None);
+    close(&world, "fixed", "done", fixed.clone());
     let published = world.ok("publish", &["publish", "--batch", BATCH], "");
     reopened(&world, "near");
     reopened(&world, "overdue");
+    unchanged(&world, "unreadable", "cancelled", &unreadable);
+    unchanged(&world, "fixed", "done", &fixed);
+    assert_eq!(
+        reopens(&world),
+        [
+            (
+                "followups:near".to_owned(),
+                "written".to_owned(),
+                String::new()
+            ),
+            (
+                "followups:overdue".to_owned(),
+                "written".to_owned(),
+                String::new()
+            ),
+            (
+                "followups:unreadable".to_owned(),
+                "left".to_owned(),
+                "expiry-record-unreadable".to_owned()
+            ),
+        ],
+        "the unreadable record is receipted with why; the fixed ticket is no reopen: {published:#}"
+    );
     let read = calls(&published)
         .into_iter()
         .skip_while(|(op, _)| op != "comment-add-many")

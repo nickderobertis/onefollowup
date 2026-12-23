@@ -194,6 +194,11 @@ mod expiry {
     }
 
     #[test]
+    fn an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish() {
+        expiry::an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish(&InProcess);
+    }
+
+    #[test]
     fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record() {
         expiry::unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record(
             &InProcess,

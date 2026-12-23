@@ -500,7 +500,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "groom prepare",
             json(to_value(GroomPrepared {
-                schema_version: 2,
+                schema_version: 3,
                 batch: GROOM.to_owned(),
                 destination: "followups".to_owned(),
                 selected: 2,
@@ -508,6 +508,8 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 protected: 1,
                 candidates: 0,
                 fix_checks: Vec::new(),
+                expiring: 0,
+                expiry_unread: Vec::new(),
                 sources: [("followups", 49, 0, 2), ("accepted", 4, 3, 0)]
                     .into_iter()
                     .map(|(source, open, not_filed, selected)| SourceCount {
@@ -576,6 +578,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                     unresolved: Vec::new(),
                     reopened: Vec::new(),
                     edges: Vec::new(),
+                    expired: Vec::new(),
                 },
             })),
         ),

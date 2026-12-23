@@ -11,6 +11,17 @@
 //! board only tickets holding a follow-up record are groomed; each shard is one board's, and each
 //! board group gets a snapshot of its own (see [`crate::boards`]).
 //!
+//! **Expiry** (`groom.expire_after_days`) adds no store operation. A filed ticket holding a
+//! readable evidence record expires when its latest evidence is older than the period: a ticket
+//! whose `groom` record the window covers (its `verified_at` less the overlap at or after the
+//! window start) is decided from that record and the pass's comment listing, which holds every
+//! comment since; any other is selected anyway (its record absent, unreadable or older than
+//! `max_age_days`), so it is decided from its whole comment list in the batched read — which a
+//! dry run does not make, so it plans no such ticket's expiry and names it for the written pass.
+//! An expiring ticket goes to no agent and is in no snapshot. Every ticket a written batch
+//! verifies carries its latest evidence as the evidence record its `groom` record's write
+//! carries — with the key set, or where it already holds one.
+//!
 //! **The comment window is derived on every pass, never stored**: it opens at the earliest
 //! `verified_at` among the open tickets' records, less `groom.comment_overlap_seconds`, floored
 //! at `now - groom.max_age_days - overlap`, since an older record selects its ticket anyway. So
@@ -29,11 +40,16 @@ use crate::api::{GroomPrepareArgs, GroomPrepared, GroomShard};
 use crate::boards::{Boards, source_of};
 use crate::config::{DecidedBy, RelationStore, Settings};
 use crate::error::Error;
+use crate::formats::expiry::{
+    EvidenceRecord, ExpiryRecord, Reckoned, evidence_key, expiry_key, follow_up_verified_at,
+    latest_evidence,
+};
 use crate::formats::groom::{
-    BATCH_SCHEMA_VERSION, FIX_CHECK_SCHEMA_VERSION, FetchedRepository, FixCheckRecord,
-    FixCheckRequest, FixOutcome, GroomBatch, GroomBoard, GroomRecord, GroomSnapshot, HeldEdge,
-    HeldStatus, OverlapComment, Protection, ReopenCandidate, SelectedTicket, Shard, SnapshotTicket,
-    SourceCount, content_digest, is_repository, record_key, render,
+    BATCH_SCHEMA_VERSION, ExpiringTicket, FIX_CHECK_SCHEMA_VERSION, FetchedRepository,
+    FixCheckRecord, FixCheckRequest, FixOutcome, GroomBatch, GroomBoard, GroomRecord,
+    GroomSnapshot, HeldEdge, HeldStatus, OpenExpired, OverlapComment, Protection, ReopenCandidate,
+    SelectedTicket, Shard, SnapshotTicket, SourceCount, content_digest, is_repository, record_key,
+    render,
 };
 use crate::formats::markers;
 use crate::store::{ListedComment, Narrowing, Store, StoreComment, StoreItem};
@@ -59,6 +75,59 @@ fn grooming_marker(namespace: &str) -> Regex {
         regex::escape(namespace)
     ))
     .unwrap_or_else(|_| unreachable!("an escaped namespace makes a valid pattern"))
+}
+
+/// The latest evidence of `item`, listed open at `now`, by its own facts and `comments` — each
+/// a body and its last change. An open ticket whose expiry record names no reopen was reopened
+/// by a person: this pass marks it reopened `now` ([`OpenExpired`]), which is its evidence.
+fn latest_of<'a>(
+    groom: &Groom<'_>,
+    item: &StoreItem,
+    now: &DateTime<Utc>,
+    comments: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Option<DateTime<Utc>> {
+    let namespace = &groom.config.namespace;
+    let expiry = item
+        .metadata
+        .get(&expiry_key(namespace))
+        .and_then(|value| ExpiryRecord::from_value(value).ok());
+    let reopened = expiry.as_ref().map(|record| {
+        record
+            .reopened_at
+            .clone()
+            .unwrap_or_else(|| crate::formats::expiry::stamp(now))
+    });
+    latest_evidence(
+        Reckoned {
+            created_at: item.created_at.as_deref(),
+            verified_at: follow_up_verified_at(&item.metadata, namespace),
+            reopened_at: reopened.as_deref(),
+        },
+        comments,
+        namespace,
+    )
+}
+
+/// The ticket `item` as a batch expires it, its latest evidence `latest`.
+fn expiring(
+    groom: &Groom<'_>,
+    item: &StoreItem,
+    latest: &DateTime<Utc>,
+    decided_from: &str,
+) -> ExpiringTicket {
+    ExpiringTicket {
+        ticket: item.id.clone(),
+        title: item.title.clone(),
+        url: item.url.clone(),
+        status: HeldStatus {
+            category: item.status.category.clone(),
+            name: item.status.name.clone(),
+        },
+        protection: groom.protection_on(source_of(&item.id), &item.status.category),
+        version: item.version.clone(),
+        latest_evidence_at: stamp(latest),
+        decided_from: decided_from.to_owned(),
+    }
 }
 
 /// One open ticket as prepare reads it.
@@ -286,6 +355,58 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         }
     }
 
+    // Expiry, decided where the window covers a ticket's record; any other ticket holding an
+    // evidence record is selected, and decided from the batched read's whole comment list.
+    let expire = config
+        .groom
+        .expire_after_days
+        .map(|days| Duration::days(i64::try_from(days).unwrap_or(i64::MAX / 100_000_000)));
+    let evidence = evidence_key(&config.namespace);
+    let filed = groom.follow_up_key();
+    let mut expiries: Vec<ExpiringTicket> = Vec::new();
+    let mut deferred: Vec<String> = Vec::new();
+    let mut uncovered: Vec<usize> = Vec::new();
+    if let Some(after) = expire {
+        let due = verified_at - after;
+        for (at, item) in items.iter().enumerate() {
+            if !item.metadata.contains_key(&filed) {
+                continue;
+            }
+            let Some(held) = item
+                .metadata
+                .get(&evidence)
+                .and_then(|value| EvidenceRecord::from_value(value).ok())
+            else {
+                continue;
+            };
+            let covered = records[at]
+                .as_ref()
+                .and_then(|record| record.as_ref().ok())
+                .and_then(|record| instant(&record.verified_at))
+                .is_some_and(|recorded| recorded - overlap >= start);
+            if covered {
+                let listed = activity
+                    .get(item.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|comment| (comment.body.as_str(), Some(comment.updated_at.as_str())));
+                let latest = latest_of(&groom, item, &verified_at, listed).max(held.at());
+                if let Some(latest) = latest.filter(|latest| *latest < due) {
+                    expiries.push(expiring(
+                        &groom,
+                        item,
+                        &latest,
+                        "its evidence record and the comments made or edited since its groom record",
+                    ));
+                }
+            } else if args.dry_run {
+                deferred.push(item.id.clone());
+            } else {
+                uncovered.push(at);
+            }
+        }
+    }
+
     let named: BTreeSet<&str> = items
         .iter()
         .flat_map(|item| item.repositories.iter().map(String::as_str))
@@ -403,6 +524,40 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         };
         candidates.push((candidate(&groom, &boards, id, one.item)?, reason.clone()));
     }
+    // Each uncovered ticket holding an evidence record, decided from its whole comment list.
+    if let Some(after) = expire {
+        let due = verified_at - after;
+        for at in uncovered {
+            let item = &items[at];
+            let Some(read) = comments.get(&item.id) else {
+                continue;
+            };
+            let whole = read
+                .iter()
+                .map(|comment| (comment.body.as_str(), comment.last_changed.as_deref()));
+            if let Some(latest) =
+                latest_of(&groom, item, &verified_at, whole).filter(|latest| *latest < due)
+            {
+                expiries.push(expiring(&groom, item, &latest, "its whole comment list"));
+            }
+        }
+    }
+    let expired_ids: BTreeSet<String> = expiries.iter().map(|one| one.ticket.clone()).collect();
+    // A listed open ticket whose expiry record names no reopen is marked reopened now.
+    let expiry = expiry_key(&config.namespace);
+    let open_expired: Vec<OpenExpired> = items
+        .iter()
+        .filter(|item| !expired_ids.contains(&item.id))
+        .filter_map(|item| {
+            let record = ExpiryRecord::from_value(item.metadata.get(&expiry)?).ok()?;
+            record.reopened_at.is_none().then(|| OpenExpired {
+                ticket: item.id.clone(),
+                version: item.version.clone(),
+                record: record.reopened(&verified_at),
+            })
+        })
+        .collect();
+
     // A candidate's repositories are fetched too, so its verdict's commit can be verified.
     for (item, _) in &candidates {
         for repository in item.repositories.iter().filter(|one| is_repository(one)) {
@@ -426,9 +581,11 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         }
     }
 
-    // Each selected ticket and candidate, with its reasons and kind.
+    // Each selected ticket and candidate, with its reasons and kind; an expiring ticket goes to
+    // no agent.
     let mut selected: Vec<Chosen<'_>> = chosen
         .iter()
+        .filter(|at| !expired_ids.contains(&items[**at].id))
         .map(|at| Chosen {
             item: &items[*at],
             reasons: why[*at].clone(),
@@ -543,7 +700,7 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         })
         .count();
 
-    if !args.dry_run && !selected.is_empty() {
+    if !args.dry_run && (!selected.is_empty() || !expiries.is_empty()) {
         let sharded: Vec<String> = shards.iter().flat_map(|one| one.tickets.clone()).collect();
         let edges = edges(&groom, &store, &kinds, &selected, &sharded)?;
         let listed_boards: Vec<GroomBoard> = boards
@@ -572,6 +729,9 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             answers: &answers,
             decided: &decided,
             edges: &edges,
+            expiring: &expiries,
+            open_expired: &open_expired,
+            evidence: expire.is_some().then_some(evidence.as_str()),
         };
         written.write(&shards)?;
     }
@@ -595,6 +755,8 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
             })
             .collect(),
         fix_checks: planned_checks,
+        expiring: expiries.len(),
+        expiry_unread: deferred,
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
     })
@@ -715,6 +877,11 @@ struct Written<'a> {
     answers: &'a BTreeMap<String, FixCheckRecord>,
     decided: &'a BTreeSet<String>,
     edges: &'a BTreeMap<String, Vec<HeldEdge>>,
+    expiring: &'a [ExpiringTicket],
+    open_expired: &'a [OpenExpired],
+    /// The evidence record's key under `groom.expire_after_days`, else `None`: every verified
+    /// ticket's write carries one then, and otherwise only one already holding one.
+    evidence: Option<&'a str>,
 }
 
 /// The declared fields of `item`'s follow-up record, each as text.
@@ -770,7 +937,9 @@ impl Written<'_> {
                     .iter()
                     .zip(self.kinds)
                     .filter(|(item, _)| {
-                        source_of(&item.id) == board.source && !self.decided.contains(&item.id)
+                        source_of(&item.id) == board.source
+                            && !self.decided.contains(&item.id)
+                            && !self.expiring.iter().any(|one| one.ticket == item.id)
                     })
                     .map(|(item, kind)| SnapshotTicket {
                         ticket: item.id.clone(),
@@ -838,6 +1007,7 @@ impl Written<'_> {
                         .iter()
                         .filter_map(|comment| markers::owner(&comment.body, namespace)?.evidence)
                         .collect(),
+                    evidence_at: self.evidence_at(item, comments),
                 }
             })
             .collect();
@@ -861,6 +1031,8 @@ impl Written<'_> {
                 .collect(),
             selected,
             shards: shards.to_vec(),
+            expiring: self.expiring.to_vec(),
+            open_expired: self.open_expired.to_vec(),
         };
         let persona = self.persona()?;
         for (path, snapshot) in &snapshots {
@@ -876,6 +1048,20 @@ impl Written<'_> {
         }
         work::write_text(&directory.join(BATCH_RECORD), &render(&record))?;
         Ok(())
+    }
+
+    /// The latest evidence `item`'s `groom` record's write carries as its evidence record, from
+    /// its whole comment list `comments`: under `groom.expire_after_days`, or where it already
+    /// holds one.
+    fn evidence_at(&self, item: &StoreItem, comments: &[StoreComment]) -> Option<String> {
+        let key = evidence_key(&self.groom.config.namespace);
+        if self.evidence.is_none() && !item.metadata.contains_key(&key) {
+            return None;
+        }
+        let whole = comments
+            .iter()
+            .map(|comment| (comment.body.as_str(), comment.last_changed.as_deref()));
+        latest_of(self.groom, item, self.verified_at, whole).map(|at| stamp(&at))
     }
 
     fn persona(&self) -> Result<Value, Error> {

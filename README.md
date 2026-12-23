@@ -519,7 +519,7 @@ and `settled` is `null`, since nothing was settled.
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "batch": "groom-20261121T090000000Z",
   "destination": "followups",
   "selected": 2,
@@ -2007,8 +2007,9 @@ for a person and why, each unresolved one, and each selected ticket's reasons, e
 title and link; and in each ticket's own entry, its fix check's outcome, evidence and commit, and
 whether the check decided its close or reopen. The template is given `plan`: `batch`,
 `destination`, `counts` (`close`, `fold`, `left_for_person`, `unresolved`, `kept`, `selected`,
-`reopen`, `link`, `new_evidence`), the lists `closes`, `folds`, `left_for_person`, `unresolved`,
-`reopens` and `new_evidence` — each entry's `ticket`, `title`, `url`, `board`, `verdict`,
+`reopen`, `link`, `new_evidence`, `expire`), the lists `closes`, `folds`, `left_for_person`,
+`unresolved`, `reopens`, `new_evidence` and `expires` (each ticket expired for no recent evidence,
+listed in `plan.md` only where there is one) — each entry's `ticket`, `title`, `url`, `board`, `verdict`,
 `confidence`, `evidence`, `evidence_paths`, `deciding_commit`, `repository`, `commit`,
 `root_cause`, `reason` (why it is left), `survivor` (`ticket`, `title`, `url`, `board`),
 `reasons`, `kind`, `new_evidence`, `decided_by_fix_check` and `fix_check` (its own check's

@@ -527,7 +527,11 @@ fn groom_expire_after_days_resolves_through_each_layer_is_absent_by_default_and_
     let (directory, mut layered) = with_file("groom: {expire_after_days: 30}\n");
     let settings = config::resolve(&layered).expect("the file resolves");
     assert_eq!(settings.config().groom.expire_after_days, Some(30));
-    assert_eq!(shown(&settings), serde_json::json!(30), "config show lists it");
+    assert_eq!(
+        shown(&settings),
+        serde_json::json!(30),
+        "config show lists it"
+    );
     assert!(
         settings
             .sources()

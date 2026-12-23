@@ -4,13 +4,19 @@
 //! the receipts and report `groom publish` writes; and the selection hook's stdin and stdout
 //! ([`SelectionRequest`], [`SelectionAnswer`], schema [`SELECTION_SCHEMA_VERSION`]).
 //!
-//! The batch, its snapshots and its plan are `schema_version` 2 ([`BATCH_SCHEMA_VERSION`]), the
+//! The batch, its snapshots and its plan are `schema_version` 3 ([`BATCH_SCHEMA_VERSION`]), the
 //! verdict record `schema_version` 2 ([`VERDICT_SCHEMA_VERSION`]), and every other record
 //! `schema_version` 1 ([`SCHEMA_VERSION`]), a kind's fix check's stdin, stdout and
 //! `fix-checks.jsonl` line among them ([`FixCheckRequest`], [`FixCheckAnswer`],
 //! [`FixCheckRecord`]). Each refuses unknown keys. The `groom` record is the contract every
 //! later pass reads off the tickets, on any machine: `groom publish` writes it with
 //! [`GroomRecord`] and [`content_digest`], and nothing restates them.
+//!
+//! **Expiry** (`groom.expire_after_days`) adds, within the receipts' and report's schema 1,
+//! the verdict `expired` — planned by code, never an agent's ([`GroomVerdict::ALL`] omits it)
+//! — the action `expire`, and a receipt's optional `expiry`, `listed_version` and `evidence`
+//! and the receipts' `reopened`, each omitted when empty, so a pass with the key unset on a
+//! board holding no expiry or evidence record writes what it always did.
 
 use std::collections::BTreeMap;
 
@@ -27,9 +33,11 @@ pub const SCHEMA_VERSION: u64 = 1;
 /// kept ticket's `new_evidence`, and its `verdict` may be `regressed`.
 pub const VERDICT_SCHEMA_VERSION: u64 = 2;
 
-/// The schema of the batch, its snapshots and its plan: 2 since a batch lists several boards,
-/// each shard holds one board's tickets and each board group has its own snapshot.
-pub const BATCH_SCHEMA_VERSION: u64 = 2;
+/// The schema of the batch, its snapshots and its plan: 3 since a batch lists the tickets it
+/// expires (`expiring`), the evidence record each verified ticket's write carries and the open
+/// tickets whose expiry record it marks reopened, and its plan the tickets it expires; 2 listed
+/// several boards, each shard holding one board's tickets and each board group its snapshot.
+pub const BATCH_SCHEMA_VERSION: u64 = 3;
 
 /// The metadata key a groomed ticket's record sits under: `<namespace>.groom`.
 #[must_use]
@@ -63,10 +71,14 @@ pub enum GroomVerdict {
     /// A ticket grooming closed is broken again on its repository's default branch: it is
     /// reopened at the `proposal` role's status.
     Regressed,
+    /// The ticket has had no evidence for `groom.expire_after_days`: closed at the `cancelled`
+    /// role's status with an expiry record. Planned by code, never an agent's verdict.
+    Expired,
 }
 
 impl GroomVerdict {
-    /// Every verdict, as the record spells it.
+    /// Every verdict an agent may answer, as the record spells it: [`Self::Expired`] is code's
+    /// alone.
     pub const ALL: [&'static str; 5] = ["keep", "fixed", "obsolete", "unresolved", "regressed"];
 
     /// Whether the verdict closes the ticket: `fixed` or `obsolete`.
@@ -91,6 +103,7 @@ impl GroomVerdict {
             Self::Obsolete => "obsolete",
             Self::Unresolved => "unresolved",
             Self::Regressed => "regressed",
+            Self::Expired => "expired",
         }
     }
 }
@@ -827,6 +840,48 @@ pub struct SelectedTicket {
     /// as prepare's comment read found it. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_posted: Vec<String>,
+    /// The latest evidence prepare's comment read found on it, RFC 3339: the evidence record
+    /// its `groom` record's write carries — under `groom.expire_after_days`, or where it already
+    /// holds one. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_at: Option<String>,
+}
+
+/// One open ticket a batch expires: its latest evidence is older than
+/// `groom.expire_after_days`, so no agent is asked about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpiringTicket {
+    /// Its qualified id.
+    pub ticket: String,
+    /// Its title.
+    pub title: String,
+    /// Where a person opens it.
+    pub url: Option<String>,
+    /// Its status when listed.
+    pub status: HeldStatus,
+    /// The protection that status gives it: only an unprotected one is closed.
+    pub protection: Protection,
+    /// Its version when listed: its close is held to it, so a change since leaves it open.
+    pub version: Option<String>,
+    /// Its latest evidence, RFC 3339.
+    pub latest_evidence_at: String,
+    /// What that was read from: its evidence record and the pass's comment listing, or its
+    /// whole comment list.
+    pub decided_from: String,
+}
+
+/// One listed open ticket whose expiry record still says it is closed: the record a written
+/// batch marks it reopened with, in a write it sends anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenExpired {
+    /// Its qualified id.
+    pub ticket: String,
+    /// Its version when listed: the write is held to it.
+    pub version: Option<String>,
+    /// Its expiry record with `reopened_at` set.
+    pub record: super::expiry::ExpiryRecord,
 }
 
 /// What prepare read of a closed ticket the selection hook named: a reopen candidate.
@@ -948,6 +1003,12 @@ pub struct GroomBatch {
     pub selected: Vec<SelectedTicket>,
     /// Its shards.
     pub shards: Vec<Shard>,
+    /// Each open ticket it expires, asked of no agent. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expiring: Vec<ExpiringTicket>,
+    /// Each listed open ticket whose expiry record it marks reopened. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_expired: Vec<OpenExpired>,
 }
 
 /// One ticket of a plan.
@@ -1056,6 +1117,10 @@ pub struct GroomPlan {
     /// Each edge written from a ticket to its cause. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<PlanEdge>,
+    /// Each ticket closed as expired: no evidence for `groom.expire_after_days`. Omitted when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired: Vec<PlanEntry>,
 }
 
 /// A plan as the batch holds it.
@@ -1152,6 +1217,9 @@ pub enum PublishAction {
     /// Move it back from the closed status grooming left it at to the `proposal` role's status,
     /// writing its `regressed` record, when its status read still admits it.
     Reopen,
+    /// Close it at the `cancelled` role's status with a fresh expiry record and no comment,
+    /// held to the version prepare listed, when its status read still admits it.
+    Expire,
 }
 
 /// Where one ticket of a publish stands, as its receipt holds it.
@@ -1226,6 +1294,27 @@ pub struct TicketReceipt {
     /// Its kind, as prepare read it. Omitted when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// For an expiry, the expiry record its close writes. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<super::expiry::ExpiryRecord>,
+    /// For an expiry, the version prepare listed it at, which its close is held to. Omitted
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_version: Option<String>,
+    /// The evidence record its `groom` record's write carries. Omitted when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<super::expiry::EvidenceRecord>,
+}
+
+/// One listed open ticket a publish marks reopened in its expiry record, in a board's
+/// `update-many` it sends anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenedReceipt {
+    /// What the batch marks.
+    pub open: OpenExpired,
+    /// `pending` until a write's answer says, then `recorded` or `failed`.
+    pub outcome: PublishOutcome,
 }
 
 /// One edge of a publish: what the plan asks, and what the store answered.
@@ -1281,6 +1370,9 @@ pub struct GroomReceipts {
     /// Every edge the plan writes. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeReceipt>,
+    /// Each open ticket whose expiry record the batch marks reopened. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopened: Vec<ReopenedReceipt>,
 }
 
 /// One way a ticket read back differs from what publish's receipts say landed.

@@ -174,6 +174,7 @@ fn new_task(source: &str, project: &str, title: &str) -> NewTask {
         repositories: Vec::new(),
         metadata: BTreeMap::new(),
         assignee: None,
+        assets: Vec::new(),
     }
 }
 

@@ -90,6 +90,9 @@ fn problems_of(
             filed,
         },
     );
+    if let Err(missing) = ticket::assets(ticket::directory(&ticket.path), &ticket.body) {
+        problems.extend(missing);
+    }
     if let Some(kind) = kind {
         for check in kind.checks() {
             if let Check::Command(argv) = check {

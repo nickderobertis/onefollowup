@@ -73,6 +73,7 @@ mod takeover_writes;
 mod telemetry;
 mod template_data;
 mod template_refusals;
+mod ticket_images;
 mod unchecked_resume;
 mod unsettled_dispositions;
 mod world;

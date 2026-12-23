@@ -11,7 +11,7 @@ use crate::formats::batch::{BatchState, Read};
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::formats::ticket::TicketRecord;
 use crate::formats::{Level, Versioned};
-use crate::store::{Store, StoreError, Visibility};
+use crate::store::{AssetFile, Store, StoreError, Visibility};
 use crate::verify::context::Batch;
 use crate::verify::relations::{End, Graph};
 use crate::verify::render::{self, Common};
@@ -59,6 +59,8 @@ pub struct Decision {
     pub record: TicketRecord,
     /// The body it is copied with.
     pub body: String,
+    /// The files that body references, read from beside the ticket's file.
+    pub assets: Vec<AssetFile>,
     /// The batch's edges from it: each relation and its `to` end.
     pub edges: Vec<(String, End)>,
     /// The one person its route assigns it to.
@@ -382,6 +384,8 @@ pub fn decide(
         .map(|edge| (edge.relation.clone(), edge.to.clone()))
         .collect();
     let body = rendered(batch, ticket, &kind, &destination, &mut record, &estimate)?;
+    let assets = ticket::assets(ticket::directory(&ticket.path), &body)
+        .map_err(|missing| missing.join("; "))?;
     Ok(Decision {
         slug: ticket.slug.clone(),
         kind,
@@ -402,6 +406,7 @@ pub fn decide(
         paths,
         record,
         body,
+        assets,
         edges,
         assignee,
     })

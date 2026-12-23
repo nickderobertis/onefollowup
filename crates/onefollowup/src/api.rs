@@ -747,6 +747,10 @@ pub struct DraftArgs {
     /// A stamp recorded with it; repeat for each.
     #[arg(long = "stamp", value_name = "KEY=VALUE", value_parser = key_value)]
     pub stamps: Vec<String>,
+    /// A file it carries, which its body references by the file's name as `./<name>` — an
+    /// image as `![alt](./<name>)`; repeat for each.
+    #[arg(long = "asset", value_name = "PATH")]
+    pub assets: Vec<std::path::PathBuf>,
     /// The body; `None` reads it from stdin.
     #[arg(skip)]
     pub body: Option<String>,

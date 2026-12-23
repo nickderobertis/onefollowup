@@ -110,6 +110,12 @@ pub struct PublishRecord {
     /// for a write no check digest is known for, and omitted for a record written before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checked: Vec<String>,
+    /// Each copy's drafts-source item as this publish saved it — the item its receipt names —
+    /// by its staged write's index, recorded before the copy is sent so its receipt answers it
+    /// whatever later becomes of its ticket's item in `tickets`; omitted for a record written
+    /// before it, whose copies are matched through `tickets`.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub saved: IndexMap<String, String>,
     /// Whether `settle` closed it out.
     pub settled: bool,
 }

@@ -399,10 +399,16 @@ pub fn recorded(
             {
                 continue;
             }
+            // The item this record saved the copy's ticket as, where it recorded one; a record
+            // an earlier release wrote names none, and its copy's item is the ticket's own.
             let ticket_item = match write {
-                StagedWrite::Copy { ticket, .. } => batch
-                    .ticket_slug(ticket)
-                    .and_then(|slug| state.tickets.get(&slug).cloned()),
+                StagedWrite::Copy { ticket, .. } => {
+                    publish.saved.get(&index.to_string()).cloned().or_else(|| {
+                        batch
+                            .ticket_slug(ticket)
+                            .and_then(|slug| state.tickets.get(&slug).cloned())
+                    })
+                }
                 _ => None,
             };
             let found = after.iter().enumerate().rposition(|(position, receipt)| {

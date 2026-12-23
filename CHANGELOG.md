@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0](https://github.com/nickderobertis/onefollowup/compare/v0.27.1...v0.28.0) - 2026-12-23
+
+### Added
+
+- *(groom)* [**breaking**] expire follow-up tickets with no recent evidence and reopen them when evidence lands ([#183](https://github.com/nickderobertis/onefollowup/pull/183))
+
 ## [0.27.1](https://github.com/nickderobertis/onefollowup/compare/v0.27.0...v0.27.1) - 2026-12-23
 
 ### Fixed

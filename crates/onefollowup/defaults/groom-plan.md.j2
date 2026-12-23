@@ -2,7 +2,8 @@
   `plan.md`: what a passing `groom check` planned, for a person to read before `groom publish`
   sends it. Rendered with `plan` (README.md's "Grooming" documents every member): its counts,
   then each close, fold, reopen, cause link, new-evidence comment, ticket left for a person,
-  unresolved ticket and selected ticket. A ticket's fix check's answer shows only in its own
+  unresolved ticket and selected ticket, and each ticket expired under
+  `groom.expire_after_days` where there is one. A ticket's fix check's answer shows only in its own
   entry.
 -#}
 {%- macro link(one) -%}
@@ -18,6 +19,8 @@
 | Action | Tickets |
 |---|---|
 | Close | {{ plan.counts.close }} |
+{% if plan.counts.expire %}| Expire: no recent evidence | {{ plan.counts.expire }} |
+{% endif -%}
 | Fold into a survivor | {{ plan.counts.fold }} |
 | Reopen as regressed | {{ plan.counts.reopen }} |
 | Link to its cause | {{ plan.counts.link }} |
@@ -34,6 +37,14 @@
 {%- else %}
 None.
 {%- endfor %}
+
+{%- if plan.expires %}
+
+## Expire: no recent evidence
+{% for one in plan.expires %}
+- {{ link(one) }}: closed at the cancelled role's status with an expiry record, and no comment: {{ one.evidence | trim | replace("\n", " ") }}
+{%- endfor %}
+{%- endif %}
 
 ## Fold into a survivor
 {% for one in plan.folds %}

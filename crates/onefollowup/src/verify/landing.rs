@@ -203,6 +203,9 @@ pub fn standing(recorded: &Recorded) -> Standing {
             }
             _ => Standing::Confirmed,
         },
+        // A reopen answers no staged write: it rides its evidence comment, which `publish`
+        // weighs it beside, and a reopen answered is never sent again.
+        Outcome::Reopen(_) => Standing::Confirmed,
     }
 }
 
@@ -479,6 +482,17 @@ pub fn read_back(
     bound: &Bound,
     asked: &[&Recorded],
 ) -> Vec<Landing> {
+    read_back_reading(batch, store, bound, asked).0
+}
+
+/// [`read_back`], and every item its batched read found, by id: what `publish` confirms a
+/// reopen whose answer was lost by, at no further request.
+pub fn read_back_reading(
+    batch: &Batch<'_>,
+    store: &Store,
+    bound: &Bound,
+    asked: &[&Recorded],
+) -> (Vec<Landing>, std::collections::BTreeMap<String, StoreItem>) {
     let mut ids: Vec<String> = Vec::new();
     let mut origins: IndexMap<String, Vec<(usize, String)>> = IndexMap::new();
     for (at, one) in asked.iter().enumerate() {
@@ -504,6 +518,14 @@ pub fn read_back(
         Ok(Vec::new())
     } else {
         store.read(&ids, true).map_err(|error| error.to_string())
+    };
+    let items: std::collections::BTreeMap<String, StoreItem> = match &read {
+        Ok(read) => read
+            .iter()
+            .filter_map(|one| one.item.clone())
+            .map(|item| (item.id.clone(), item))
+            .collect(),
+        Err(_) => std::collections::BTreeMap::new(),
     };
     let mut found: Vec<Option<Result<Option<StoreItem>, String>>> = vec![None; asked.len()];
     for (destination, searched) in origins {
@@ -538,7 +560,7 @@ pub fn read_back(
             }
         }
     }
-    asked
+    let landings = asked
         .iter()
         .enumerate()
         .map(|(at, one)| {
@@ -643,7 +665,8 @@ pub fn read_back(
                 },
             }
         })
-        .collect()
+        .collect();
+    (landings, items)
 }
 
 /// Whether a write's error is the source's refusal of the request it rode in rather than of its

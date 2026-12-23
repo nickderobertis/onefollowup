@@ -178,3 +178,47 @@ fn publish_waits_before_its_status_read_until_the_read_and_its_closes_are_admitt
         "no close was written before the batch was admitted"
     );
 }
+
+/// The expiry journeys, which `onefollowup-e2e`'s `groom_expiry.rs` runs against the binary.
+mod expiry {
+    use super::{InProcess, groom::expiry};
+
+    #[test]
+    fn a_keyed_pass_expires_exactly_the_tickets_without_recent_evidence() {
+        expiry::a_keyed_pass_expires_exactly_the_tickets_without_recent_evidence(&InProcess);
+    }
+
+    #[test]
+    fn a_batch_of_only_expiries_is_written_checked_and_published_once() {
+        expiry::a_batch_of_only_expiries_is_written_checked_and_published_once(&InProcess);
+    }
+
+    #[test]
+    fn an_expiry_whose_answer_was_lost_is_confirmed_by_the_rerun() {
+        expiry::an_expiry_whose_answer_was_lost_is_confirmed_by_the_rerun(&InProcess);
+    }
+
+    #[test]
+    fn a_reopen_mark_on_a_ticket_changed_since_it_was_listed_is_kept() {
+        expiry::a_reopen_mark_on_a_ticket_changed_since_it_was_listed_is_kept(&InProcess);
+    }
+
+    #[test]
+    fn an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish() {
+        expiry::an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish(&InProcess);
+    }
+
+    #[test]
+    fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record() {
+        expiry::unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_record(
+            &InProcess,
+        );
+    }
+
+    #[test]
+    fn an_uncovered_ticket_is_decided_from_its_whole_comment_list_at_no_further_request() {
+        expiry::an_uncovered_ticket_is_decided_from_its_whole_comment_list_at_no_further_request(
+            &InProcess,
+        );
+    }
+}

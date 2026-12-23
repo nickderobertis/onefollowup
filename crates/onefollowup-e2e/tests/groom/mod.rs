@@ -9,6 +9,7 @@ pub mod board_groups;
 pub mod by_kind;
 pub mod cause_recheck;
 pub mod check;
+pub mod expiry;
 pub mod fix_check;
 pub mod new_evidence;
 pub mod prepare;

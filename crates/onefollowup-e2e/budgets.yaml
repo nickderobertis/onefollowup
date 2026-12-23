@@ -125,6 +125,11 @@ budgets:
   # the selected tickets' comments (3); publish's batched status read of the tickets to close or
   # fold, one update-many carrying every close, duplicate close and groom record, the comment
   # add-many calls built from its receipts, and one batched read-back of every ticket changed (6).
+  # Expiry (`groom.expire_after_days: 30`, 20 tickets expired) reads only prepare's listing, its
+  # unchanged window and its batched read; each expiry's close and expiry record, and every
+  # evidence record, ride publish's one status read and one update-many, and an expiry posts no
+  # comment: still 3 + 6 = 9. GitHub's points per pass cannot be taken without writing to a real
+  # board, so store calls are the outermost figure the journey counts.
   # The pass posts 88 comments (one on each of the 76 tickets it closes, one consolidation comment
   # on each of the 12 survivors), and since the content-write caps (#68) one call may declare at
   # most the lesser cap's items, 40 at the default `max_content_writes_per_minute`: the gate is
@@ -139,11 +144,14 @@ budgets:
     description: >-
       Store operations one full grooming pass makes against its destination, from `groom
       prepare` to the end of `groom publish` — each onetaskgraph read, list, comment or write
-      call, counted at onefollowup's store boundary, the governor's quota reads excluded — over
-      600 open and 1,400 closed tickets across 6 repositories, 2 comments each, in 12 shards of
-      50: 520 kept, 50 fixed, 6 obsolete, 4 unresolved and 20 duplicates in 12 clusters. The
-      detail gives each phase's operations and the tickets each read or wrote. It protects the
-      shared GitHub points and the wait a pass spends on the real board. Its 88 grooming
+      call, counted at onefollowup's store boundary, the governor's quota reads excluded — with
+      `groom.expire_after_days: 30`, over 620 open and 1,400 closed tickets across 6
+      repositories, 2 comments each: 20 expire, and 600 go in 12 shards of 50 — 520 kept, 50
+      fixed, 6 obsolete, 4 unresolved and 20 duplicates in 12 clusters. An inner measure:
+      GitHub's points per pass cannot be taken without writing to a real board, so store calls
+      are the outermost figure the journey counts. The detail gives each phase's operations and
+      the tickets each read or wrote, the expiries and evidence records among them. It protects
+      the shared GitHub points and the wait a pass spends on the real board. Its 88 grooming
       comments (76 closes, 12 survivors) are 3 comment add-many calls of at most 40 each: the
       content-write caps let one call declare at most the lesser cap's items (40 per minute by
       default), because the request gate cannot see how many comments a source batches into one
@@ -253,7 +261,8 @@ budgets:
   # of non-held time spread evenly over the journey's write requests (manager ruling a0) — which
   # a loopback answering in milliseconds cannot reproduce; nothing sleeps for them. Basis, a
   # design target from the goal that filing takes about as long as its own requests: twice the
-  # recorded run's non-held time. Evidence, the recorded run under 0.14.1 on the real board at
+  # recorded run's non-held time; the reopen riding a re-estimate and one batched post-comment
+  # read add about 4 s. Evidence, the recorded run under 0.14.1 on the real board at
   # this workload: publish ran 3,103 s (12:37:44.9 to 13:29:27.7 UTC), 3,015 s of it in five
   # `reserve` holds of 1,246, 274, 31, 31 and 1,433 s with 102 quota reads, about 88 s for its
   # five operations. The journey records the figure rounded up to whole seconds. About 60
@@ -264,17 +273,21 @@ budgets:
       shape to its result — the built process's elapsed from spawn to exit, timed with a
       monotonic clock, governor holds included as real time, plus each GitHub request it sends
       at its charged seconds — while other work spends the same token. The workload: 5
-      operations (1 new ticket copied, 2 evidence comments, 2 re-estimates) to a GitHub
-      Projects board at the followups board's shape (2,138 issues, 465 open), the token answered
+      operations (1 new ticket copied; 2 evidence comments, one reopening an expired ticket, one
+      on an open ticket a day from expiry under `groom.expire_after_days: 30`; 2 re-estimates)
+      to a GitHub Projects board at the followups board's shape (2,138 issues, 465 open), the
+      token answered
       from two interleaved 5,000-point windows — the answering one at 5,000 remaining,
       resetting 3,600 s after the start, the other at 4,800, resetting 1,800 s after it — that
       other work spends at 14.3 points a minute, the shared governor state carrying others'
       history at a 14.3-a-minute mean and a 104.9-a-minute peak over a 3,600-s span as 0.14.1's
       burn counted it, the governor at a 20% floor, `peak_window_seconds: 3600` and the shipped
-      seeds of 40 a minute on graphql and 60 on core. The detail gives each hold with its
-      reason, window, remaining, floor and reserve, others' burn as the governor attributed it,
-      and requests, points and seconds by operation (copy, comment, re-estimate, read-back). It
-      protects filing a run's follow-up tickets while its context is fresh.
+      seeds of 40 a minute on graphql and 60 on core. An inner measure: prepare's time is held
+      by `prepare-seconds-per-batch`. The detail gives each hold with its reason, window,
+      remaining, floor and reserve, others' burn as the governor attributed it, and requests,
+      points and seconds by operation (copy, comment, re-estimate and the reopen riding it,
+      post-comment read, read-back). It protects filing a run's follow-up tickets while its
+      context is fresh.
     measure: reported
     command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
     unit: seconds
@@ -291,7 +304,10 @@ budgets:
   # arithmetic over publish's batched design: a create-only copy (its context read, issue
   # creation, board item read and field writes), one comment add-many for both comments, one
   # update-many for both re-estimates and their reads, about 10 requests, so about 10 points;
-  # the threshold leaves room for a split write and a re-read of lost answers. The recorded run
+  # the expired target's reopen rides its re-estimate's entry of that update-many, and the
+  # target a day from expiry adds one post-comment status read: about 14 of 25. The threshold
+  # leaves room for a split write and a re-read of lost answers; real-board points need extra
+  # writes. The recorded run
   # printed no points of publish's own. About 60 seconds to report, as above.
   # llmlint: ignore[budgets_track_product_owner_outcomes] Manager ruling a5's reason, restated for publish: `follow-up-batch-store-operations` counts store calls, and a batched write is one call whatever it costs, so the points publish spends are held by a budget of their own.
   # plan_budget_basis_matches_evidence (the plan's rule, not one this repository configures): manager ruling a0: publish's own real-board points cannot be measured without board writes beyond an ordinary run, so this budget rests on GitHub's published mutation cost; the next ordinary follow-up run after adoption is the real-board check.
@@ -303,11 +319,13 @@ budgets:
       else its hint) and never from a window's fall, writes charged at GitHub's published
       mutation cost and reads at the recorded real request of the same document and page
       sizes. The workload: the publish, board, token and other work of
-      `publish-seconds-per-batch` — 5 operations (1 new ticket copied, 2 evidence comments, 2
-      re-estimates) on a board at the followups shape (2,138 issues), from two interleaved
-      5,000-point windows that other work spends at 14.3 points a minute. The detail gives
-      points and requests by operation (copy, comment, re-estimate, read-back), and each
-      window's fall beside publish's own spend. It protects the hourly GitHub allowance every
+      `publish-seconds-per-batch` — 5 operations (1 new ticket copied; 2 evidence comments, one
+      reopening an expired ticket, one on an open ticket a day from expiry; 2 re-estimates) on
+      a board at the followups shape (2,138 issues), from two interleaved 5,000-point windows
+      that other work spends at 14.3 points a minute. An inner measure: prepare's points are
+      held by `prepare-graphql-points-per-draft`. The detail gives points and requests by
+      operation (copy, comment, re-estimate and the reopen riding it, post-comment read,
+      read-back), and each window's fall beside publish's own spend. It protects the hourly GitHub allowance every
       run on the host's token shares.
     measure: reported
     command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]

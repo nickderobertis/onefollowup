@@ -541,3 +541,127 @@ fn a_comment_0_19_withheld_reassigned_away_is_posted_once_by_the_next_publish() 
         "the ticket holds exactly one comment of the batch's marker"
     );
 }
+
+/// Close the filed ticket on `github`'s board at `status`, its metadata holding an expiry record
+/// another writer left — `reopened_at` null — beside its follow-up record.
+fn expired_at(github: &LoopbackGitHub, status: &str) {
+    github.edit_ledger(|ledger| {
+        let item = ledger.item_mut(ISSUE);
+        let metadata = json!({
+            crate::loopback_comments::RECORD_KEY: item.record(),
+            "orchestrator.expiry": {
+                "schema_version": 1,
+                "expired_at": "2026-12-01T00:00:00Z",
+                "latest_evidence_at": "2026-10-20T00:00:00Z",
+                "by": "plan-store-sweep",
+                "reopened_at": null,
+            },
+        });
+        item.body = format!(
+            "{}\n\n<!-- onetaskgraph.metadata\n{metadata}\n-->",
+            item.visible()
+        );
+        item.status = status.to_owned();
+        item.open = false;
+    });
+}
+
+/// The expiry record in the filed ticket's metadata slot.
+fn expiry_record(ledger: &Ledger) -> Value {
+    crate::loopback_comments::metadata(&ledger.item(ISSUE).body)["orchestrator.expiry"].clone()
+}
+
+/// The ops of each store operation `printed` made.
+fn operations(printed: &Value) -> Vec<String> {
+    printed["store_operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|one| one["op"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn evidence_reopens_another_hosts_expired_issue_at_the_proposal_option_without_a_host_listing() {
+    for hold in [Hold::ReassignedAway, Hold::AwaitingTakeover] {
+        for re_estimate in [false, true] {
+            let (github, mut world, _state, _) = filed();
+            hold.apply(&github);
+            expired_at(&github, "Cancelled");
+            recurred(&mut world, re_estimate);
+            let host = github.ledger().item(ISSUE).host.clone();
+            let published = world.ok("publish", &["publish", "--batch", Q], "");
+            let mut expected = vec![
+                ("comment".to_owned(), "written".to_owned()),
+                ("reopen".to_owned(), "written".to_owned()),
+            ];
+            if re_estimate {
+                expected.push(("re-estimate".to_owned(), hold.kind().to_owned()));
+            }
+            expected.sort();
+            assert_eq!(outcomes(&published), expected, "{hold:?}: {published}");
+            comment_written(&world, Q);
+            if re_estimate {
+                let entries = withheld(&world, Q);
+                assert_eq!(entries.len(), 1, "{hold:?}: {entries:?}");
+                assert_eq!(
+                    entries[0].0, "priority",
+                    "{hold:?}: the re-estimate is withheld"
+                );
+            } else {
+                assert!(
+                    !operations(&published)
+                        .iter()
+                        .any(|one| one.contains("list")),
+                    "{hold:?}: a publish of only comments and reopens lists no host's items: {published}"
+                );
+            }
+            let ledger = github.ledger();
+            let item = ledger.item(ISSUE);
+            assert_eq!(
+                (item.status.as_str(), item.open),
+                ("Backlog", true),
+                "{hold:?}: reopened at the proposal option"
+            );
+            assert!(
+                expiry_record(&ledger)["reopened_at"].is_string(),
+                "{hold:?}: marked reopened: {}",
+                item.body
+            );
+            assert_eq!(
+                expiry_record(&ledger)["by"],
+                "plan-store-sweep",
+                "{hold:?}: the other writer's record, kept"
+            );
+            assert_eq!(marked(&ledger, Q), 1, "{hold:?}");
+            assert_eq!(
+                item.host, host,
+                "{hold:?}: its Host field is as the hold left it"
+            );
+            let again = world.ok("publish", &["publish", "--batch", Q], "");
+            assert!(
+                !outcomes(&again).iter().any(|(op, _)| op == "reopen"),
+                "{hold:?}: a reopen is sent once: {again}"
+            );
+            assert_eq!(marked(&github.ledger(), Q), 1, "{hold:?}: posted once");
+        }
+    }
+}
+
+#[test]
+fn another_hosts_done_issue_with_an_expiry_record_stays_closed() {
+    let (github, mut world, _state, _) = filed();
+    Hold::ReassignedAway.apply(&github);
+    expired_at(&github, "Done");
+    recurred(&mut world, false);
+    let published = world.ok("publish", &["publish", "--batch", Q], "");
+    assert_eq!(
+        outcomes(&published),
+        [("comment".to_owned(), "written".to_owned())],
+        "{published}"
+    );
+    let ledger = github.ledger();
+    let item = ledger.item(ISSUE);
+    assert_eq!((item.status.as_str(), item.open), ("Done", false));
+    assert_eq!(expiry_record(&ledger)["reopened_at"], Value::Null);
+}

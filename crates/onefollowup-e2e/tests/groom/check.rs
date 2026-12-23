@@ -406,7 +406,7 @@ pub fn verdicts_are_held_to_the_rules_and_planned(runner: &dyn Runner) {
         &std::fs::read_to_string(batch.plan_path()).expect("a passing check writes the plan"),
     )
     .expect("JSON");
-    assert_eq!(written["schema_version"], 2);
+    assert_eq!(written["schema_version"], 3);
     assert_eq!(
         &written["plan"], plan,
         "plan.json holds the plan check answered"
@@ -667,7 +667,8 @@ const PLAN_MEMBERS: [&str; 6] = [
     "folds",
     "selected",
 ];
-const COUNTS: [&str; 9] = [
+const COUNTS: [&str; 10] = [
+    "expire",
     "close",
     "fold",
     "left_for_person",
@@ -731,6 +732,7 @@ fn every_plan_member_reaches_the_template(runner: &dyn Runner, batch: &Batch) {
         "unresolved",
         "reopens",
         "new_evidence",
+        "expires",
     ];
     let mut top: Vec<&str> = PLAN_MEMBERS.to_vec();
     top.push("links");

@@ -507,3 +507,61 @@ fn ticket_sources_name_only_sources_the_store_declares() {
     let (_directory, inputs) = with_file("ticket_sources: []\n");
     config::resolve(&inputs).expect("no source named reads no store");
 }
+
+#[test]
+fn groom_expire_after_days_resolves_through_each_layer_is_absent_by_default_and_refuses_0() {
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let shown = |settings: &Settings| {
+        let shown = onefollowup::api::config_show(
+            settings,
+            onefollowup::api::ConfigShowArgs { sources: false },
+        )
+        .expect("config show");
+        serde_json::to_value(&shown).expect("JSON")["config"]["groom"]["expire_after_days"].clone()
+    };
+    let unset = config::resolve(&inputs(directory.path())).expect("the defaults resolve");
+    assert_eq!(unset.config().groom.expire_after_days, None);
+    assert_eq!(config::defaults("test-host").groom.expire_after_days, None);
+    assert_eq!(shown(&unset), serde_json::Value::Null, "absent by default");
+
+    let (directory, mut layered) = with_file("groom: {expire_after_days: 30}\n");
+    let settings = config::resolve(&layered).expect("the file resolves");
+    assert_eq!(settings.config().groom.expire_after_days, Some(30));
+    assert_eq!(
+        shown(&settings),
+        serde_json::json!(30),
+        "config show lists it"
+    );
+    assert!(
+        settings
+            .sources()
+            .iter()
+            .any(|(name, origin)| name == "groom" && *origin == file_origin(&directory)),
+        "{:?}",
+        settings.sources()
+    );
+    layered.environment = vec![(
+        "ONEFOLLOWUP_GROOM__EXPIRE_AFTER_DAYS".to_owned(),
+        "45".to_owned(),
+    )];
+    let settings = config::resolve(&layered).expect("the variable resolves");
+    assert_eq!(settings.config().groom.expire_after_days, Some(45));
+    layered.set = vec!["groom.expire_after_days=60".to_owned()];
+    let settings = config::resolve(&layered).expect("the flag resolves");
+    assert_eq!(settings.config().groom.expire_after_days, Some(60));
+    assert_eq!(shown(&settings), serde_json::json!(60));
+
+    for document in [
+        "groom: {expire_after_days: 0}\n",
+        "groom: {expire_after_days: 0, max_age_days: 30}\n",
+    ] {
+        let (error, origin) = refused(document);
+        assert_eq!(error.key, "groom.expire_after_days", "{error}");
+        assert_eq!(error.origin, origin, "{error}");
+    }
+    let (_directory, mut flagged) = with_file("");
+    flagged.set = vec!["groom.expire_after_days=0".to_owned()];
+    let error = config::resolve(&flagged).expect_err("0 is refused");
+    assert_eq!(error.key, "groom.expire_after_days", "{error}");
+    assert_eq!(error.origin, Origin::Flag("--set".to_owned()), "{error}");
+}

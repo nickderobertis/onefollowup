@@ -11,7 +11,7 @@ const BATCH: &str = "nightly-2026-11-21";
 
 /// Point `https://` at a local repository holding `REPOSITORY`'s `main`, through the world's
 /// own git configuration, so grooming fetches no network.
-fn local_repository(world: &World) {
+pub(crate) fn local_repository(world: &World) {
     let repos = world.root.join("repos");
     let path = repos.join(format!("{REPOSITORY}.git"));
     std::fs::create_dir_all(&path).expect("the repository's directory");

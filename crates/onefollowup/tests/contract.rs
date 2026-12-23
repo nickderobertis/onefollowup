@@ -500,7 +500,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
         (
             "groom prepare",
             json(to_value(GroomPrepared {
-                schema_version: 2,
+                schema_version: 3,
                 batch: GROOM.to_owned(),
                 destination: "followups".to_owned(),
                 selected: 2,
@@ -508,6 +508,8 @@ fn examples() -> BTreeMap<&'static str, Value> {
                 protected: 1,
                 candidates: 0,
                 fix_checks: Vec::new(),
+                expiring: 0,
+                expiry_unread: Vec::new(),
                 sources: [("followups", 49, 0, 2), ("accepted", 4, 3, 0)]
                     .into_iter()
                     .map(|(source, open, not_filed, selected)| SourceCount {
@@ -576,6 +578,7 @@ fn examples() -> BTreeMap<&'static str, Value> {
                     unresolved: Vec::new(),
                     reopened: Vec::new(),
                     edges: Vec::new(),
+                    expired: Vec::new(),
                 },
             })),
         ),
@@ -815,5 +818,37 @@ fn the_contract_document_states_the_selection_hooks_documents() {
         quoted_keys("Its stdout is `"),
         read,
         "README.md states the selection hook's stdout as `SelectionAnswer` reads it"
+    );
+}
+
+#[test]
+fn the_contract_document_states_the_expiry_and_evidence_records() {
+    use onefollowup::formats::expiry::{EvidenceRecord, ExpiryRecord};
+    let expiry = ExpiryRecord::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "expired_at": "2026-12-01T00:00:00Z",
+        "latest_evidence_at": "2026-10-01T00:00:00Z",
+        "by": GROOM,
+        "reopened_at": null,
+    }))
+    .expect("the expiry record reads");
+    let mut written = std::collections::BTreeSet::new();
+    keys(&expiry.to_value(), &mut written);
+    for opening in [
+        "may write the expiry record onto it — `",
+        "metadata (Expiry, under Grooming above), keyed `schema_version`: `",
+    ] {
+        assert_eq!(quoted_keys(opening), written, "README.md after {opening:?}");
+    }
+    let evidence = EvidenceRecord::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "latest_evidence_at": "2026-10-01T00:00:00Z",
+    }))
+    .expect("the evidence record reads");
+    let mut written = std::collections::BTreeSet::new();
+    keys(&evidence.to_value(), &mut written);
+    assert_eq!(
+        quoted_keys("A ticket's `<namespace>.evidence` metadata, keyed `schema_version`: `"),
+        written
     );
 }

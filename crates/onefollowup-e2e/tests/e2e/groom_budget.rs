@@ -1,9 +1,10 @@
 //! The workload `groom-pass-store-operations` and `groom-repeat-pass-store-operations` measure:
-//! a local-md destination of 600 open and 1,400 closed tickets across 6 one-commit repositories,
-//! 2 comments each, groomed in one full pass through the binary — 12 shards of 50 with scripted
-//! verdicts: 520 kept, 50 fixed, 6 obsolete, 4 unresolved and 20 duplicates in 12 clusters, one
-//! check and one publish — then a second pass with nothing changed and the first batch's
-//! publish run again. Every destination operation is counted at onefollowup's store boundary,
+//! a local-md destination of 620 open and 1,400 closed tickets across 6 one-commit repositories,
+//! 2 comments each, groomed with `groom.expire_after_days: 30` in one full pass through the
+//! binary — 20 filed tickets with no evidence for 80 days expired, asked of no agent, and the
+//! other 600 in 12 shards of 50 with scripted verdicts: 520 kept, 50 fixed, 6 obsolete, 4
+//! unresolved and 20 duplicates in 12 clusters, one check and one publish — then a second pass
+//! with nothing changed and the first batch's publish run again. Every destination operation is counted at onefollowup's store boundary,
 //! as each verb printed it, and recorded; the comparison with each threshold is onebudgetspec's.
 
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use onefollowup::formats::groom::record_key;
 use serde_json::{Value, json};
 
 use crate::groom::workload::{self, Ticket, Workload};
-use crate::groom::world::{NAMESPACE, World, ago, grooming_marker, keep, verdict};
+use crate::groom::world::{NAMESPACE, World, ago, filed_record, grooming_marker, keep, verdict};
 use crate::grooming::Binary;
 use crate::telemetry;
 
@@ -20,6 +21,8 @@ use crate::telemetry;
 const FULL: &str = "groom-pass-store-operations";
 /// The repeat pass's budget.
 const REPEAT: &str = "groom-repeat-pass-store-operations";
+/// The filed tickets the full pass expires.
+const EXPIRING: usize = 20;
 
 /// The open statuses the workload's open tickets cycle through.
 pub const OPEN_STATUSES: [&str; 7] = [
@@ -182,10 +185,49 @@ fn kept_state(world: &World, ids: &[String]) -> Vec<Value> {
         .collect()
 }
 
+/// Add [`EXPIRING`] filed tickets to `world`'s destination, each about `generated`'s first
+/// repository, with 2 comments a person made two days ago and an evidence record of 80 days
+/// ago: a filed ticket with no evidence since. Answers their ids.
+fn expiring(world: &World, generated: &Workload) -> Vec<String> {
+    let made = ago(2 * 86_400);
+    let stale = ago(80 * 86_400);
+    let repository = &generated.repositories[0].repository;
+    (0..EXPIRING)
+        .map(|index| {
+            let id = format!("stale-{index:02}");
+            let mut record = filed_record("nightly-2026-09-01", &id, repository, "build-host-1");
+            record["verified_at"] = json!(stale);
+            let mut body = format!(
+                "`src/module_0.rs` in `{repository}` once answered the wrong value, stale {index}.\n\n## Comments\n"
+            );
+            for at in 0..2 {
+                body.push_str(&format!(
+                    "\n<!-- onetaskgraph:comment id=\"s-{index:02}-{at}\" author=\"person\" created_at=\"{made}\" updated_at=\"{made}\" -->\n### person — {made}\n\nStill there, note {at}.\n\n<!-- /onetaskgraph:comment -->\n"
+                ));
+            }
+            let evidence = json!({"schema_version": 1, "latest_evidence_at": stale});
+            std::fs::write(
+                world.ticket_path(&id),
+                format!(
+                    "---\ntitle: \"service: stale answer ({index})\"\nstatus: backlog\npriority: low\nrepositories: [{repository}]\nmetadata:\n  {NAMESPACE}.follow-up: {record}\n  {NAMESPACE}.evidence: {evidence}\n---\n{body}\n"
+                ),
+            )
+            .expect("a ticket");
+            id
+        })
+        .collect()
+}
+
 #[test]
 fn a_full_grooming_pass_then_a_repeat_record_their_store_operations() {
     let world = World::new();
     let generated = destination(&world, 6, 4, 600, 1_400, 2);
+    std::fs::write(
+        world.root.join("onefollowup.yaml"),
+        "groom: {expire_after_days: 30}\n",
+    )
+    .expect("the configuration");
+    let stale = expiring(&world, &generated);
     let main: BTreeMap<String, String> = generated
         .repositories
         .iter()
@@ -212,7 +254,8 @@ fn a_full_grooming_pass_then_a_repeat_record_their_store_operations() {
 
     let prepared = world.json(&Binary, 0, &["groom", "prepare"]);
     let batch = prepared["batch"].as_str().expect("a batch").to_owned();
-    assert_eq!(prepared["selected"], 600);
+    assert_eq!(prepared["selected"], 620);
+    assert_eq!(prepared["expiring"], EXPIRING);
     assert_eq!(prepared["shards"].as_array().map(Vec::len), Some(12));
     world.verdicts(&batch, |id| {
         let ticket = tickets[id];
@@ -271,8 +314,31 @@ fn a_full_grooming_pass_then_a_repeat_record_their_store_operations() {
             .expect("report.json"),
     )
     .expect("JSON");
-    assert_eq!(report["outcomes"].as_array().map(Vec::len), Some(600));
+    assert_eq!(report["outcomes"].as_array().map(Vec::len), Some(620));
     assert_eq!(report["survivors"].as_array().map(Vec::len), Some(12));
+    for id in &stale {
+        assert_eq!(world.status(id), "cancelled", "{id} is expired");
+        let read = world.read(id);
+        let item = read.item.expect("the ticket");
+        assert_eq!(
+            item.metadata[&format!("{NAMESPACE}.expiry")]["by"],
+            batch.as_str(),
+            "{id}"
+        );
+        assert_eq!(
+            read.comments.expect("comments").len(),
+            2,
+            "{id}: no comment"
+        );
+    }
+    let evidence_records =
+        open.iter()
+            .filter(|ticket| {
+                world.read(&ticket.id).item.is_some_and(|item| {
+                    item.metadata.contains_key(&format!("{NAMESPACE}.evidence"))
+                })
+            })
+            .count();
 
     let mut full: Vec<String> = operations("prepare", &prepared);
     full.extend(operations("check", &checked));
@@ -281,7 +347,7 @@ fn a_full_grooming_pass_then_a_repeat_record_their_store_operations() {
         FULL,
         full.len(),
         &format!(
-            "{} destination store operations from groom prepare to the end of groom publish: {}",
+            "{} destination store operations from groom prepare to the end of groom publish, {EXPIRING} expiries among their tickets and {evidence_records} evidence records written: {}",
             full.len(),
             full.join("; ")
         ),

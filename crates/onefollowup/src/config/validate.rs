@@ -134,6 +134,12 @@ pub fn validate(config: &Config) -> Result<(), Refusal> {
             "is 0: a record stays current for at least one day".to_owned(),
         );
     }
+    if config.groom.expire_after_days == Some(0) {
+        return refuse(
+            "groom.expire_after_days".to_owned(),
+            "is 0: a ticket goes at least one day with no evidence before grooming expires it; omit the key to expire nothing".to_owned(),
+        );
+    }
     if config.groom.clones.trim().is_empty() {
         return refuse(
             "groom.clones".to_owned(),

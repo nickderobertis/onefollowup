@@ -14,6 +14,7 @@ pub mod batch;
 pub mod dispositions;
 pub mod draft;
 pub mod existing_tickets;
+pub mod expiry;
 pub mod gathering;
 pub mod groom;
 pub mod markers;

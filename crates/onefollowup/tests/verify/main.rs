@@ -65,3 +65,9 @@ mod additive_dispositions;
 mod support;
 #[path = "../../../onefollowup-e2e/tests/e2e/unsettled_dispositions.rs"]
 mod unsettled_dispositions;
+// The e2e journeys of evidence reopening an expired ticket, run in process; the one stopping a
+// publish part way spawns the built binary, as the e2e suite's does.
+#[path = "../../../onefollowup-e2e/tests/e2e/evidence_reopens.rs"]
+mod evidence_reopens;
+#[path = "../../../onefollowup-e2e/tests/isolated/mod.rs"]
+mod isolated;

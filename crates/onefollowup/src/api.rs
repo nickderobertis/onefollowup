@@ -340,6 +340,9 @@ pub enum StagedOp {
     Relate,
     /// An item's assignee, written with the batch's other writes.
     Assign,
+    /// An expired item's reopen at the `proposal` role's status, carried by the evidence
+    /// comment its `index` names.
+    Reopen,
 }
 
 /// One staged write's outcome.
@@ -1357,6 +1360,15 @@ pub struct GroomPrepared {
     /// for, and is not. Omitted when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_checks: Vec<crate::groom::fix_check::Planned>,
+    /// How many open tickets it expires under `groom.expire_after_days`: their latest evidence
+    /// is older than that, so no agent is asked about them, and a batch is written for them even
+    /// when `shards` is `[]`. Omitted when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expiring: usize,
+    /// Under `--dry-run`: each ticket whose expiry only the written pass decides, its comments
+    /// read whole only there. Omitted when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expiry_unread: Vec<String>,
     /// Each store operation it made.
     #[serde(default, skip_serializing_if = "no_operations")]
     pub store_operations: Vec<StoreOperation>,

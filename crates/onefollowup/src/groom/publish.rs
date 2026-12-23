@@ -28,6 +28,14 @@
 //! Every close is sent before any comment about it, so no ticket is ever open with a comment
 //! saying it was closed.
 //!
+//! **Expiry** rides the same calls. Each ticket the plan expires is in the status read, which
+//! decides its protection as a close's, and is closed at the `cancelled` role's status in its
+//! board's `update-many` with a fresh expiry record (`by` the batch, `reopened_at` null) and no
+//! comment, held to the version prepare listed: a change since — a comment among them — leaves
+//! it open, receipted. Every `groom` record write carries the evidence record prepare computed
+//! for its ticket, and each listed open ticket whose expiry record names no reopen is marked
+//! reopened, held to its listed version, in a board's `update-many` sent anyway, never alone.
+//!
 //! **The read-back** confirms each closed ticket's status category, duplicate link, comment and
 //! record, each recorded ticket's record, and each survivor's comment. A ticket's issue closing,
 //! beyond its card, rests on the store: onetaskgraph's terminal status write closes the issue
@@ -47,12 +55,13 @@ use crate::api::{GroomPublishArgs, GroomPublished};
 use crate::boards::source_of;
 use crate::config::{Settings, StatusRole};
 use crate::error::Error;
+use crate::formats::expiry::{EvidenceRecord, ExpiryRecord, evidence_key, expiry_key};
 use crate::formats::groom::{
     BATCH_SCHEMA_VERSION, Confidence, EdgeReceipt, GroomBatch, GroomReceipts, GroomRecord,
     GroomReport, GroomVerdict, HeldStatus, LeftForPerson, Mismatch, PlanEntry, PlanRecord,
-    PostedComment, Protection, PublishAction, PublishOutcome, ReportedTicket, SCHEMA_VERSION,
-    SnapshotTicket, SurvivorReceipt, TicketReceipt, evidence_digest, is_commit, parse,
-    parse_schema, record_key, render,
+    PostedComment, Protection, PublishAction, PublishOutcome, ReopenedReceipt, ReportedTicket,
+    SCHEMA_VERSION, SnapshotTicket, SurvivorReceipt, TicketReceipt, evidence_digest, is_commit,
+    parse, parse_schema, record_key, render,
 };
 use crate::formats::markers::{CommentMarker, GroomMark};
 use crate::formats::receipts::{EdgeAction, EdgeStore, RelateOutcome};
@@ -117,6 +126,9 @@ fn first_receipts(
         if let Some(one) = listed.get(ticket) {
             return Ok((one.title.clone(), one.url.clone(), one.status.clone()));
         }
+        if let Some(one) = batch.expiring.iter().find(|one| one.ticket == ticket) {
+            return Ok((one.title.clone(), one.url.clone(), one.status.clone()));
+        }
         let one = batch
             .selected
             .iter()
@@ -166,6 +178,7 @@ fn first_receipts(
             overlap_comments: selected.overlap_comments.clone(),
         })
     };
+    let now = chrono::Utc::now();
     let mut tickets = Vec::new();
     let planned = plan
         .plan
@@ -185,6 +198,12 @@ fn first_receipts(
                 .iter()
                 .map(|entry| (PublishAction::Reopen, entry)),
         )
+        .chain(
+            plan.plan
+                .expired
+                .iter()
+                .map(|entry| (PublishAction::Expire, entry)),
+        )
         .chain(plan.plan.kept.iter().map(|entry| {
             // A closed ticket grooming leaves closed is written nothing.
             let action = if entry.left_for_person.is_some() || entry.candidate {
@@ -197,9 +216,45 @@ fn first_receipts(
     for (action, entry) in planned {
         let (title, url, listed) = describe(&entry.ticket)?;
         let record = match action {
-            PublishAction::Keep => None,
+            PublishAction::Keep | PublishAction::Expire => None,
             _ => record(entry),
         };
+        let expiring = batch
+            .expiring
+            .iter()
+            .find(|one| one.ticket == entry.ticket)
+            .filter(|_| action == PublishAction::Expire);
+        let expiry = match expiring {
+            Some(one) => Some(ExpiryRecord {
+                schema_version: crate::formats::expiry::SCHEMA_VERSION,
+                expired_at: crate::formats::expiry::stamp(&now),
+                latest_evidence_at: one.latest_evidence_at.clone(),
+                by: batch.batch.clone(),
+                reopened_at: None,
+            }),
+            None if action == PublishAction::Expire => {
+                return Err(Error::Failed(format!(
+                    "{} is planned expired, and the batch lists no expiry of it; next: prepare and check the batch again",
+                    entry.ticket
+                )));
+            }
+            None => None,
+        };
+        // The evidence record rides each write of a `groom` record.
+        let evidence = record
+            .as_ref()
+            .and_then(|_| {
+                batch
+                    .selected
+                    .iter()
+                    .find(|one| one.ticket == entry.ticket)?
+                    .evidence_at
+                    .clone()
+            })
+            .map(|latest_evidence_at| EvidenceRecord {
+                schema_version: crate::formats::expiry::SCHEMA_VERSION,
+                latest_evidence_at,
+            });
         // A kept ticket whose record names no repository has nothing to write.
         let action = if action == PublishAction::Record && record.is_none() {
             PublishAction::Keep
@@ -260,6 +315,9 @@ fn first_receipts(
                 .find(|one| one.ticket == entry.ticket)
                 .map(|one| one.kind.clone())
                 .unwrap_or_default(),
+            expiry,
+            listed_version: expiring.and_then(|one| one.version.clone()),
+            evidence,
         });
     }
     let survivors = plan
@@ -296,6 +354,14 @@ fn first_receipts(
                 outcome: None,
             })
             .collect(),
+        reopened: batch
+            .open_expired
+            .iter()
+            .map(|open| ReopenedReceipt {
+                open: open.clone(),
+                outcome: PublishOutcome::Pending,
+            })
+            .collect(),
     })
 }
 
@@ -321,11 +387,11 @@ fn by_board<'a>(items: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<usize>
     boards
 }
 
-/// Whether `ticket` is a close, fold or reopen no receipt confirms.
+/// Whether `ticket` is a close, fold, reopen or expiry no receipt confirms.
 fn unconfirmed(ticket: &TicketReceipt) -> bool {
     matches!(
         ticket.action,
-        PublishAction::Close | PublishAction::Fold | PublishAction::Reopen
+        PublishAction::Close | PublishAction::Fold | PublishAction::Reopen | PublishAction::Expire
     ) && matches!(
         ticket.outcome,
         PublishOutcome::Pending | PublishOutcome::Failed
@@ -333,9 +399,10 @@ fn unconfirmed(ticket: &TicketReceipt) -> bool {
 }
 
 /// Whether `ticket` is owed its comment: its evidence once closed, its reopen comment once
-/// reopened, or its new evidence once recorded.
+/// reopened, or its new evidence once recorded. An expiry is owed none.
 fn owed_evidence(ticket: &TicketReceipt) -> bool {
     ticket.comment.is_none()
+        && ticket.action != PublishAction::Expire
         && match ticket.outcome {
             PublishOutcome::Closed | PublishOutcome::Reopened => true,
             PublishOutcome::Recorded => ticket.entry.new_evidence.is_some(),
@@ -374,6 +441,7 @@ impl Publishing<'_> {
         match (ticket.action, ticket.entry.verdict) {
             (PublishAction::Fold, _) => "cancelled".to_owned(),
             (PublishAction::Reopen, _) => statuses.proposal.category.clone(),
+            (PublishAction::Expire, _) => statuses.cancelled.category.clone(),
             (_, GroomVerdict::Fixed) => statuses.done.category.clone(),
             _ => statuses.cancelled.category.clone(),
         }
@@ -438,6 +506,9 @@ impl Publishing<'_> {
         if ours && category == self.target(ticket) {
             return Ok(());
         }
+        if ticket.action == PublishAction::Expire && self.expired_here(ticket, found) {
+            return Ok(());
+        }
         if !OPEN_CATEGORIES.contains(&category) {
             return Err(format!(
                 "it is no longer open: publish's status read found it {}",
@@ -450,6 +521,10 @@ impl Publishing<'_> {
             ticket.action,
         ) {
             (Protection::Unprotected, _) => Ok(()),
+            (Protection::Todo, PublishAction::Expire) => Err(format!(
+                "expiry-left-for-person: publish's status read found it {}, Todo, which grooming never expires",
+                found.status.name
+            )),
             (Protection::Todo, PublishAction::Close) if ticket.definitely_outdated => Ok(()),
             (Protection::Todo, PublishAction::Close) => Err(format!(
                 "publish's status read found it {}, Todo, which grooming closes only on a high-confidence verdict whose deciding commit is verified on the default branch",
@@ -464,6 +539,17 @@ impl Publishing<'_> {
                 found.status.name
             )),
         }
+    }
+
+    /// Whether `found` stands where `ticket`'s expiry closes it, holding an expiry record of
+    /// this batch: its close landed, its answer lost.
+    fn expired_here(&self, ticket: &TicketReceipt, found: &StoreItem) -> bool {
+        found.status.category == self.target(ticket)
+            && found
+                .metadata
+                .get(&expiry_key(&self.receipts.namespace))
+                .and_then(|value| ExpiryRecord::from_value(value).ok())
+                .is_some_and(|record| record.by == self.receipts.batch)
     }
 
     /// The survivors whose consolidation comment is owed: none yet posted, every duplicate
@@ -550,6 +636,12 @@ impl Publishing<'_> {
             .iter()
             .filter(|one| unconfirmed(one))
             .count();
+        let expiries = self
+            .receipts
+            .tickets
+            .iter()
+            .filter(|one| unconfirmed(one) && one.action == PublishAction::Expire)
+            .count();
         let owed = self
             .receipts
             .tickets
@@ -601,11 +693,12 @@ impl Publishing<'_> {
             let noted = record && one.entry.new_evidence.is_some();
             new_evidence += usize::from(noted);
             if record || close || owed_evidence(one) {
+                let commented = close && one.action != PublishAction::Expire;
                 count(
                     &one.ticket,
                     0,
                     usize::from(record || close),
-                    usize::from(close || owed_evidence(one) || noted),
+                    usize::from(commented || owed_evidence(one) || noted),
                 );
             }
         }
@@ -622,7 +715,7 @@ impl Publishing<'_> {
         }
         debug_assert_eq!(
             boards.iter().map(|one| one.3).sum::<usize>(),
-            closes + owed + new_evidence + survivors
+            closes - expiries + owed + new_evidence + survivors
         );
         for (board, reads, updates, comments) in &boards {
             self.store.admit_batch(board, *reads, *updates, *comments)?;
@@ -675,11 +768,17 @@ impl Publishing<'_> {
         let mut sent: Vec<usize> = Vec::new();
         for at in 0..self.receipts.tickets.len() {
             let ticket = &self.receipts.tickets[at];
-            let metadata = ticket
+            let mut metadata: BTreeMap<String, Value> = ticket
                 .record
                 .as_ref()
                 .map(|record| BTreeMap::from([(key.clone(), record.to_value())]))
                 .unwrap_or_default();
+            if let Some(evidence) = &ticket.evidence {
+                metadata.insert(evidence_key(&namespace), evidence.to_value());
+            }
+            if let Some(expiry) = &ticket.expiry {
+                metadata.insert(expiry_key(&namespace), expiry.to_value());
+            }
             if ticket.action == PublishAction::Record && ticket.outcome != PublishOutcome::Recorded
             {
                 updates.push(HeldUpdate {
@@ -708,6 +807,8 @@ impl Publishing<'_> {
                 )),
             };
             let target = self.target(ticket);
+            let landed = ticket.action == PublishAction::Expire
+                && found.is_some_and(|item| self.expired_here(ticket, item));
             let ticket = &mut self.receipts.tickets[at];
             ticket.found = found.map(held);
             match decided {
@@ -715,11 +816,23 @@ impl Publishing<'_> {
                     ticket.outcome = PublishOutcome::LeftForPerson;
                     ticket.reason = Some(why);
                 }
+                // An expiry whose close landed, its answer lost, is confirmed by the read.
+                Ok(()) if landed => {
+                    ticket.outcome = PublishOutcome::Closed;
+                    ticket.reason = None;
+                }
                 Ok(()) => {
                     let fold = ticket.action == PublishAction::Fold;
+                    // An expiry is held to the version prepare listed, so evidence since — a
+                    // comment among it — leaves the ticket open.
+                    let version = if ticket.action == PublishAction::Expire {
+                        ticket.listed_version.clone()
+                    } else {
+                        found.and_then(|item| item.version.clone())
+                    };
                     updates.push(HeldUpdate {
                         item: ticket.ticket.clone(),
-                        if_version: found.and_then(|item| item.version.clone()),
+                        if_version: version,
                         // A duplicate close names no status: it writes `cancelled` itself.
                         status: (!fold).then_some(target),
                         duplicate_of: fold.then(|| ticket.entry.duplicate_of.clone()).flatten(),
@@ -730,15 +843,63 @@ impl Publishing<'_> {
                 }
             }
         }
+        // Each open ticket whose expiry record names no reopen is marked reopened in a write to
+        // it this send makes anyway, or as an entry of its board's `update-many`: never alone.
+        let ticket_updates = updates.len();
+        let mut marked: Vec<(usize, usize)> = Vec::new();
+        let expiry = expiry_key(&namespace);
+        for (at, one) in self.receipts.reopened.iter().enumerate() {
+            if matches!(one.outcome, PublishOutcome::Recorded | PublishOutcome::Kept) {
+                continue;
+            }
+            let board = source_of(&one.open.ticket);
+            if let Some(position) = updates
+                .iter()
+                .position(|update| update.item == one.open.ticket)
+            {
+                updates[position]
+                    .metadata
+                    .entry(expiry.clone())
+                    .or_insert_with(|| one.open.record.to_value());
+                marked.push((position, at));
+            } else if updates[..ticket_updates]
+                .iter()
+                .any(|update| source_of(&update.item) == board)
+            {
+                marked.push((updates.len(), at));
+                updates.push(HeldUpdate {
+                    item: one.open.ticket.clone(),
+                    if_version: one.open.version.clone(),
+                    metadata: BTreeMap::from([(expiry.clone(), one.open.record.to_value())]),
+                    ..HeldUpdate::default()
+                });
+            }
+        }
         // Every board's writes before any board's comments; one board's refusal stops no other
         // board's, and leaves its own writes unconfirmed for the next run.
         let mut refused: Option<Error> = None;
         for (board, positions) in by_board(updates.iter().map(|update| update.item.as_str())) {
             let part: Vec<HeldUpdate> = positions.iter().map(|at| updates[*at].clone()).collect();
-            let answers = match self.store.update_many(&board, &part) {
+            let answered = self.store.update_many(&board, &part);
+            for (index, at) in positions.iter().enumerate() {
+                let Some((_, mark)) = marked.iter().find(|(position, _)| position == at) else {
+                    continue;
+                };
+                let outcome = match &answered {
+                    Ok(answers) => match answers.get(index).map(|one| one.outcome.as_str()) {
+                        Some("written" | "held") => PublishOutcome::Recorded,
+                        // Changed since it was listed: the next batch lists it again.
+                        Some("version-moved") => PublishOutcome::Kept,
+                        _ => PublishOutcome::Failed,
+                    },
+                    Err(_) => PublishOutcome::Failed,
+                };
+                self.receipts.reopened[*mark].outcome = outcome;
+            }
+            let answers = match answered {
                 Ok(answers) => answers,
                 Err(error) => {
-                    for at in &positions {
+                    for at in positions.iter().filter(|at| **at < ticket_updates) {
                         let ticket = &mut self.receipts.tickets[sent[*at]];
                         ticket.outcome = PublishOutcome::Failed;
                         ticket.reason = Some(error.to_string());
@@ -747,9 +908,14 @@ impl Publishing<'_> {
                     continue;
                 }
             };
-            let written: Vec<usize> = positions.iter().map(|at| sent[*at]).collect();
-            for (at, answer) in written.iter().zip(answers) {
-                let ticket = &mut self.receipts.tickets[*at];
+            let written: Vec<(usize, crate::store::BatchAnswer)> = positions
+                .iter()
+                .zip(answers)
+                .filter(|(at, _)| **at < ticket_updates)
+                .map(|(at, answer)| (sent[*at], answer))
+                .collect();
+            for (at, answer) in written {
+                let ticket = &mut self.receipts.tickets[at];
                 let closes = ticket.action != PublishAction::Record;
                 match answer.outcome.as_str() {
                     "written" | "held" => {
@@ -762,7 +928,9 @@ impl Publishing<'_> {
                     }
                     "version-moved" if closes => {
                         ticket.outcome = PublishOutcome::LeftForPerson;
-                        ticket.reason = Some(if ticket.action == PublishAction::Reopen {
+                        ticket.reason = Some(if ticket.action == PublishAction::Expire {
+                            "expiry-version-moved: it changed after prepare listed it — evidence may have landed since — so its expiry was not written".to_owned()
+                        } else if ticket.action == PublishAction::Reopen {
                             format!(
                                 "{}: it changed after publish's status read, so its reopen was not written",
                                 reopen::PERSON_ACTED
@@ -901,7 +1069,10 @@ impl Publishing<'_> {
             let new_evidence = ticket.action == PublishAction::Record
                 && ticket.entry.new_evidence.is_some()
                 && ticket.comment.is_none();
-            if unconfirmed(ticket) || owed_evidence(ticket) || new_evidence {
+            if (unconfirmed(ticket) && ticket.action != PublishAction::Expire)
+                || owed_evidence(ticket)
+                || new_evidence
+            {
                 self.evidence(ticket)?;
             }
         }
@@ -1098,6 +1269,13 @@ impl Publishing<'_> {
             if let Some(record) = &ticket.record {
                 expect.push(Expect::Record(record.to_value()));
             }
+            if let Some(expiry) = ticket
+                .expiry
+                .as_ref()
+                .filter(|_| ticket.outcome == PublishOutcome::Closed)
+            {
+                expect.push(Expect::Expiry(expiry.by.clone()));
+            }
             if let Some(comment) = &ticket.comment {
                 expect.push(Expect::Comment(comment));
             }
@@ -1188,6 +1366,22 @@ impl Publishing<'_> {
                             ),
                         }
                     }
+                    Expect::Expiry(by) => {
+                        let key = expiry_key(&self.receipts.namespace);
+                        let found = item
+                            .metadata
+                            .get(&key)
+                            .and_then(|value| ExpiryRecord::from_value(value).ok());
+                        if found.as_ref().is_none_or(|record| &record.by != by) {
+                            differs(
+                                format!("an expiry record by {by}"),
+                                found.map_or_else(
+                                    || format!("no `{key}` this reads"),
+                                    |record| format!("an expiry record by {}", record.by),
+                                ),
+                            );
+                        }
+                    }
                     Expect::Status(_) => {}
                 }
             }
@@ -1216,6 +1410,7 @@ impl Publishing<'_> {
             .filter(|one| {
                 one.entry.verdict.closes()
                     || one.entry.verdict == GroomVerdict::Regressed
+                    || one.entry.verdict == GroomVerdict::Expired
                     || survivor_of(one).is_some()
             })
             .map(|one| LeftForPerson {
@@ -1262,6 +1457,7 @@ impl Publishing<'_> {
 /// What the read-back holds one ticket to.
 enum Expect<'a> {
     Status(String),
+    Expiry(String),
     DuplicateOf(&'a str),
     Record(Value),
     Comment(&'a PostedComment),
@@ -1279,11 +1475,24 @@ fn markdown(report: &GroomReport) -> String {
             .count()
     };
     let mut text = format!(
-        "# Grooming batch `{}`\n\nDestination `{}`: {} closed, {} closed as duplicates, {} reopened, {} recorded, {} left for a person, {} failed. The read-back confirmed {} ticket(s) and found {} mismatch(es).\n",
+        "# Grooming batch `{}`\n\nDestination `{}`: {} closed, {} closed as duplicates, {}{} reopened, {} recorded, {} left for a person, {} failed. The read-back confirmed {} ticket(s) and found {} mismatch(es).\n",
         report.batch,
         report.destination,
         count(PublishOutcome::Closed, Some(PublishAction::Close)),
         count(PublishOutcome::Closed, Some(PublishAction::Fold)),
+        // An expiry is named only where the batch planned one.
+        match report
+            .outcomes
+            .iter()
+            .filter(|one| one.action == PublishAction::Expire)
+            .count()
+        {
+            0 => String::new(),
+            _ => format!(
+                "{} expired for no recent evidence, ",
+                count(PublishOutcome::Closed, Some(PublishAction::Expire))
+            ),
+        },
         count(PublishOutcome::Reopened, None),
         count(PublishOutcome::Recorded, None),
         report.left_for_person.len(),
@@ -1376,7 +1585,11 @@ fn markdown(report: &GroomReport) -> String {
                 "- `{}` {}: {}\n",
                 one.ticket,
                 one.duplicate_of.as_deref().map_or_else(
-                    || one.verdict.as_str().to_owned(),
+                    || if one.verdict == GroomVerdict::Expired {
+                        "expired: no recent evidence".to_owned()
+                    } else {
+                        one.verdict.as_str().to_owned()
+                    },
                     |survivor| format!("duplicate of `{survivor}`")
                 ),
                 one.title

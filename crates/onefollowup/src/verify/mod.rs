@@ -24,6 +24,7 @@ pub mod prepare;
 pub mod publish;
 pub mod relations;
 pub mod render;
+pub mod reopen;
 pub mod routes;
 pub mod screen;
 pub mod settle;

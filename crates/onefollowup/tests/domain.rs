@@ -348,14 +348,22 @@ fn a_sandboxed_draft_is_relayed_through_the_spool() {
                     .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
                     .collect();
                 if let Some(request) = requests.first() {
+                    // Publish the answer atomically, as a real host must: the CLI polls
+                    // for it, and a plain write can be read empty (or locked, on Windows).
+                    let staged = host.join("relay/out/.answer.tmp");
                     std::fs::write(
-                        host.join("relay/out").join(request.file_name().unwrap()),
+                        &staged,
                         serde_json::json!({
                             "exit": exit,
                             "stdout": "PRIVATE_HOST_PATH",
                             "stderr": "relay verdict\n",
                         })
                         .to_string(),
+                    )
+                    .unwrap();
+                    std::fs::rename(
+                        &staged,
+                        host.join("relay/out").join(request.file_name().unwrap()),
                     )
                     .unwrap();
                     return;

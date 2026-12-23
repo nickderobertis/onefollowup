@@ -18,6 +18,9 @@
 //! the selection hook named is reopened only when its `groom` record shows grooming closed it
 //! and no person acted on it since.
 //!
+//! **Expiry is code's**: each ticket prepare expired is planned `expired` from the batch alone,
+//! asked of no agent — or, at the accepted role's status or claimed, kept and left for a person.
+//!
 //! **A plan is input**: the `plan.json` a batch holds when check runs is what publish sends, so
 //! check holds it, as well as the plan it computes, to the protection rules, and refuses one
 //! that breaks them without writing over it. A passing check writes its computed plan.
@@ -878,8 +881,86 @@ fn plan(batch: &Batch<'_>, judged: &[Judged<'_>]) -> GroomPlan {
     plan
 }
 
+/// Plan every ticket prepare expired: closed as `expired`, unless its protection leaves it for a
+/// person.
+fn expiries(batch: &Batch<'_>, plan: &mut GroomPlan) {
+    let days = batch
+        .config
+        .groom
+        .expire_after_days
+        .map_or_else(|| "the configured".to_owned(), |days| days.to_string());
+    for one in &batch.record.expiring {
+        let mut entry = PlanEntry {
+            ticket: one.ticket.clone(),
+            status: one.status.category.clone(),
+            verdict: GroomVerdict::Expired,
+            confidence: Confidence::High,
+            evidence: format!(
+                "its latest evidence, of {}, is older than {days} days (read from {})",
+                one.latest_evidence_at, one.decided_from
+            ),
+            deciding_commit: None,
+            evidence_paths: Vec::new(),
+            repository: None,
+            commit: None,
+            duplicate_of: None,
+            root_cause: None,
+            left_for_person: None,
+            fix_check: false,
+            candidate: false,
+            new_evidence: None,
+        };
+        match batch.protection(&one.ticket) {
+            Some(Protection::Unprotected) => plan.expired.push(entry),
+            Some(Protection::Todo) => {
+                entry.left_for_person = Some(format!(
+                    "expiry-left-for-person: it has had no evidence since {}, and it is at the accepted role's status ({}), which grooming never expires: a person decides it",
+                    one.latest_evidence_at, one.status.name
+                ));
+                plan.kept.push(entry);
+            }
+            Some(Protection::Claimed) | None => {
+                entry.left_for_person = Some(format!(
+                    "expiry-left-for-person: it has had no evidence since {}, and it is claimed ({}), which grooming never expires: a person decides it",
+                    one.latest_evidence_at, one.status.name
+                ));
+                plan.kept.push(entry);
+            }
+        }
+    }
+}
+
 /// Hold `plan`, named `what`, to the protection rules.
 fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Error> {
+    for entry in &plan.expired {
+        let ticket = entry.ticket.as_str();
+        if !batch.record.expiring.iter().any(|one| one.ticket == ticket) {
+            batch.problem(
+                Some(ticket),
+                GroomRule::PlanRecord,
+                format!("{what} expires `{ticket}`, which the batch did not find expiring"),
+            );
+            continue;
+        }
+        match batch.protection(ticket) {
+            Some(Protection::Unprotected) => {}
+            Some(Protection::Todo) => batch.problem(
+                Some(ticket),
+                GroomRule::TodoCloseBelowBar,
+                format!("{what} expires the Todo ticket `{ticket}`, which grooming never does"),
+            ),
+            Some(Protection::Claimed) => batch.problem(
+                Some(ticket),
+                GroomRule::ClaimedClosed,
+                format!("{what} expires `{ticket}`, which is claimed: grooming never closes claimed work"),
+            ),
+            None => batch.problem(
+                Some(ticket),
+                GroomRule::PlanRecord,
+                format!("{what} expires `{ticket}`, which the batch did not list as open"),
+            ),
+        }
+    }
     for entry in plan.fixed.iter().chain(&plan.obsolete) {
         let ticket = entry.ticket.as_str();
         if entry.fix_check {
@@ -1113,6 +1194,7 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
     let judged = verdicts(&mut batch)?;
     let mut planned = plan(&batch, &judged);
     decided(&mut batch, &mut planned);
+    expiries(&batch, &mut planned);
     protect(&mut batch, &planned, "the computed plan")?;
     let plan_path = directory.join(PLAN_RECORD);
     match std::fs::read_to_string(&plan_path) {
@@ -1193,15 +1275,22 @@ pub fn run(settings: &Settings, args: GroomCheckArgs) -> Result<GroomChecked, Er
 fn named(batch: &Batch<'_>, ticket: &str) -> Value {
     let listed = batch.open.get(ticket);
     let selected = batch.selected(ticket);
+    let expiring = batch
+        .record
+        .expiring
+        .iter()
+        .find(|one| one.ticket == ticket);
     json!({
         "ticket": ticket,
         "title": listed
             .map(|one| one.title.as_str())
             .or_else(|| selected.map(|one| one.title.as_str()))
+            .or_else(|| expiring.map(|one| one.title.as_str()))
             .unwrap_or(ticket),
         "url": listed
             .and_then(|one| one.url.clone())
-            .or_else(|| selected.and_then(|one| one.url.clone())),
+            .or_else(|| selected.and_then(|one| one.url.clone()))
+            .or_else(|| expiring.and_then(|one| one.url.clone())),
         "board": source_of(ticket),
     })
 }
@@ -1284,6 +1373,7 @@ fn readable(groom: &Groom<'_>, batch: &Batch<'_>, plan: &GroomPlan) -> Result<St
         .collect();
     let unresolved = list(&mut plan.unresolved.iter());
     let reopens = list(&mut plan.reopened.iter());
+    let expires = list(&mut plan.expired.iter());
     let new_evidence = list(
         &mut plan
             .kept
@@ -1338,7 +1428,9 @@ fn readable(groom: &Groom<'_>, batch: &Batch<'_>, plan: &GroomPlan) -> Result<St
                     "reopen": reopens.len(),
                     "link": links.len(),
                     "new_evidence": new_evidence.len(),
+                    "expire": expires.len(),
                 },
+                "expires": expires,
                 "closes": closes,
                 "folds": folds,
                 "left_for_person": left,
@@ -1406,6 +1498,7 @@ mod tests {
             reopen: None,
             edges: Vec::new(),
             evidence_posted: Vec::new(),
+            evidence_at: None,
         };
         let config = crate::config::defaults("a-host");
         // `settled` sorts after `fresh` by id, so only its age can make it the survivor.
@@ -1414,7 +1507,7 @@ mod tests {
             listed("followups:settled", "2026-01-01T00:00:00Z"),
         ];
         let record = GroomBatch {
-            schema_version: 2,
+            schema_version: crate::formats::groom::BATCH_SCHEMA_VERSION,
             batch: "groom-20261121T000000000Z".to_owned(),
             destination: "followups".to_owned(),
             boards: Vec::new(),
@@ -1427,6 +1520,8 @@ mod tests {
             ]),
             selected: vec![fresh.clone()],
             shards: Vec::new(),
+            expiring: Vec::new(),
+            open_expired: Vec::new(),
         };
         let batch = Batch {
             git: Git {

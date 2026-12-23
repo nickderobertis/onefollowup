@@ -1,6 +1,8 @@
 //! The workload `publish-seconds-per-batch` and `publish-graphql-points-per-batch` measure: one
 //! `onefollowup publish` of the batch this host's slow follow-up run of 2026-11-28 filed — 1 new
-//! ticket copied, 2 evidence comments, 2 re-estimates — to a GitHub Projects board at the
+//! ticket copied, 2 evidence comments (one on a ticket grooming expired, which it reopens, one on
+//! an open ticket a day from expiry under `groom.expire_after_days: 30`, which the post-comment
+//! status read finds still open), 2 re-estimates — to a GitHub Projects board at the
 //! `followups` board's shape (2,138 issues, 465 open), the built binary over the loopback
 //! GitHub (`loopback_github`, filing), its token answered from two interleaved 5,000-point
 //! windows that other work spends at 14.3 points a minute: the answering one at 5,000 left
@@ -47,8 +49,7 @@ pub const POINTS_BUDGET: &str = "publish-graphql-points-per-batch";
 const WRITE_SECONDS: f64 = 88.0;
 
 /// The host's governor settings, as its configuration states them.
-const HOST_CONFIG: &str =
-    "host_label: build-host-1\ngovernor:\n  floor_percent: 20\n  peak_window_seconds: 3600\n";
+const HOST_CONFIG: &str = "host_label: build-host-1\ngovernor:\n  floor_percent: 20\n  peak_window_seconds: 3600\ngroom:\n  expire_after_days: 30\n";
 
 /// A clock that moves only when waited on, a wait passing at once.
 struct Doubled(Mutex<DateTime<Utc>>);
@@ -166,7 +167,9 @@ struct Target {
 
 /// The public board at the followups board's shape, two of its open issues the tickets the
 /// batch's evidence goes to — each filed by an earlier batch, estimating `medium` from one
-/// occurrence — answered with the board, those targets and what the board holds.
+/// occurrence: the first open, its evidence record 29 days and an hour old, a day from expiry;
+/// the second closed by grooming's expiry, not planned at the Cancelled option with an expiry
+/// record — answered with the board, those targets and what the board holds.
 ///
 /// Its Host and Owning runs fields project each ticket record as the followups board's do: the
 /// targets name this host and their filing batch, and of the rest one in ten names this host
@@ -187,12 +190,37 @@ fn filing_board() -> (Board, Vec<Target>, Filed) {
         *issue = BoardIssue::clone(issue).with_text("Host", host);
     }
     let mut targets = Vec::new();
-    for issue in board.issues.iter_mut().filter(|issue| issue.open).take(2) {
+    // The first open issue, then the first closed one: the board keeps its shape.
+    let chosen = [
+        board.issues.iter().position(|issue| issue.open),
+        board.issues.iter().position(|issue| !issue.open),
+    ];
+    for at in chosen
+        .into_iter()
+        .map(|at| at.expect("an open and a closed issue"))
+    {
+        let issue = &mut board.issues[at];
         let root_cause = format!("earlier-cause-{}", targets.len());
         let origin = format!("github.com/{}", issue.repository);
-        let metadata = json!({
+        let expired = !targets.is_empty();
+        let mut metadata = json!({
             "orchestrator.follow-up": record(&origin, &root_cause, "nightly-2026-10-01"),
         });
+        if expired {
+            metadata["orchestrator.expiry"] = json!({
+                "schema_version": 1,
+                "expired_at": "2026-11-27T09:00:00Z",
+                "latest_evidence_at": "2026-10-01T11:30:00Z",
+                "by": "groom-20261127T090000000Z",
+                "reopened_at": null,
+            });
+        } else {
+            let near = Utc::now() - chrono::Duration::days(29) - chrono::Duration::hours(1);
+            metadata["orchestrator.evidence"] = json!({
+                "schema_version": 1,
+                "latest_evidence_at": near.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            });
+        }
         let body = format!(
             "{}\n\n<!-- onetaskgraph.metadata\n{metadata}\n-->",
             filed_body(&issue.title)
@@ -201,6 +229,10 @@ fn filing_board() -> (Board, Vec<Target>, Filed) {
             .with_body(body)
             .with_text("Host", "build-host-1")
             .with_text("Owning runs", "nightly-2026-10-01");
+        if expired {
+            issue.state_reason = Some("NOT_PLANNED".to_owned());
+            "Cancelled".clone_into(&mut issue.status);
+        }
         targets.push(Target {
             id: issue.id.clone(),
             title: issue.title.clone(),
@@ -374,9 +406,11 @@ fn operation_of(charged: &Charged, after: Option<&str>) -> &'static str {
         | "CREATED_BOARD_ITEMS"
         | "WRITE_FIELD_VALUES" => "copy",
         "ADD_COMMENTS" => "comment",
+        "ISSUE" | "ISSUE_DETAILS" if after == Some("ADD_COMMENTS") => "post-comment read",
         "FIELD_ITEMS" => "write-time listing of this host's items",
         "ISSUE_DETAILS" if after == Some("WRITE_TASKS") => "read-back",
-        "WRITE_TASKS" | "ISSUE_DETAILS" => "re-estimate",
+        // The expired target's reopen rides its re-estimate's entry of the one update-many.
+        "WRITE_TASKS" | "ISSUE_DETAILS" => "re-estimate and reopen",
         "rate_limit" => "quota reads",
         _ => "other",
     }
@@ -519,7 +553,8 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operation
         ..
     } = publish_on_full_allowance();
 
-    // All five operations written, and no governor wait.
+    // All five operations written, the expired target reopened beside its re-estimate, and no
+    // governor wait.
     let outcomes: Vec<(String, String)> = published["outcomes"]
         .as_array()
         .expect("outcomes")
@@ -531,14 +566,18 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operation
             )
         })
         .collect();
-    assert_eq!(outcomes.len(), 5, "{published}");
+    assert_eq!(outcomes.len(), 6, "{published}");
     assert_eq!(
         outcomes
             .iter()
             .filter(|(_, outcome)| ["created", "written"].contains(&outcome.as_str()))
             .count(),
-        5,
+        6,
         "every operation written: {published}"
+    );
+    assert!(
+        outcomes.contains(&("reopen".to_owned(), "written".to_owned())),
+        "the expired target is reopened: {published}"
     );
     assert_eq!(
         published["governor"],

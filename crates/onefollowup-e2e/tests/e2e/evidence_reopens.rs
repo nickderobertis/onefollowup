@@ -651,12 +651,64 @@ fn a_target_grooming_expires_after_prepare_is_reopened_after_the_comments() {
         "one post-comment status read and one further update-many: {published:#}"
     );
 
-    // Targets open with recent evidence, or expired when prepare read them: no such read.
-    let targets = [near("recent", 5.0), Target::expired("expired")];
+    // Targets open with recent evidence, expired when prepare read them, or closed done with
+    // old evidence: no such read.
+    let targets = [
+        near("recent", 5.0),
+        Target::expired("expired"),
+        Target {
+            status: "done",
+            ..near("done", 40.0)
+        },
+    ];
     let mut keyed = staged(KEYED, &targets);
     let mut unset = staged("host_label: build-host-1\n", &targets);
     let keyed_published = keyed.ok("publish", &["publish", "--batch", BATCH], "");
     let unset_published = unset.ok("publish", &["publish", "--batch", BATCH], "");
     assert_eq!(calls(&keyed_published), calls(&unset_published));
     reopened(&keyed, "expired");
+    assert_eq!(
+        held(&keyed, "done")["status"],
+        "done",
+        "a fixed ticket stays fixed"
+    );
+}
+
+#[test]
+fn a_reopen_its_store_answers_failed_for_its_item_is_receipted_and_not_sent_again() {
+    // Removed after prepare read it: the store answers the reopen's entry with an error of its
+    // own, not a refusal of the whole call, so that answer stands.
+    let mut world = staged("host_label: build-host-1\n", &[Target::expired("removed")]);
+    let path = world.root.join("followups-root/tasks/removed.md");
+    let text = std::fs::read_to_string(&path).expect("the ticket");
+    std::fs::remove_file(&path).expect("the ticket is removed");
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    let failed = [(
+        "followups:removed".to_owned(),
+        "failed".to_owned(),
+        "error".to_owned(),
+    )];
+    assert_eq!(reopens(&world), failed, "{published:#}");
+
+    // Put back, its comment's answer dropped: only the comment is sent again.
+    std::fs::write(&path, text).expect("the ticket is back");
+    let journal = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    let kept: Vec<String> = std::fs::read_to_string(&journal)
+        .expect("the journal")
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).expect("a receipt")["command"] != "comment"
+        })
+        .map(str::to_owned)
+        .collect();
+    std::fs::write(&journal, kept.join("\n") + "\n").expect("the journal, its comment unanswered");
+    let again = world.ok("publish", &["publish", "--batch", BATCH], "");
+    assert_eq!(count(&again, "update-many"), 0, "{again:#}");
+    assert_eq!(
+        evidence(&world, "removed"),
+        1,
+        "the comment landed: {again:#}"
+    );
+    assert_eq!(held(&world, "removed")["status"], "cancelled");
+    assert_eq!(reopens(&world), failed, "the reopen is receipted once");
 }

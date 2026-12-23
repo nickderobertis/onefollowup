@@ -435,6 +435,60 @@ pub fn a_batch_of_only_expiries_is_written_checked_and_published_once(runner: &d
     );
 }
 
+/// An expiry whose close landed and whose answer was lost — its receipt pending, nothing
+/// found — is confirmed by the re-run's status read: the ticket stands cancelled holding this
+/// batch's expiry record, so nothing is written to it again.
+pub fn an_expiry_whose_answer_was_lost_is_confirmed_by_the_rerun(runner: &dyn Runner) {
+    let (world, _) = world_of(KEYED, &[Filed::new("stale")]);
+    let prepared = world.json(runner, 0, &["groom", "prepare"]);
+    assert_eq!(prepared["expiring"], 1, "{prepared:#}");
+    let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+    let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+    assert_eq!(checked["problems"], json!([]), "{checked:#}");
+    let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(published["mismatched"], json!([]), "{published:#}");
+    assert_eq!(world.status("stale"), "cancelled");
+    let written = held(&world, "stale", &expiry_key()).expect("an expiry record");
+    assert_eq!(written["by"], json!(batch), "{written:#}");
+
+    let path = world.batch(&batch).join("receipts.json");
+    let mut receipts: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("receipts")).expect("JSON");
+    let mut lost = 0;
+    for ticket in receipts["tickets"].as_array_mut().expect("tickets") {
+        if ticket["ticket"] == World::qualified("stale") {
+            assert_eq!(ticket["outcome"], "closed", "{ticket:#}");
+            ticket["outcome"] = json!("pending");
+            ticket["found"] = Value::Null;
+            lost += 1;
+        }
+    }
+    assert_eq!(lost, 1, "{receipts:#}");
+    std::fs::write(&path, receipts.to_string()).expect("the answer lost");
+
+    let rerun = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(rerun["mismatched"], json!([]), "{rerun:#}");
+    assert!(
+        calls(&rerun).iter().all(|(op, _)| op != "update-many"),
+        "the landed expiry is not written again: {rerun:#}"
+    );
+    assert_eq!(world.status("stale"), "cancelled");
+    assert_eq!(
+        held(&world, "stale", &expiry_key()),
+        Some(written),
+        "the expiry record is the one the first publish wrote"
+    );
+    let receipted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("receipts")).expect("JSON");
+    let ticket = receipted["tickets"]
+        .as_array()
+        .expect("tickets")
+        .iter()
+        .find(|one| one["ticket"] == World::qualified("stale"))
+        .expect("its receipt");
+    assert_eq!(ticket["outcome"], "closed", "{ticket:#}");
+}
+
 /// `id`'s entry in the plan list `list`.
 fn planned<'a>(plan: &'a Value, list: &str, id: &str) -> &'a Value {
     plan[list]
@@ -697,6 +751,62 @@ pub fn unset_nothing_expires_and_a_rewritten_groom_record_rewrites_its_evidence_
     }
     assert_eq!(world.status("evidence-5-days"), "backlog");
     assert_eq!(world.status("person-reopened"), "backlog");
+}
+
+/// A reopen mark whose ticket a person changed after prepare listed it is answered
+/// version-moved and kept: the person's change stands, the record still names no reopen, and
+/// the board's other writes land.
+pub fn a_reopen_mark_on_a_ticket_changed_since_it_was_listed_is_kept(runner: &dyn Runner) {
+    let placed = [
+        Filed {
+            expiry: Some(json!({
+                "schema_version": 1,
+                "expired_at": days(20),
+                "latest_evidence_at": days(60),
+                "by": "plan-store-sweep",
+                "reopened_at": null,
+            })),
+            ..Filed::new("person-reopened")
+        },
+        // Selected, so the batch sends its board an update-many the mark rides.
+        Filed {
+            groomed_at: None,
+            comments: vec![days(3)],
+            ..Filed::new("selected")
+        },
+    ];
+    let (world, _) = world_of("{}\n", &placed);
+    let (batch, _) = prepared_and_checked(&world, runner);
+    world
+        .store()
+        .update_task(
+            &World::qualified("person-reopened"),
+            &TaskChange {
+                status: Some("todo".to_owned()),
+                ..TaskChange::default()
+            },
+        )
+        .expect("a person moves it");
+    let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+    assert_eq!(
+        calls(&published)
+            .iter()
+            .filter(|(op, _)| op == "update-many")
+            .count(),
+        1,
+        "{published:#}"
+    );
+    assert_eq!(
+        world.status("person-reopened"),
+        "todo",
+        "the person's change stands"
+    );
+    let held_expiry = held(&world, "person-reopened", &expiry_key()).expect("the expiry record");
+    assert_eq!(held_expiry["reopened_at"], Value::Null, "{held_expiry}");
+    assert!(
+        world.groom_record("selected").is_some(),
+        "the board's other write lands"
+    );
 }
 
 /// The tickets the window's floor leaves uncovered: each `groom` record and evidence record 90

@@ -17,6 +17,16 @@ fn a_batch_of_only_expiries_is_written_checked_and_published_once() {
 }
 
 #[test]
+fn an_expiry_whose_answer_was_lost_is_confirmed_by_the_rerun() {
+    expiry::an_expiry_whose_answer_was_lost_is_confirmed_by_the_rerun(&Binary);
+}
+
+#[test]
+fn a_reopen_mark_on_a_ticket_changed_since_it_was_listed_is_kept() {
+    expiry::a_reopen_mark_on_a_ticket_changed_since_it_was_listed_is_kept(&Binary);
+}
+
+#[test]
 fn an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish() {
     expiry::an_expiry_breaking_protection_is_refused_by_check_and_left_by_publish(&Binary);
 }

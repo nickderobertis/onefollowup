@@ -16,6 +16,10 @@
 //! …
 //! ```
 //!
+//! The body shows an image by referencing a file beside the ticket's own, `![alt](./<name>)`
+//! ([`assets`]): the file travels with the ticket as one of its assets, which a hosted
+//! destination uploads and shows.
+//!
 //! The record's `priority_estimate` and `board_estimate` are the tool's to write: a record
 //! without a `priority_estimate` is read as estimating `low` until `publish` writes the one
 //! its facts estimate.
@@ -35,6 +39,7 @@ use crate::config::{
 use crate::formats::markers::CommentMarker;
 use crate::formats::ticket::TicketRecord;
 use crate::formats::{Frequency, Level, Verdict, Versioned};
+use crate::store::{self, AssetFile};
 use crate::verify::render::{self, Common, TicketData};
 use crate::verify::template::{self, Located};
 
@@ -92,6 +97,48 @@ const LOCATION_SHAPE: &str =
     "`- <repository> `<path>`: <what this location does that breaks the guarantee>`";
 /// How a unit subsection is headed, as every refusal names it.
 const UNIT_SHAPE: &str = "`### <unit> — `<repository>``, with `` (`<package or path>`)`` after it when the unit is part of a repository";
+
+/// The files `body` references as `./<name>` — as onetaskgraph reads an asset reference —
+/// each read from `directory`, the one holding the ticket's file: what the ticket carries to
+/// its destination beside its body.
+///
+/// # Errors
+///
+/// One message per referenced file `directory` does not hold, or that cannot be read, naming
+/// it and where it belongs.
+pub fn assets(directory: &Path, body: &str) -> Result<Vec<AssetFile>, Vec<String>> {
+    let mut held = Vec::new();
+    let mut missing = Vec::new();
+    for name in store::asset_references(body) {
+        let path = directory.join(&name);
+        let read = match std::fs::read(&path) {
+            Ok(bytes) => AssetFile::new(&name, bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                "the body references ./{name}, which the ticket does not hold: put the file beside the ticket as {}, or remove the reference",
+                path.display()
+            )),
+            Err(error) => Err(format!(
+                "the body references ./{name}, and {} could not be read: {error}",
+                path.display()
+            )),
+        };
+        match read {
+            Ok(file) => held.push(file),
+            Err(message) => missing.push(message),
+        }
+    }
+    if missing.is_empty() {
+        Ok(held)
+    } else {
+        Err(missing)
+    }
+}
+
+/// The directory a ticket's files live in: the one holding its file.
+#[must_use]
+pub fn directory(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
 
 /// One ticket file, read as far as it reads.
 #[derive(Debug, Clone, PartialEq)]

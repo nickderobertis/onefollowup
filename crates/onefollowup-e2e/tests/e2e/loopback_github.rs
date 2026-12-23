@@ -28,6 +28,10 @@
 //! agent from a board whose Host and Owning runs text fields project each ticket record's
 //! owner (`loopback_comments`), every request at its published price.
 //!
+//! Every loopback also takes image uploads as GitHub's uploads host does
+//! (`POST /user-attachments/assets`, after `GET /repos/{owner}/{repo}` names the repository's
+//! numeric id), serving each at a URL of its own origin, and records each ([`Upload`]).
+//!
 //! Grown from the loopback `crates/onefollowup/tests/governor_loopback.rs` serves in process;
 //! onetaskgraph's own loopback board is not published for other repositories to use.
 
@@ -103,6 +107,19 @@ struct Held {
     /// The project ids each request of `received` would write to, on a filing loopback: none
     /// for a read.
     written: Vec<Vec<String>>,
+    /// Every image uploaded, in order.
+    uploads: Vec<Upload>,
+}
+
+/// One image GitHub's uploads host took: what the upload named and carried, and the URL it
+/// answered it is served at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub name: String,
+    pub content_type: String,
+    pub repository_id: String,
+    pub bytes: Vec<u8>,
+    pub url: String,
 }
 
 /// One request the loopback answered, as it charged it.
@@ -396,6 +413,11 @@ impl LoopbackGitHub {
             .unwrap_or_default()
     }
 
+    /// Every image uploaded so far, in order.
+    pub fn uploads(&self) -> Vec<Upload> {
+        self.held.lock().expect("the log").uploads.clone()
+    }
+
     pub fn received(&self) -> Vec<Received> {
         self.held.lock().expect("the log").received.clone()
     }
@@ -462,6 +484,7 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             return;
         }
         let mut length = 0;
+        let mut host = String::new();
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -470,13 +493,30 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             if header == "\r\n" {
                 break;
             }
-            if let Some(value) = header.to_lowercase().strip_prefix("content-length:") {
+            let lowered = header.to_lowercase();
+            if let Some(value) = lowered.strip_prefix("content-length:") {
                 length = value.trim().parse().unwrap_or(0);
+            }
+            if lowered.starts_with("host:") {
+                host = header["host:".len()..].trim().to_owned();
             }
         }
         let mut body = vec![0; length];
         if reader.read_exact(&mut body).is_err() {
             return;
+        }
+        if let Some((content_type, bytes)) = attachment(&line, &host, body.clone(), held) {
+            if write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                bytes.len()
+            )
+            .and_then(|()| writer.write_all(&bytes))
+            .is_err()
+            {
+                return;
+            }
+            continue;
         }
         let (boards, period) = {
             let held = held.lock().expect("the log");
@@ -516,7 +556,7 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                 "public"
             };
             (
-                json!({"full_name": repository, "visibility": visibility}),
+                json!({"id": 4242, "full_name": repository, "visibility": visibility}),
                 window,
             )
         } else if rate_limit {
@@ -736,6 +776,52 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             return;
         }
     }
+}
+
+/// Answer the request `line` when it is one to GitHub's uploads host or one reading what it
+/// serves, as `(content type, body)`: an upload, `POST /user-attachments/assets` with its
+/// `name`, `content_type` and `repository_id` and the image's bytes as its body, is recorded and
+/// answered the URL — on `host` — it is served at; a read of that URL answers the bytes. Any
+/// other request is not this function's to answer.
+fn attachment(
+    line: &str,
+    host: &str,
+    body: Vec<u8>,
+    held: &Mutex<Held>,
+) -> Option<(String, Vec<u8>)> {
+    const PATH: &str = "/user-attachments/assets";
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next()?, parts.next()?);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut held = held.lock().expect("the log");
+    if method == "POST" && path == PATH {
+        let asked = |key: &str| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.replace("%2F", "/"))
+                .unwrap_or_default()
+        };
+        let url = format!("http://{host}{PATH}/{}", held.uploads.len() + 1);
+        held.uploads.push(Upload {
+            name: asked("name"),
+            content_type: asked("content_type"),
+            repository_id: asked("repository_id"),
+            bytes: body,
+            url: url.clone(),
+        });
+        return Some((
+            "application/json".to_owned(),
+            json!({"url": url}).to_string().into_bytes(),
+        ));
+    }
+    if method == "GET" && path.starts_with(&format!("{PATH}/")) {
+        let url = format!("http://{host}{path}");
+        let upload = held.uploads.iter().find(|upload| upload.url == url)?;
+        return Some((upload.content_type.clone(), upload.bytes.clone()));
+    }
+    None
 }
 
 /// Add the comment `input` asks for, and answer what `addComment` answers.

@@ -88,6 +88,7 @@ impl Process {
                         repositories: Vec::new(),
                         metadata: BTreeMap::new(),
                         assignee: None,
+                        assets: Vec::new(),
                     })
                     .unwrap()
                     .id

@@ -24,7 +24,7 @@ use crate::error::Error;
 use crate::formats::batch::BatchState;
 use crate::formats::outbox::{Outbox, StagedWrite};
 use crate::formats::receipts::{BoundaryDetail, BoundarySurface};
-use crate::store::{NewTask, PlannedScreen, ScreenWord, Store, TaskChange};
+use crate::store::{AssetFile, NewTask, PlannedScreen, ScreenWord, Store, TaskChange};
 use crate::verify::check::named;
 use crate::verify::context::Batch;
 use crate::verify::decide::{self, Decision};
@@ -202,18 +202,21 @@ pub fn write_draft(
         .then(|| decision.assignee.clone())
         .flatten();
     let written = match state.tickets.get(&decision.slug) {
-        Some(item) => store.update_task(
-            item,
-            &TaskChange {
-                title: Some(title.to_owned()),
-                body: Some(decision.body.clone()),
-                status: Some(status),
-                priority: Some(priority),
-                repositories: Some(vec![decision.record.repository.clone()]),
-                metadata,
-                assignee,
-            },
-        )?,
+        Some(item) => {
+            holds_assets(store, item, decision)?;
+            store.update_task(
+                item,
+                &TaskChange {
+                    title: Some(title.to_owned()),
+                    body: Some(decision.body.clone()),
+                    status: Some(status),
+                    priority: Some(priority),
+                    repositories: Some(vec![decision.record.repository.clone()]),
+                    metadata,
+                    assignee,
+                },
+            )?
+        }
         None => store.create_task(&NewTask {
             source: drafts,
             project: state.project.clone(),
@@ -225,12 +228,34 @@ pub fn write_draft(
             repositories: vec![decision.record.repository.clone()],
             metadata,
             assignee,
+            assets: decision.assets.clone(),
         })?,
     };
     state
         .tickets
         .insert(decision.slug.clone(), written.id.clone());
     Ok(written.id)
+}
+
+/// Refuse to update the drafts-source `item` of `decision`'s ticket — one an earlier publish
+/// wrote — when an image the ticket carries is not the one `item` holds: a task's files are
+/// written when it is created, and an update writes its content alone, so the copy would carry
+/// the files `item` was created with. A ticket carrying no image reads nothing.
+fn holds_assets(store: &Store, item: &str, decision: &Decision) -> Result<(), Error> {
+    if !decision.assets.iter().any(AssetFile::is_image) {
+        return Ok(());
+    }
+    let held = store.task_assets(item)?;
+    for file in decision.assets.iter().filter(|file| file.is_image()) {
+        if !held.contains(file) {
+            return Err(Error::Refused(format!(
+                "the ticket `{slug}`'s image ./{name} is not the one its drafts-source item {item} holds: the item was written with the ticket's files as they were when it was first published, and an update writes its content alone; nothing was copied\nnext: put back ./{name} as it was when the ticket was first published",
+                slug = decision.slug,
+                name = file.name(),
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Make sure the batch's project is in the drafts source, as `publish` does before writing a

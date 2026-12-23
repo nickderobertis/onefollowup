@@ -597,3 +597,46 @@ fn a_sealed_configuration_is_named_to_the_export_command() {
     );
     assert_eq!(sealed.items("drafts").len(), 1);
 }
+
+/// A domain's export check reads a draft's title, body and fields alone, so a draft from a
+/// confidentiality domain refuses `--asset` before that check runs and files nothing: an
+/// image it carried would leave the domain unchecked. Without the asset it is filed.
+#[test]
+fn a_domain_draft_refuses_an_asset_and_files_nothing() {
+    let w = world(0);
+    let image = w.root.join("WORKING_DIRECTORY_CANARY/shot.png");
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\nASSET_CANARY").unwrap();
+    let output = w
+        .command_in(image.parent().unwrap())
+        .arg("--config")
+        .arg(w.root.join("onefollowup.yaml"))
+        .arg("--store")
+        .arg(&w.root)
+        .args(args("node"))
+        .arg("--asset")
+        .arg(&image)
+        .write_stdin("BODY_CANARY ![shot](./shot.png)\n")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "onefollowup: a draft from a confidentiality domain carries no file: the domain's export check reads its title, body and fields alone; nothing was written\nnext: draft it without --asset\n"
+    );
+    assert!(
+        !w.root.join("WORKING_DIRECTORY_CANARY/exported").exists(),
+        "the export check never ran"
+    );
+    assert!(w.items("drafts").is_empty());
+    assert!(!w.root.join("drafts-root/projects/domain-batch.md").exists());
+
+    let output = run(&w, "node", "BODY_CANARY\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(w.items("drafts").len(), 1);
+}

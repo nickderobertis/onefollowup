@@ -1,8 +1,9 @@
 //! `draft`: record one draft in the drafts source, under the batch's project, with the
-//! caller's author label and stamps.
+//! caller's author label, stamps and files.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -11,7 +12,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::formats::Versioned;
 use crate::formats::draft::{Author, AuthorKind, Dispatch, DraftRecord, DraftsProjectRecord};
-use crate::store::{NewTask, Store, StoreError, Visibility};
+use crate::store::{self, AssetFile, NewTask, Store, StoreError, Visibility};
 use crate::verify::context::Batch;
 use crate::verify::ticket::{ORIGIN, TITLE_LIMIT};
 
@@ -155,6 +156,7 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
             "a draft's body, read from stdin, is empty".to_owned(),
         ));
     }
+    let assets = assets(&args.assets, &body)?;
     let author = author(args.author.as_deref(), &stamps)?;
     let stamp = |key: &str| stamps.get(key).cloned().filter(|value| !value.is_empty());
     let mut record = DraftRecord {
@@ -175,6 +177,11 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
     };
     let body = body.trim().to_owned() + "\n";
     if let Some(domain) = std::env::var_os("ONEHARNESS_DOMAIN") {
+        if !assets.is_empty() {
+            return Err(Error::Refused(
+                "a draft from a confidentiality domain carries no file: the domain's export check reads its title, body and fields alone; nothing was written\nnext: draft it without --asset".to_owned(),
+            ));
+        }
         record.dispatch.cwd.clear();
         record.dispatch.scratch = None;
         record.dispatch.session = None;
@@ -209,6 +216,7 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
             repositories: vec![args.repository],
             metadata: BTreeMap::from([(batch.draft_key(), json(&record.render()))]),
             assignee: None,
+            assets,
         })
         .map_err(|error| private_draft(error, &store, source))?;
     Ok(Drafted {
@@ -217,6 +225,56 @@ pub fn run(settings: &Settings, args: DraftArgs) -> Result<Drafted, Error> {
         draft: created.id,
         path: created.path.unwrap_or_default(),
     })
+}
+
+/// The files `paths` name, each under its own file name, held to `body`: every file it
+/// references as `./<name>` given, and every file given referenced — refused before anything is
+/// written, naming the file.
+fn assets(paths: &[PathBuf], body: &str) -> Result<Vec<AssetFile>, Error> {
+    let mut files: Vec<AssetFile> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes = std::fs::read(path).map_err(|error| {
+            Error::Refused(format!(
+                "the asset {} could not be read: {error}; nothing was written",
+                path.display()
+            ))
+        })?;
+        let file = AssetFile::new(&name, bytes).map_err(|error| {
+            Error::Refused(format!(
+                "the asset {} is refused: {error}; nothing was written",
+                path.display()
+            ))
+        })?;
+        if files.iter().any(|held| held.name() == file.name()) {
+            return Err(Error::Refused(format!(
+                "two assets are named {name}: a draft holds each file under its own name, so rename one; nothing was written"
+            )));
+        }
+        files.push(file);
+    }
+    let referenced = store::asset_references(body);
+    if let Some(file) = files
+        .iter()
+        .find(|file| !referenced.iter().any(|name| name == file.name()))
+    {
+        return Err(Error::Refused(format!(
+            "the asset {name} is not referenced by the draft's body; nothing was written\nnext: reference it as `![<alt>](./{name})`, or drop that --asset",
+            name = file.name()
+        )));
+    }
+    if let Some(name) = referenced
+        .iter()
+        .find(|name| !files.iter().any(|file| file.name() == name.as_str()))
+    {
+        return Err(Error::Refused(format!(
+            "the draft's body references ./{name}, which it does not carry; nothing was written\nnext: give the file with --asset <PATH> naming a file called {name}, or remove the reference"
+        )));
+    }
+    Ok(files)
 }
 
 fn json(text: &str) -> Value {

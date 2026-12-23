@@ -40,6 +40,7 @@ mod takeover_writes;
 mod template_data;
 mod template_edges;
 mod template_refusals;
+mod ticket_images;
 mod world;
 
 #[allow(

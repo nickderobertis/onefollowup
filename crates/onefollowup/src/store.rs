@@ -33,9 +33,10 @@ use onetaskgraph_core::{
     StatusPolicy, TaskCreate, TaskRequest, UpdateBatch, UpdateBatchItem,
 };
 use onetaskgraph_plugin_api::{
-    AuthorKind, Classification, CommentBody, GatedRequest, LinkDirection, Location, MetadataKey,
-    MetadataMatch, NativeId, Priority, QuotaReading, ReportedCost, Repository, RequestGate,
-    SourceError, SourceName, Status, StatusCategory, Task, TaskLink, TaskUpdate,
+    AssetName, AssetPayload, AuthorKind, Classification, CommentBody, GatedRequest, LinkDirection,
+    Location, MetadataKey, MetadataMatch, NativeId, Priority, QuotaReading, ReportedCost,
+    Repository, RequestGate, SourceError, SourceName, Status, StatusCategory, Task, TaskLink,
+    TaskUpdate,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -169,7 +170,7 @@ pub struct Source {
 pub struct StoreOperation {
     /// The call: `list`, `find`, `read`, `copy`, `comment-add-many`, `update-many`, `create-task`,
     /// `update-task`, `create-project`, `relations`, `parent-set-many`, `link-add-many`,
-    /// `comments-since`, `comment-edit`, `locate` (where a refused copy's tasks land) or
+    /// `comments-since`, `comment-edit`, `task-assets` (the files a task holds), `locate` (where a refused copy's tasks land) or
     /// `screen` (which reaches no destination).
     pub op: String,
     /// The source it reached; for a call over several, their names joined by `,`.
@@ -384,6 +385,65 @@ pub struct NewTask {
     pub metadata: BTreeMap<String, Value>,
     /// The one person it is assigned to, for a source holding assignees.
     pub assignee: Option<String>,
+    /// The files it carries, each referenced by its body as `./<name>`: an image a hosted
+    /// destination uploads and shows, a copy carrying them on.
+    pub assets: Vec<AssetFile>,
+}
+
+/// One file a record carries beside its content, which references it as `./<name>`: an image
+/// referenced as `![alt](./<name>)`, or another file linked as `[text](./<name>)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetFile {
+    name: AssetName,
+    bytes: Vec<u8>,
+}
+
+impl AssetFile {
+    /// The file `name` holding `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Invalid`] naming `name` when it is not a bare file name with an extension
+    /// the store takes — no directory, whitespace or parenthesis in it.
+    pub fn new(name: &str, bytes: Vec<u8>) -> Result<Self, StoreError> {
+        Ok(Self {
+            name: AssetName::new(name).map_err(StoreError::Invalid)?,
+            bytes,
+        })
+    }
+
+    /// The name its record references it by.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Its bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether it is an image, by its name's extension, rather than another file.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        self.name.is_image()
+    }
+
+    fn payload(&self) -> AssetPayload {
+        AssetPayload::of(self.name.clone(), self.bytes.clone())
+    }
+}
+
+/// The names of the files `content` references as `./<name>`, each once, in the order it first
+/// references them — onetaskgraph's own reading of an asset reference: an image's
+/// `![alt](./<name>)` and a file's `[text](./<name>)`, outside code.
+#[must_use]
+pub fn asset_references(content: &str) -> Vec<String> {
+    onetaskgraph_plugin_api::asset_references(content)
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
 
 /// A change to one task: every field named is written, the rest kept.
@@ -1797,7 +1857,7 @@ impl Store {
             depends_on: Vec::new(),
             delivers: Vec::new(),
             metadata: metadata_keys(&task.metadata)?,
-            assets: Vec::new(),
+            assets: task.assets.iter().map(AssetFile::payload).collect(),
             classification: Classification::Public,
             assignee: task.assignee.clone(),
         };
@@ -1828,6 +1888,32 @@ impl Store {
             )?;
         }
         Ok(item)
+    }
+
+    /// The files the task `id` holds beside its content, as its source holds them, in the
+    /// order its content first references them: onetaskgraph's `Engine::task_assets`, one read
+    /// of that source, recorded as a `task-assets` operation.
+    ///
+    /// # Errors
+    ///
+    /// The store's refusal: a task it does not hold, or a source that could not answer.
+    pub fn task_assets(&self, id: &str) -> Result<Vec<AssetFile>, StoreError> {
+        let global = global(id)?;
+        let source = global.source.to_string();
+        let held = self.send(
+            &[source.as_str()],
+            Kind::Read,
+            self.engine.task_assets(&global),
+        );
+        self.count("task-assets", &source, 1);
+        Ok(held
+            .map_err(|error| Self::failed("an asset read", &source, error))?
+            .into_iter()
+            .map(|asset| AssetFile {
+                name: asset.name,
+                bytes: asset.bytes,
+            })
+            .collect())
     }
 
     /// Write `change` to the task `id`.

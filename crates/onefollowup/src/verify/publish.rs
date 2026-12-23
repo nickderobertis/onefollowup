@@ -10,6 +10,10 @@
 //! each edge receipted. An existing item the batch relates, or whose estimate its related
 //! tickets now move, is re-estimated in the same `update-many`, which also carries each
 //! existing item's assignee, held to what onefollowup last wrote there.
+//!
+//! An evidence comment on an expired ticket reopens it in that `update-many` (see
+//! [`crate::verify::reopen`]); after the comments, one status read and one more `update-many` per
+//! board reopen any target grooming expired meanwhile, made only when a target was near expiry.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,13 +33,14 @@ use crate::formats::receipts::{AWAITING_TAKEOVER, HELD_TO_BOARD, REASSIGNED_AWAY
 use crate::formats::receipts::{
     AssignAction, AssignOutcome, BOUNDARY_REFUSED, BoundaryDetail, BoundarySurface, CommentOutcome,
     Condition, CopyAction, CopyOutcome, EdgeAction, EdgeStore, Outcome, ReEstimateOutcome,
-    ReEstimateWrite, Receipt, ReceiptError, ReceiptResult, ReceiptStatus, RelateOutcome, WriteKind,
+    ReEstimateWrite, Receipt, ReceiptError, ReceiptJournal, ReceiptResult, ReceiptStatus,
+    RelateOutcome, ReopenAction, ReopenOutcome, WriteKind,
 };
 use crate::formats::ticket::{Edge as RecordEdge, TicketRecord};
 use crate::formats::{HeldPriority, Level};
 use crate::store::{
     CommentPost, Copied, CopyBatch, EdgeAnswer, EdgeWrite, HeldUpdate, PlannedScreen, ScreenWord,
-    Store, StoreError, WriteState,
+    Store, StoreError, StoreItem, WriteState,
 };
 use crate::verify::check::{self, named};
 use crate::verify::command;
@@ -44,6 +49,7 @@ use crate::verify::decide::{self, Bound, Decision, priority_of};
 use crate::verify::journal;
 use crate::verify::landing::{self, Landing, Recorded, Standing};
 use crate::verify::relations::{self, End, Graph, Scope};
+use crate::verify::reopen::{self, Reopen};
 use crate::verify::routes::{self, Facts};
 use crate::verify::screen;
 use crate::verify::ticket;
@@ -303,6 +309,7 @@ fn receipt_error(receipt: &Receipt) -> Option<&ReceiptError> {
         Outcome::ReEstimate(estimate) => estimate.error.as_ref(),
         Outcome::Relate(edge) => edge.error.as_ref(),
         Outcome::Assign(assign) => assign.error.as_ref(),
+        Outcome::Reopen(reopen) => reopen.error.as_ref(),
     }
 }
 
@@ -474,7 +481,15 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
     }
     let mut bound = journal::bound(&journal);
     let mut opened: Option<Store> = None;
-    let resumed = resume(&batch, &recorded, &mut bound, &mut opened, &mut pending)?;
+    let mut read_back: BTreeMap<String, StoreItem> = BTreeMap::new();
+    let resumed = resume(
+        &batch,
+        &recorded,
+        &mut bound,
+        &mut opened,
+        &mut pending,
+        &mut read_back,
+    )?;
     let mut writes = staged.writes.clone();
     // What a passing check held of each write sent, carried into this publish's record; a
     // resumed copy whose ticket changed since is withheld, as is a legacy one whose content
@@ -1009,8 +1024,20 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
             })
         })
         .collect();
-    let withheld = updates(&publishing, assignments, &mut answers);
+    let now = chrono::Utc::now();
+    let reopens = reopens(
+        &batch,
+        &state,
+        &outbox,
+        &journal,
+        &read_back,
+        &now,
+        &mut answers,
+    );
+    let carried: BTreeSet<String> = reopens.iter().map(|one| one.item.clone()).collect();
+    let withheld = updates(&publishing, assignments, reopens, &mut answers);
     comments(&batch, &outbox, &store, &withheld, &mut answers);
+    overdue(&publishing, &journal, &carried, &now, &mut answers);
     edges(&publishing, &mut answers);
 
     let Answers {
@@ -1075,6 +1102,7 @@ fn resume(
     bound: &mut Bound,
     opened: &mut Option<Store>,
     pending: &mut Pending,
+    read_back: &mut BTreeMap<String, StoreItem>,
 ) -> Result<Vec<Recorded>, Error> {
     let asked: Vec<&Recorded> = recorded
         .iter()
@@ -1084,7 +1112,8 @@ fn resume(
         Vec::new()
     } else {
         let store = batch.store()?;
-        let landings = landing::read_back(batch, &store, bound, &asked);
+        let (landings, found) = landing::read_back_reading(batch, &store, bound, &asked);
+        *read_back = found;
         *opened = Some(store);
         landings
     };
@@ -1437,10 +1466,361 @@ fn implied(publishing: &Publishing<'_, '_>) -> IndexMap<String, Vec<RecordEdge>>
     implied
 }
 
-/// One write of an item's `update-many`, and what its answer is receipted as.
+/// One write of an item's `update-many`, and what its answer is receipted as: a re-estimate
+/// carries the reopen of its item where its evidence comment owes one.
 enum Entry {
-    ReEstimate(usize, HeldUpdate, ReEstimateOutcome),
+    ReEstimate(usize, HeldUpdate, ReEstimateOutcome, Option<Box<Reopen>>),
     Assign(usize, HeldUpdate, Box<Assignment>),
+    Reopen(HeldUpdate, Box<Reopen>),
+}
+
+impl Entry {
+    /// Where it goes in its `update-many`: a reopen first, each assignee last, after the item's
+    /// other writes, which hold to its version.
+    fn order(&self) -> u8 {
+        match self {
+            Self::Reopen(..) => 0,
+            Self::ReEstimate(..) => 1,
+            Self::Assign(..) => 2,
+        }
+    }
+
+    fn update(&self) -> &HeldUpdate {
+        match self {
+            Self::ReEstimate(_, update, ..)
+            | Self::Assign(_, update, _)
+            | Self::Reopen(update, _) => update,
+        }
+    }
+}
+
+/// Each reopen the batch's evidence comments owe, from prepare's read of each target and the
+/// journal: an expired target not answered before, unless the read-back of a resumed publish
+/// finds it reopened, its answer lost — receipted confirmed, never sent again. A target whose
+/// expiry record this does not read is receipted with why.
+fn reopens(
+    batch: &Batch<'_>,
+    state: &BatchState,
+    outbox: &Outbox,
+    journal: &ReceiptJournal,
+    read_back: &BTreeMap<String, StoreItem>,
+    now: &chrono::DateTime<chrono::Utc>,
+    answers: &mut Answers,
+) -> Vec<Reopen> {
+    let mut owed: Vec<Reopen> = Vec::new();
+    for (index, write) in outbox.writes.iter().enumerate() {
+        let StagedWrite::Comment {
+            item, root_cause, ..
+        } = write
+        else {
+            continue;
+        };
+        if reopen::answered(journal, item)
+            || owed.iter().any(|one| one.item == *item)
+            || answers.receipts.iter().any(|(_, receipt)| {
+                receipt.card.as_deref() == Some(item.as_str())
+                    && matches!(receipt.outcome, Outcome::Reopen(_))
+            })
+        {
+            continue;
+        }
+        let Some(read) = decide::read_of(state, item) else {
+            continue;
+        };
+        let carried = Reopen {
+            index,
+            item: item.clone(),
+            root_cause: root_cause.clone(),
+            version: read.item.version.clone(),
+            record: match reopen::standing(batch.config, &read.item) {
+                reopen::Standing::Expired(record) => record.reopened(now),
+                reopen::Standing::Unreadable(why) => {
+                    let message = format!(
+                        "{item} is closed with an expiry record this does not read ({why}), so its evidence does not reopen it"
+                    );
+                    answers.push(
+                        index,
+                        reopen_receipt(
+                            batch,
+                            item,
+                            root_cause,
+                            ReopenAction::Left,
+                            None,
+                            Some(reopen::error(reopen::UNREADABLE, message.clone())),
+                        ),
+                        outcome(
+                            index,
+                            StagedOp::Reopen,
+                            Some(item.clone()),
+                            reopen::UNREADABLE,
+                            Some(message),
+                        ),
+                    );
+                    continue;
+                }
+                reopen::Standing::Not => continue,
+            },
+        };
+        if read_back
+            .get(item)
+            .is_some_and(|found| reopen::reads_reopened(batch.config, found))
+        {
+            answers.push(
+                index,
+                reopen_receipt(
+                    batch,
+                    item,
+                    root_cause,
+                    ReopenAction::Confirmed,
+                    read_back.get(item).and_then(|found| found.version.clone()),
+                    None,
+                ),
+                outcome(
+                    index,
+                    StagedOp::Reopen,
+                    Some(item.clone()),
+                    "confirmed",
+                    None,
+                ),
+            );
+            continue;
+        }
+        owed.push(carried);
+    }
+    owed
+}
+
+/// A reopen's receipt.
+fn reopen_receipt(
+    batch: &Batch<'_>,
+    item: &str,
+    root_cause: &str,
+    action: ReopenAction,
+    version: Option<String>,
+    error: Option<ReceiptError>,
+) -> Receipt {
+    Receipt {
+        batch: batch.batch.clone(),
+        ticket: None,
+        card: Some(item.to_owned()),
+        outcome: Outcome::Reopen(ReopenOutcome {
+            root_cause: root_cause.to_owned(),
+            action,
+            version,
+            error,
+        }),
+    }
+}
+
+/// Receipt `reopen` by its `update-many`'s answer: `word` and `error` as the entry it rode in was
+/// receipted, `version` what the write left.
+fn answer_reopen(
+    batch: &Batch<'_>,
+    reopen: &Reopen,
+    word: &str,
+    error: Option<String>,
+    version: Option<String>,
+    answers: &mut Answers,
+) {
+    let action = match (word, &error) {
+        (_, None) => ReopenAction::Written,
+        ("version-moved" | "held", _) => ReopenAction::Left,
+        _ => ReopenAction::Failed,
+    };
+    answers.push(
+        reopen.index,
+        reopen_receipt(
+            batch,
+            &reopen.item,
+            &reopen.root_cause,
+            action,
+            version.filter(|_| error.is_none()),
+            error
+                .as_ref()
+                .map(|message| reopen::error(word, message.clone())),
+        ),
+        outcome(
+            reopen.index,
+            StagedOp::Reopen,
+            Some(reopen.item.clone()),
+            word,
+            error,
+        ),
+    );
+}
+
+/// After the comments: one status read per board of the targets whose comment landed and that
+/// prepare read open and near expiry, or whose reopen found them changed since prepare read
+/// them, then one `update-many` per board reopening each that read finds expired, held to its
+/// version. Neither is sent without such a target.
+fn overdue(
+    publishing: &Publishing<'_, '_>,
+    journal: &ReceiptJournal,
+    carried: &BTreeSet<String>,
+    now: &chrono::DateTime<chrono::Utc>,
+    answers: &mut Answers,
+) {
+    let Publishing {
+        batch,
+        state,
+        outbox,
+        store,
+        ..
+    } = publishing;
+    let moved: BTreeSet<String> = answers
+        .receipts
+        .iter()
+        .filter(|(_, receipt)| {
+            matches!(&receipt.outcome, Outcome::Reopen(one)
+                if one.action == ReopenAction::Left
+                    && one.error.as_ref().is_some_and(|error| error.kind == reopen::VERSION_MOVED))
+        })
+        .filter_map(|(_, receipt)| receipt.card.clone())
+        .collect();
+    let mut by_source: BTreeMap<String, Vec<(usize, String, String)>> = BTreeMap::new();
+    for (index, write) in outbox.writes.iter().enumerate() {
+        let StagedWrite::Comment {
+            item, root_cause, ..
+        } = write
+        else {
+            continue;
+        };
+        let landed = answers.outcomes.iter().any(|one| {
+            one.index == index && one.op == StagedOp::Comment && one.outcome == "written"
+        });
+        let wanted = moved.contains(item)
+            || (!carried.contains(item)
+                && !reopen::answered(journal, item)
+                && reopen::near_expiry(batch.config, state, item, now));
+        if !landed || !wanted || by_source.values().flatten().any(|(_, one, _)| one == item) {
+            continue;
+        }
+        let source = item
+            .split_once(':')
+            .map(|(source, _)| source.to_owned())
+            .unwrap_or_default();
+        by_source
+            .entry(source)
+            .or_default()
+            .push((index, item.clone(), root_cause.clone()));
+    }
+    for (source, targets) in by_source {
+        let ids: Vec<String> = targets.iter().map(|(_, item, _)| item.clone()).collect();
+        let phase = store.phase(
+            "publish",
+            "post-comment read",
+            &format!("{} items near expiry on {source}", ids.len()),
+        );
+        let read = store.read(&ids, false);
+        phase.finish();
+        let Ok(read) = read else {
+            // Unread, the targets stand as found; grooming's next pass reads their evidence.
+            continue;
+        };
+        let mut owed: Vec<Reopen> = Vec::new();
+        for ((index, item, root_cause), found) in targets.iter().zip(read) {
+            let Some(found) = found.item else {
+                continue;
+            };
+            match reopen::standing(batch.config, &found) {
+                reopen::Standing::Expired(record) => owed.push(Reopen {
+                    index: *index,
+                    item: item.clone(),
+                    root_cause: root_cause.clone(),
+                    version: found.version.clone(),
+                    record: record.reopened(now),
+                }),
+                reopen::Standing::Unreadable(why) => {
+                    let message = format!(
+                        "{item} is closed with an expiry record this does not read ({why}), so its evidence does not reopen it"
+                    );
+                    answers.push(
+                        *index,
+                        reopen_receipt(
+                            batch,
+                            item,
+                            root_cause,
+                            ReopenAction::Left,
+                            None,
+                            Some(reopen::error(reopen::UNREADABLE, message.clone())),
+                        ),
+                        outcome(
+                            *index,
+                            StagedOp::Reopen,
+                            Some(item.clone()),
+                            reopen::UNREADABLE,
+                            Some(message),
+                        ),
+                    );
+                }
+                reopen::Standing::Not => {}
+            }
+        }
+        if owed.is_empty() {
+            continue;
+        }
+        let updates: Vec<HeldUpdate> = owed
+            .iter()
+            .map(|one| {
+                let (status, metadata) = reopen::write(batch.config, one);
+                HeldUpdate {
+                    item: one.item.clone(),
+                    if_version: one.version.clone(),
+                    status: Some(status),
+                    metadata,
+                    ..HeldUpdate::default()
+                }
+            })
+            .collect();
+        let phase = store.phase(
+            "publish",
+            "reopen",
+            &format!("{} expired items on {source}", updates.len()),
+        );
+        let answered = store.update_many(&source, &updates);
+        phase.finish();
+        for (at, one) in owed.iter().enumerate() {
+            let (word, error, version) = answer_word(&answered, at, None);
+            answer_reopen(batch, one, &word, error, version, answers);
+        }
+    }
+}
+
+/// The word, error and resulting version the `update-many` answer `answered` gives its entry
+/// `at`; `held` words a `held` answer.
+fn answer_word(
+    answered: &Result<Vec<crate::store::BatchAnswer>, StoreError>,
+    at: usize,
+    held: Option<String>,
+) -> (String, Option<String>, Option<String>) {
+    let answer = answered.as_ref().ok().and_then(|answers| answers.get(at));
+    match (answered, answer) {
+        (Err(error), _) => ("store-refused".to_owned(), Some(error.to_string()), None),
+        (Ok(_), None) => (
+            "unanswered".to_owned(),
+            Some("the update answered nothing".to_owned()),
+            None,
+        ),
+        (Ok(_), Some(answer)) => (
+            refused_word(answer),
+            match answer.outcome.as_str() {
+                "written" => None,
+                "version-moved" => Some(format!(
+                    "{} moved to version {} since it was read, so nothing was written over the change",
+                    answer.item,
+                    answer.current_version.clone().unwrap_or_default()
+                )),
+                "held" => Some(held.unwrap_or_else(|| {
+                    format!(
+                        "{} no longer holds what it was read at, so nothing was written",
+                        answer.item
+                    )
+                })),
+                _ => Some(answer.reason.clone().unwrap_or_default()),
+            },
+            answer.version.clone(),
+        ),
+    }
 }
 
 /// One `update-many` per source: each staged re-estimate, each item the batch's edges reach,
@@ -1452,6 +1832,7 @@ enum Entry {
 fn updates(
     publishing: &Publishing<'_, '_>,
     assignments: Vec<Assignment>,
+    reopens: Vec<Reopen>,
     answers: &mut Answers,
 ) -> Vec<(String, String, String)> {
     let Publishing {
@@ -1719,7 +2100,7 @@ fn updates(
                 record: record.clone(),
             });
         let entries = by_source.entry(source_of(&item)).or_default();
-        entries.push(Entry::ReEstimate(index, update, summary));
+        entries.push(Entry::ReEstimate(index, update, summary, None));
         if let Some(assignment) = assignment {
             entries.push(assign_entry(batch, store, assignment));
         }
@@ -1730,15 +2111,45 @@ fn updates(
             .or_default()
             .push(assign_entry(batch, store, assignment));
     }
-    for (source, mut entries) in by_source {
-        // Each assignee is written after the item's other writes, which hold to its version.
-        entries.sort_by_key(|entry| matches!(entry, Entry::Assign(..)));
-        let updates: Vec<HeldUpdate> = entries
+    // Each reopen rides its item's re-estimate where one is sent, and is an entry of its own
+    // otherwise — beside a withheld re-estimate among them, since the board's fields never hold
+    // evidence. One whose comment its route's command withheld is withheld with it.
+    for reopen in reopens {
+        if withheld
             .iter()
-            .map(|entry| match entry {
-                Entry::ReEstimate(_, update, _) | Entry::Assign(_, update, _) => update.clone(),
-            })
-            .collect();
+            .any(|(item, kind, _)| *item == reopen.item && kind == ROUTE_COMMAND_FAILED)
+        {
+            continue;
+        }
+        let (status, metadata) = reopen::write(batch.config, &reopen);
+        let entries = by_source.entry(source_of(&reopen.item)).or_default();
+        let estimate = entries.iter_mut().find_map(|entry| match entry {
+            Entry::ReEstimate(_, update, _, carried) if update.item == reopen.item => {
+                Some((update, carried))
+            }
+            _ => None,
+        });
+        match estimate {
+            Some((update, carried)) => {
+                update.status = Some(status);
+                update.metadata.extend(metadata);
+                *carried = Some(Box::new(reopen));
+            }
+            None => entries.push(Entry::Reopen(
+                HeldUpdate {
+                    item: reopen.item.clone(),
+                    if_version: reopen.version.clone(),
+                    status: Some(status),
+                    metadata,
+                    ..HeldUpdate::default()
+                },
+                Box::new(reopen),
+            )),
+        }
+    }
+    for (source, mut entries) in by_source {
+        entries.sort_by_key(Entry::order);
+        let updates: Vec<HeldUpdate> = entries.iter().map(|entry| entry.update().clone()).collect();
         let phase = store.phase(
             "publish",
             "update-many",
@@ -1748,37 +2159,33 @@ fn updates(
         phase.finish();
         for (at, entry) in entries.into_iter().enumerate() {
             let answer = answered.as_ref().ok().and_then(|answers| answers.get(at));
-            let (word, error) = match (&answered, answer) {
-                (Err(error), _) => ("store-refused".to_owned(), Some(error.to_string())),
-                (Ok(_), None) => (
-                    "unanswered".to_owned(),
-                    Some("the update answered nothing".to_owned()),
+            let item = &entry.update().item;
+            let held = match &entry {
+                Entry::Assign(..) => format!(
+                    "{item} is no longer assigned to exactly whom onefollowup last assigned, so a person's assignment stands and nothing was written"
                 ),
-                (Ok(_), Some(answer)) => (
-                    refused_word(answer),
-                    match answer.outcome.as_str() {
-                        "written" => None,
-                        "version-moved" => Some(format!(
-                            "{} moved to version {} since it was read, so nothing was written over the change",
-                            answer.item,
-                            answer.current_version.clone().unwrap_or_default()
-                        )),
-                        "held" => Some(match &entry {
-                            Entry::Assign(..) => format!(
-                                "{} is no longer assigned to exactly whom onefollowup last assigned, so a person's assignment stands and nothing was written",
-                                answer.item
-                            ),
-                            Entry::ReEstimate(..) => format!(
-                                "{} no longer holds the priority it was read at, so nothing was written",
-                                answer.item
-                            ),
-                        }),
-                        _ => Some(answer.reason.clone().unwrap_or_default()),
-                    },
-                ),
+                Entry::ReEstimate(..) | Entry::Reopen(..) => {
+                    format!(
+                        "{item} no longer holds the priority it was read at, so nothing was written"
+                    )
+                }
             };
+            let (word, error, written) = answer_word(&answered, at, Some(held));
             match entry {
-                Entry::ReEstimate(index, update, mut summary) => {
+                Entry::Reopen(_, reopen) => {
+                    answer_reopen(batch, &reopen, &word, error, written, answers);
+                }
+                Entry::ReEstimate(index, update, mut summary, carried) => {
+                    if let Some(reopen) = carried {
+                        answer_reopen(
+                            batch,
+                            &reopen,
+                            &word,
+                            error.clone(),
+                            written.clone(),
+                            answers,
+                        );
+                    }
                     match &error {
                         None => {
                             let version = answer.and_then(|answer| answer.version.clone());

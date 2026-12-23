@@ -340,6 +340,9 @@ pub enum StagedOp {
     Relate,
     /// An item's assignee, written with the batch's other writes.
     Assign,
+    /// An expired item's reopen at the `proposal` role's status, carried by the evidence
+    /// comment its `index` names.
+    Reopen,
 }
 
 /// One staged write's outcome.

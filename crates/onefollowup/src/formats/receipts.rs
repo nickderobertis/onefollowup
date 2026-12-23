@@ -12,6 +12,11 @@
 //! only when a screen refused a write, so every journal an earlier release wrote reads as it
 //! stands, and it stays in the journal under `.onefollowup/`: nothing of it is sent anywhere.
 //!
+//! One line kind is added within schema 3 for expiry — `reopen`, an expired ticket's reopen
+//! that an evidence comment of the batch carried — written only when `publish` found an
+//! evidence comment's target expired, so every journal an earlier release wrote reads as it
+//! stands.
+//!
 //! Three error kinds are added within schema 3 for a write `publish` withheld because the
 //! board's fields do not let this host write the item now — [`REASSIGNED_AWAY`],
 //! [`AWAITING_TAKEOVER`] and [`RUNS_SHORTENED`] ([`HELD_TO_BOARD`] lists them). Each is
@@ -62,6 +67,8 @@ pub enum Outcome {
     Relate(RelateOutcome),
     /// An item's assignee.
     Assign(AssignOutcome),
+    /// An expired item's reopen, carried by an evidence comment.
+    Reopen(ReopenOutcome),
 }
 
 impl Outcome {
@@ -72,6 +79,7 @@ impl Outcome {
             Self::ReEstimate(_) => "re-estimate",
             Self::Relate(_) => "relate",
             Self::Assign(_) => "assign",
+            Self::Reopen(_) => "reopen",
         }
     }
 }
@@ -134,6 +142,38 @@ pub struct AssignOutcome {
     /// Why it did not land.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ReceiptError>,
+}
+
+/// An expired item's reopen: its move to the `proposal` role's status, its expiry record's
+/// `reopened_at` set, carried by the batch's evidence comment for `root_cause`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenOutcome {
+    /// The root cause of the evidence comment that carried it.
+    pub root_cause: String,
+    /// What the reopen did.
+    pub action: ReopenAction,
+    /// The item's version the write left, when its answer named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Why it did not land, or why it was not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReceiptError>,
+}
+
+/// What a reopen did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReopenAction {
+    /// Wrote it.
+    Written,
+    /// A read found it landed, its answer lost; nothing was written.
+    Confirmed,
+    /// Left the item as found, never to be sent again: it changed since it was read, or its
+    /// expiry record is not one this reads.
+    Left,
+    /// Did not write it; `error` says why. A refusal of the whole call is sent again.
+    Failed,
 }
 
 /// What an assignee's write did.
@@ -451,6 +491,7 @@ impl Receipt {
                 }
                 "relate" => Outcome::Relate(serde_path_to_error::deserialize(value).map_err(read)?),
                 "assign" => Outcome::Assign(serde_path_to_error::deserialize(value).map_err(read)?),
+                "reopen" => Outcome::Reopen(serde_path_to_error::deserialize(value).map_err(read)?),
                 other => return Err(malformed(format!("`{other}` is not a command"))),
             })
         };
@@ -477,6 +518,7 @@ impl Receipt {
             Outcome::ReEstimate(one) => serde_json::to_value(one),
             Outcome::Relate(one) => serde_json::to_value(one),
             Outcome::Assign(one) => serde_json::to_value(one),
+            Outcome::Reopen(one) => serde_json::to_value(one),
         }
         .unwrap_or(Value::Null);
         let line = Line {

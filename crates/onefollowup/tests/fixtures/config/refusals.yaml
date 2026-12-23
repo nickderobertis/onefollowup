@@ -272,6 +272,10 @@ cases:
     key: 'groom.max_age_days'
     message: 'stays current for at least one day'
   - document: |
+      groom: {expire_after_days: 0}
+    key: 'groom.expire_after_days'
+    message: 'at least one day with no evidence'
+  - document: |
       groom: {clones: ' '}
     key: 'groom.clones'
     message: 'is empty'

@@ -1084,6 +1084,11 @@ pub struct GroomSettings {
     /// each ticket its stdout names is selected too. `None` runs nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select_command: Option<Vec<String>>,
+    /// How many days a filed ticket may go with no evidence before grooming expires it —
+    /// closes it at the `cancelled` role's status, recording the expiry at
+    /// `<namespace>.expiry` — at least 1. `None` expires nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_after_days: Option<u64>,
 }
 
 /// The placeholders `comments.launch_command` is given, each replaced wherever an argument

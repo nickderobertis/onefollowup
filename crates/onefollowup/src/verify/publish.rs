@@ -852,6 +852,7 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                 writes: outbox.writes.clone(),
                 digests: digests.clone(),
                 checked: held_by_check.clone(),
+                saved: IndexMap::new(),
                 settled: false,
             });
             state.checked = None;
@@ -885,6 +886,13 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
                 &plan.decision,
                 &plan.record,
             )?;
+            // The copy's receipt names the item just saved: its record holds that association
+            // before the copy is sent, so settling matches the receipt by it.
+            if let Some(publish) = state.publishes.last_mut() {
+                publish
+                    .saved
+                    .insert(plan.index.to_string(), plan.item.clone());
+            }
         }
         batch.save_state(&state)?;
         // Each destination's copies screened before any is sent: only the admitted are copied.

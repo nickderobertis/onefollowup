@@ -345,3 +345,51 @@ fn settle_refuses_to_close_out_a_batch_while_its_writes_are_unsent_and_a_publish
     assert!(world.root.join("settled.log").is_file(), "the hook ran");
     whole(&world);
 }
+
+#[test]
+fn a_delivered_copy_settles_after_its_slugs_saved_identity_changed_since_its_receipt() {
+    let mut world = staged();
+    let published = world.ok("publish", &["publish", "--batch", BATCH], "");
+    whole(&world);
+    let receipts = world.receipts(BATCH).len();
+    let created: Vec<Value> = world
+        .receipts(BATCH)
+        .into_iter()
+        .filter(|receipt| receipt["command"] == "copy" && receipt["outcome"]["action"] == "created")
+        .collect();
+    assert_eq!(created.len(), NEW.len(), "{published}");
+
+    // After the original copy receipts were written, each slug's live saved identity in the
+    // batch state moves to another drafts-source item.
+    let path = world.work().join(format!("state/{BATCH}.json"));
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("the batch state"))
+            .expect("JSON");
+    for (slug, _) in NEW {
+        let saved = state["tickets"][slug]
+            .as_str()
+            .expect("the slug's saved identity")
+            .to_owned();
+        assert!(
+            created
+                .iter()
+                .any(|receipt| receipt["ticket"] == saved.as_str()),
+            "{slug}: its receipt names {saved}"
+        );
+        state["tickets"][slug] = Value::from(format!("{saved}-resaved"));
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&state).expect("JSON"))
+        .expect("the batch state is written");
+
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(settled.get("unresolved").is_none(), "{settled}");
+    assert!(settled.get("pending").is_none(), "{settled}");
+    assert!(world.root.join("settled.log").is_file(), "the hook ran");
+    assert_eq!(
+        world.receipts(BATCH).len(),
+        receipts,
+        "nothing was published again"
+    );
+    whole(&world);
+}

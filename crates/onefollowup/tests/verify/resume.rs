@@ -715,3 +715,48 @@ fn a_publish_stopped_before_its_receipts_holds_off_on_an_unread_item_and_an_unch
     assert!(settled.get("needs_attention").is_none(), "{settled}");
     assert!(world.root.join("settled.log").is_file(), "the hook ran");
 }
+
+#[test]
+fn a_batch_state_and_receipts_in_a_released_builds_form_still_settle() {
+    let mut world = published();
+    let path = world.work().join(format!("state/{BATCH}.json"));
+    let mut state = json_file(&world, &format!("state/{BATCH}.json"));
+    let saved = state["publishes"][0]["saved"]
+        .as_object()
+        .expect("this build records each copy's saved item")
+        .clone();
+    assert_eq!(saved.len(), NEW.len(), "{state}");
+    // A released build's record names no saved item, and its copy receipts name either the
+    // item the ticket was saved as or — before that — the ticket's batch-local key.
+    state["publishes"][0]
+        .as_object_mut()
+        .expect("the record")
+        .remove("saved");
+    std::fs::write(&path, serde_json::to_string_pretty(&state).expect("JSON")).expect("the state");
+    let journal = world.work().join(format!("receipts/{BATCH}.jsonl"));
+    let key = format!("drafts:{BATCH}/tickets/{}", NEW[0].0);
+    let named_saved = state["tickets"][NEW[0].0].clone();
+    let lines: Vec<String> = std::fs::read_to_string(&journal)
+        .expect("the journal")
+        .lines()
+        .map(|line| {
+            let mut receipt: Value = serde_json::from_str(line).expect("a receipt");
+            if receipt["command"] == "copy" && receipt["ticket"] == named_saved {
+                receipt["ticket"] = Value::from(key.as_str());
+            }
+            serde_json::to_string(&receipt).expect("JSON")
+        })
+        .collect();
+    assert!(lines.iter().any(|line| line.contains(&key)), "{lines:?}");
+    std::fs::write(&journal, lines.join("\n") + "\n").expect("the journal");
+
+    let settled = world.ok("settle", &["settle", "--batch", BATCH], "");
+    assert!(settled.get("needs_attention").is_none(), "{settled}");
+    assert!(settled.get("unresolved").is_none(), "{settled}");
+    assert!(settled.get("pending").is_none(), "{settled}");
+    assert_eq!(
+        settled["read_back"], 0,
+        "every receipt answered its write: {settled}"
+    );
+    assert!(world.root.join("settled.log").is_file(), "the hook ran");
+}

@@ -1,8 +1,10 @@
 //! A ticket's images, over local-md sources: a draft carries a file with `--asset`, refused
 //! whole — nothing written — for a file it does not reference, one given twice or unread, and
 //! a reference to a file it is not given; a ticket carries the files beside its own, which the
-//! copy `publish` makes carries to its destination; and an image changed after `check` wrote
-//! the ticket to the drafts source is refused by `publish`, naming it, with nothing copied.
+//! copy `publish` makes carries to its destination; a ticket referencing a file it does not hold,
+//! or cannot read, is refused by `ticket copy`, naming it, with nothing copied; and an image
+//! changed after `check` wrote the ticket to the drafts source is refused by `publish`, naming
+//! it, with nothing copied.
 
 use std::path::{Path, PathBuf};
 
@@ -154,4 +156,31 @@ fn a_tickets_image_reaches_its_destination_and_one_changed_after_it_was_filed_is
     let updated = world.read_item("followups", &id);
     assert!(updated.contains("Two runs' screenshots"), "{updated}");
     assert_eq!(std::fs::read(&held).expect("still held"), png("as filed"));
+}
+
+#[test]
+fn a_ticket_referencing_a_file_it_does_not_hold_is_refused_naming_it_and_nothing_is_copied() {
+    let mut world = world();
+    let first = world.draft(BATCH, TITLE, &["src/layout.rs"], "Seen.\n");
+    world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    let beside = world.work().join(format!("tasks/{BATCH}/tickets"));
+    // A directory under an image's name: there, yet not a file the ticket can read.
+    std::fs::create_dir_all(beside.join("folder.png")).expect("the directory");
+    let held_before = drafts_held(&world);
+    let mut ticket = Ticket::new(SLUG, TITLE, &[&first]);
+    ticket.evidence =
+        "The run's screenshots show it.\n\n![Gone](./gone.png)\n\n![Folder](./folder.png)"
+            .to_owned();
+    world.ticket(BATCH, &ticket);
+    let stderr = world.fails(2, &["ticket", "copy", "--batch", BATCH, SLUG], "");
+    assert!(
+        stderr.contains("references ./gone.png, which the ticket does not hold"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("references ./folder.png, and") && stderr.contains("could not be read"),
+        "{stderr}"
+    );
+    assert_eq!(drafts_held(&world), held_before, "nothing was copied");
+    assert!(world.filed("followups").is_empty(), "nothing was filed");
 }

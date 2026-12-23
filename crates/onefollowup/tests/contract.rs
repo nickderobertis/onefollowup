@@ -820,3 +820,35 @@ fn the_contract_document_states_the_selection_hooks_documents() {
         "README.md states the selection hook's stdout as `SelectionAnswer` reads it"
     );
 }
+
+#[test]
+fn the_contract_document_states_the_expiry_and_evidence_records() {
+    use onefollowup::formats::expiry::{EvidenceRecord, ExpiryRecord};
+    let expiry = ExpiryRecord::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "expired_at": "2026-12-01T00:00:00Z",
+        "latest_evidence_at": "2026-10-01T00:00:00Z",
+        "by": GROOM,
+        "reopened_at": null,
+    }))
+    .expect("the expiry record reads");
+    let mut written = std::collections::BTreeSet::new();
+    keys(&expiry.to_value(), &mut written);
+    for opening in [
+        "may write the expiry record onto it — `",
+        "metadata (Expiry, under Grooming above), keyed `schema_version`: `",
+    ] {
+        assert_eq!(quoted_keys(opening), written, "README.md after {opening:?}");
+    }
+    let evidence = EvidenceRecord::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "latest_evidence_at": "2026-10-01T00:00:00Z",
+    }))
+    .expect("the evidence record reads");
+    let mut written = std::collections::BTreeSet::new();
+    keys(&evidence.to_value(), &mut written);
+    assert_eq!(
+        quoted_keys("A ticket's `<namespace>.evidence` metadata, keyed `schema_version`: `"),
+        written
+    );
+}

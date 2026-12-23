@@ -112,18 +112,6 @@ impl ExpiryRecord {
     /// The format's name, as an error names it.
     pub const FORMAT: &'static str = "expiry record";
 
-    /// A record of a ticket closed now by `by`, its latest evidence `latest_evidence_at`.
-    #[must_use]
-    pub fn new(expired_at: &DateTime<Utc>, latest_evidence_at: &DateTime<Utc>, by: &str) -> Self {
-        Self {
-            schema_version: SCHEMA_VERSION,
-            expired_at: stamp(expired_at),
-            latest_evidence_at: stamp(latest_evidence_at),
-            by: by.to_owned(),
-            reopened_at: None,
-        }
-    }
-
     /// Read the record a ticket's metadata holds at its key.
     ///
     /// # Errors
@@ -170,15 +158,6 @@ impl ExpiryRecord {
 impl EvidenceRecord {
     /// The format's name, as an error names it.
     pub const FORMAT: &'static str = "evidence record";
-
-    /// A record of evidence as new as `at`.
-    #[must_use]
-    pub fn new(at: &DateTime<Utc>) -> Self {
-        Self {
-            schema_version: SCHEMA_VERSION,
-            latest_evidence_at: stamp(at),
-        }
-    }
 
     /// Read the record a ticket's metadata holds at its key.
     ///

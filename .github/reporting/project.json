@@ -5,6 +5,17 @@
     "budgets": {
       "command": "bunx onebudgetspec check .github/reporting/budgets.yaml --exclude-label ci-report --save-results target/budget-results/report-job.json",
       "outputs": ["{workspaceRoot}/target/budget-results/report-job.json"]
+    },
+    "test": {
+      "command": "node --test .github/reporting/budget-report-job.test.mjs",
+      "options": { "cwd": "{workspaceRoot}" },
+      "inputs": [
+        "{projectRoot}/**/*",
+        "{workspaceRoot}/.github/workflows/ci.yml",
+        { "externalDependencies": ["yaml"] },
+        { "runtime": "node --version" }
+      ],
+      "cache": true
     }
   }
 }

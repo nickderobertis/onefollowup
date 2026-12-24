@@ -68,8 +68,8 @@ Every key is required, and no other key is read: `null` where the schema allows 
   them, or `null`; never beside `duplicate_of`.
 - `new_evidence` is evidence a `keep` adds that the ticket does not hold yet, posted on it once as
   a comment, or `null`; only a `keep` carries it.
-- `regressed` answers only a closed ticket below marked as a reopen candidate: one grooming
-  closed whose defect is back on the default branch. It needs `high` confidence and names the
+- `regressed` answers only a closed ticket below marked as a reopen candidate: one whose
+  defect is back on the default branch. It needs `high` confidence and names the
   commit that broke it again. Such a candidate is answered `regressed` or `keep`, and stays
   closed on `keep`.
 
@@ -92,8 +92,8 @@ Every key is required, and no other key is read: `null` where the schema allows 
   ticket is closed only on a `high`-confidence `fixed` or `obsolete` verdict whose
   `deciding_commit` is verified on the default branch. Answer such a ticket as you judge it all the same:
   a closing or duplicate verdict on it is left for a person, with your evidence.
-- A reopen candidate is reopened only when its groom record shows grooming closed it and no person
-  acted on it since; otherwise it is left for a person.
+- A reopen candidate grooming closed is reopened only when no person acted on it since; one it did
+  not close, only where its entry says grooming may. Otherwise it is left for a person.
 - Duplicate links are joined into clusters, which tickets closing as `fixed` or `obsolete` leave.
   Each cluster keeps one survivor: a claimed ticket first, then a Todo ticket, then one in the
   repository most of its members name as `seam_repository`, then the one with the most
@@ -116,7 +116,7 @@ Every key is required, and no other key is read: `null` where the schema allows 
 - Its fix check answered `{{ ticket.fix_check.outcome }}` at `{{ ticket.fix_check.commit }}`: {{ ticket.fix_check.evidence | trim | replace("\n", " ") }}
 {%- endif %}
 {%- if ticket.reopen %}
-- A reopen candidate: it is closed, {% if ticket.reopen.groomed %}closed by grooming batch `{{ ticket.reopen.closed_by }}` as `{{ ticket.reopen.closed_as }}`{% else %}not closed by grooming, so it is never reopened{% endif %}{% if ticket.reopen.person_acted %}, and a person acted on it since ({{ ticket.reopen.person_acted }}), so it is left for them{% endif %}. Answer `regressed` or `keep`.
+- A reopen candidate: it is closed, {% if ticket.reopen.groomed %}closed by grooming batch `{{ ticket.reopen.closed_by }}` as `{{ ticket.reopen.closed_as }}`{% elif ticket.reopen.may_reopen %}not closed by grooming, and this repository lets grooming reopen it{% else %}not closed by grooming, so it is never reopened{% endif %}{% if ticket.reopen.person_acted %}, and a person acted on it since ({{ ticket.reopen.person_acted }}), so it is left for them{% endif %}. Answer `regressed` or `keep`.
 {%- endif %}
 {% if ticket.symptoms or ticket.symptoms_hidden %}
 Every ticket related to it as a symptom is closed. Verify it again like any other ticket:

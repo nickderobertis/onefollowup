@@ -509,6 +509,14 @@ fn ticket_sources_name_only_sources_the_store_declares() {
 }
 
 #[test]
+fn groom_reopen_ungroomed_is_off_by_default_and_set_by_the_file() {
+    assert!(!config::defaults("test-host").groom.reopen_ungroomed);
+    let (_directory, layered) = with_file("groom: {reopen_ungroomed: true}\n");
+    let settings = config::resolve(&layered).expect("the file resolves");
+    assert!(settings.config().groom.reopen_ungroomed);
+}
+
+#[test]
 fn groom_expire_after_days_resolves_through_each_layer_is_absent_by_default_and_refuses_0() {
     let directory = tempfile::tempdir().expect("a temporary directory");
     let shown = |settings: &Settings| {

@@ -249,6 +249,23 @@ struct Listed {
     counts: Vec<SourceCount>,
 }
 
+/// Give `item` the repository its follow-up record names when the store holds none for it: a
+/// ticket filed before the store kept repositories names its own only there.
+fn name_repository(groom: &Groom<'_>, item: &mut StoreItem) {
+    if !item.repositories.is_empty() {
+        return;
+    }
+    if let Some(repository) = item
+        .metadata
+        .get(&groom.follow_up_key())
+        .and_then(|record| record.get("repository"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|repository| is_repository(repository))
+    {
+        item.repositories.push(repository.to_owned());
+    }
+}
+
 /// List each board's open tickets, one listing per board, keeping on a shared board only the
 /// tickets holding the follow-up record.
 fn list(groom: &Groom<'_>, store: &Store, statuses: &[String]) -> Result<Listed, Error> {
@@ -261,6 +278,9 @@ fn list(groom: &Groom<'_>, store: &Store, statuses: &[String]) -> Result<Listed,
         listed.retain(|item| OPEN_CATEGORIES.contains(&item.status.category.as_str()));
         listed.sort_by(|one, other| one.id.cmp(&other.id));
         listed.dedup_by(|one, other| one.id == other.id);
+        for item in &mut listed {
+            name_repository(groom, item);
+        }
         let open = listed.len();
         if boards.is_shared(board) {
             listed.retain(|item| item.metadata.contains_key(&filed));
@@ -522,7 +542,9 @@ pub fn run(settings: &Settings, args: GroomPrepareArgs) -> Result<GroomPrepared,
         let Some((_, reason)) = named_candidates.iter().find(|(named, _)| named == id) else {
             continue;
         };
-        candidates.push((candidate(&groom, &boards, id, one.item)?, reason.clone()));
+        let mut item = candidate(&groom, &boards, id, one.item)?;
+        name_repository(&groom, &mut item);
+        candidates.push((item, reason.clone()));
     }
     // Each uncovered ticket holding an evidence record, decided from its whole comment list.
     if let Some(after) = expire {
@@ -971,6 +993,7 @@ impl Written<'_> {
                         groomed: reopen::groomed(record.as_ref()),
                         person_acted: record
                             .as_ref()
+                            .filter(|record| reopen::groomed(Some(record)))
                             .and_then(|record| reopen::person_acted(groom, item, record, comments)),
                         record,
                     }
@@ -1108,6 +1131,7 @@ impl Written<'_> {
                 let reopen = selected.reopen.as_ref().map(|candidate| {
                     json!({
                         "groomed": candidate.groomed,
+                        "may_reopen": reopen::may_reopen(self.groom.config, candidate),
                         "closed_by": candidate.record.as_ref().map(|one| one.batch.clone()),
                         "closed_as": candidate.record.as_ref().map(|one| one.verdict.as_str()),
                         "person_acted": candidate.person_acted,

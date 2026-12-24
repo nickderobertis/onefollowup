@@ -1089,6 +1089,10 @@ pub struct GroomSettings {
     /// `<namespace>.expiry` — at least 1. `None` expires nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expire_after_days: Option<u64>,
+    /// Whether a closed ticket the selection hook names is reopened when grooming did not close
+    /// it — a person did, or another tool. `false` leaves such a ticket for a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopen_ungroomed: bool,
 }
 
 /// The placeholders `comments.launch_command` is given, each replaced wherever an argument

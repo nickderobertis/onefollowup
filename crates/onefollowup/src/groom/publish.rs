@@ -65,7 +65,7 @@ use crate::formats::groom::{
 };
 use crate::formats::markers::{CommentMarker, GroomMark};
 use crate::formats::receipts::{EdgeAction, EdgeStore, RelateOutcome};
-use crate::store::{CommentPost, EdgeWrite, HeldUpdate, ReadItem, Store, StoreItem};
+use crate::store::{CommentPost, EdgeWrite, HeldUpdate, ReadItem, Store, StoreComment, StoreItem};
 use crate::verify::publish::edge_receipt;
 use crate::verify::template::{self, Located};
 use crate::work;
@@ -464,8 +464,12 @@ impl Publishing<'_> {
         {
             return Ok(());
         }
-        let Some(closed) = ticket.closed.as_ref() else {
-            return Err("its plan names no record grooming closed it with".to_owned());
+        let Some(closed) = ticket
+            .closed
+            .as_ref()
+            .filter(|record| reopen::groomed(Some(record)))
+        else {
+            return self.admits_ungroomed(ticket, found, read.comments.as_deref());
         };
         if held != Some(&closed.to_value()) {
             return Err(format!(
@@ -488,6 +492,55 @@ impl Publishing<'_> {
         let comments = read.comments.as_deref().unwrap_or_default();
         match reopen::person_acted(self.groom, found, closed, comments) {
             Some(acted) => Err(acted),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the status read `found` still admits the reopen of `ticket`, which grooming did
+    /// not close: `groom.reopen_ungroomed` allows it, and nothing changed since prepare read it.
+    fn admits_ungroomed(
+        &self,
+        ticket: &TicketReceipt,
+        found: &StoreItem,
+        comments: Option<&[StoreComment]>,
+    ) -> Result<(), String> {
+        if !self.groom.config.groom.reopen_ungroomed {
+            return Err("reopen-not-groomed: its groom record does not show grooming closed it, and `groom.reopen_ungroomed` is not set".to_owned());
+        }
+        let Some(record) = ticket.record.as_ref() else {
+            return Err("its plan entry names no repository and commit to record".to_owned());
+        };
+        // An unreadable record was read as none, so only one this reads is compared.
+        let held = found
+            .metadata
+            .get(&record_key(&self.receipts.namespace))
+            .and_then(|value| GroomRecord::from_value(value).ok());
+        if held != ticket.closed {
+            return Err(format!(
+                "{}: its groom record changed since prepare read it",
+                reopen::PERSON_ACTED
+            ));
+        }
+        if found.status.category != ticket.listed.category
+            || found.status.name != ticket.listed.name
+        {
+            return Err(format!(
+                "{}: publish's status read found it `{}` ({}), not the `{}` prepare read",
+                reopen::PERSON_ACTED,
+                found.status.name,
+                found.status.category,
+                ticket.listed.name
+            ));
+        }
+        match reopen::person_commented(
+            self.groom,
+            &record.verified_at,
+            comments.unwrap_or_default(),
+        ) {
+            Some((id, at)) => Err(format!(
+                "{}: comment {id} was made or edited at {at}, after prepare read it",
+                reopen::PERSON_ACTED
+            )),
             None => Ok(()),
         }
     }
@@ -1149,14 +1202,18 @@ impl Publishing<'_> {
                 "commit": answer.commit,
             })
         });
-        let closed = ticket.closed.as_ref().map(|record| {
-            json!({
-                "batch": record.batch,
-                "verdict": record.verdict.as_str(),
-                "repository": record.repository,
-                "commit": record.commit,
-            })
-        });
+        let closed = ticket
+            .closed
+            .as_ref()
+            .filter(|record| reopen::groomed(Some(record)))
+            .map(|record| {
+                json!({
+                    "batch": record.batch,
+                    "verdict": record.verdict.as_str(),
+                    "repository": record.repository,
+                    "commit": record.commit,
+                })
+            });
         let survivor = entry.duplicate_of.as_ref().map(|survivor| {
             let held = self
                 .receipts

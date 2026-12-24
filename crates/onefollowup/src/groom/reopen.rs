@@ -9,11 +9,16 @@
 //! that verdict closes to. A status changed and put back does not count: the ticket stands where
 //! grooming left it, the store keeps no status history, and a reopen puts it only at the
 //! `proposal` role's status for a person to decide.
+//!
+//! **A ticket grooming did not close** is reopened only under `groom.reopen_ungroomed`. Its close
+//! is itself a person's, so nothing before prepare's read counts as acting on it; between that
+//! read and publish's, a comment of a person's or any status change still leaves it to them.
 
 use chrono::{DateTime, Utc};
 
 use super::Groom;
-use crate::formats::groom::{GroomRecord, GroomVerdict};
+use crate::config::Config;
+use crate::formats::groom::{GroomRecord, GroomVerdict, ReopenCandidate};
 use crate::formats::markers;
 use crate::store::{StoreComment, StoreItem};
 
@@ -43,6 +48,31 @@ pub fn groomed(record: Option<&GroomRecord>) -> bool {
     record.is_some_and(|record| record.verdict.closes())
 }
 
+/// Whether grooming may reopen `candidate`: grooming closed it, or `groom.reopen_ungroomed` lets
+/// it reopen one it did not.
+#[must_use]
+pub fn may_reopen(config: &Config, candidate: &ReopenCandidate) -> bool {
+    candidate.groomed || config.groom.reopen_ungroomed
+}
+
+/// The first of `comments` a person made or edited after `since` (RFC 3339), with when.
+#[must_use]
+pub fn person_commented<'a>(
+    groom: &Groom<'_>,
+    since: &str,
+    comments: &'a [StoreComment],
+) -> Option<(&'a str, &'a str)> {
+    let since = instant(since)?;
+    let namespace = &groom.config.namespace;
+    comments
+        .iter()
+        .filter(|comment| markers::owner(&comment.body, namespace).is_none() && !comment.is_bot())
+        .find_map(|comment| {
+            let at = comment.last_changed.as_deref()?;
+            (instant(at)? > since).then_some((comment.id.as_str(), at))
+        })
+}
+
 /// What a person did to `item` since grooming closed it as `record` says, or `None`: a comment of
 /// theirs made or edited after `verified_at`, or a status other than the one grooming closed it
 /// to.
@@ -61,18 +91,10 @@ pub fn person_acted(
             item.status.name, item.status.category, record.batch
         ));
     }
-    let since = instant(&record.verified_at)?;
-    let namespace = &groom.config.namespace;
-    comments
-        .iter()
-        .filter(|comment| markers::owner(&comment.body, namespace).is_none() && !comment.is_bot())
-        .find_map(|comment| {
-            let at = comment.last_changed.as_deref()?;
-            (instant(at)? > since).then(|| {
-                format!(
-                    "{PERSON_ACTED}: comment {} was made or edited at {at}, after grooming closed it in {}",
-                    comment.id, record.batch
-                )
-            })
-        })
+    person_commented(groom, &record.verified_at, comments).map(|(id, at)| {
+        format!(
+            "{PERSON_ACTED}: comment {id} was made or edited at {at}, after grooming closed it in {}",
+            record.batch
+        )
+    })
 }

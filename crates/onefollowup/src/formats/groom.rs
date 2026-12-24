@@ -1287,8 +1287,8 @@ pub struct TicketReceipt {
     /// recorded it. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix_check: Option<FixCheckRecord>,
-    /// For a reopen, the `groom` record grooming closed it with, as prepare read it. Omitted
-    /// otherwise.
+    /// For a reopen, the `groom` record it held closed, as prepare read it: the one grooming
+    /// closed it with, when grooming did. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<GroomRecord>,
     /// Its kind, as prepare read it. Omitted when empty.

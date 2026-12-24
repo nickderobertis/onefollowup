@@ -4,6 +4,8 @@
   Variables:
     batch            the batch id.
     answers          path to the batch's task answers file.
+    answers_example  that file's shape as JSON, its ids and words `<…>` placeholders: an answer
+                     that files a ticket and one that does not, each where the policy declares one.
     drafts           list of {id, title, repository, paths, body}: the drafts to verify.
     inputs           list of {id, source, summary, detail}: additional inputs to verify.
     destination      the default destination source name.
@@ -81,8 +83,8 @@ evidence rather than a second item.
   `onefollowup ticket relate` stage a write; nothing reaches the destination until
   `onefollowup publish` runs, after this task, and `onefollowup settle` reconciles what it
   wrote. Run `onefollowup <verb> --help` for each command's exact arguments, and
-  `onefollowup kinds` and `onefollowup statuses` to read the policy below as the tool holds
-  it.
+  `onefollowup kinds` to read the kinds, relations and dispositions below as the tool holds
+  them.
 
 ## What each status means
 
@@ -248,11 +250,23 @@ Every draft and input takes exactly one of these:
 
 **Every draft and input is answered exactly once**, in `{{ answers }}`. Each answer names:
 
-- the draft's or input's id;
-- its **kind**, one of {% for kind in kinds %}`{{ kind.name }}`{% if not loop.last %}, {% endif %}{% endfor %};
-- its **disposition**, one of {% for d in dispositions %}`{{ d.name }}`{% if not loop.last %}, {% endif %}{% endfor %},
+- the draft's or input's id, as `draft` — for an input too;
+- its **kind**, as `kind`, one of {% for kind in kinds %}`{{ kind.name }}`{% if not loop.last %}, {% endif %}{% endfor %};
+- its **disposition**, as `disposition`, one of {% for d in dispositions %}`{{ d.name }}`{% if not loop.last %}, {% endif %}{% endfor %},
   allowed for its kind;
 - everything that disposition requires: {% for d in dispositions %}`{{ d.name }}` requires {% for r in d.requires %}`{{ r }}`{% if not loop.last %} and {% endif %}{% else %}nothing{% endfor %}{% if not loop.last %}; {% endif %}{% endfor %}.
+  A `ticket` goes in `root_causes`, a list that is empty for an answer filing none; a `reason` or
+  a `change` goes in `detail`, which every answer carries.
+
+`prepare` already wrote `schema`, `run` and `drafts` into the file: leave those three as they
+stand, and add your answers to `dispositions`. The file's shape, with each `<…>` to fill, and no
+field beyond these:
+
+```json
+{{ answers_example }}
+```
+
+Leave `dismissed` out of an answer that dismisses no candidate.
 
 A `ticket` names the root-cause slug of a ticket this batch holds under {{ tickets_at }} whose
 drafts name this one — under the existing item's own slug where it took it, since that is
@@ -281,7 +295,7 @@ closes nothing and the batch stays open.
 that is unanswered or answered twice, whose kind or disposition is unknown or not allowed
 for its kind, that lacks what its disposition requires, whose ticket this batch does not
 hold, or that files a ticket while a candidate of its input is neither related nor dismissed
-with a reason. This task is not finished while it refuses.
+with a reason, and exits 1 while any problem stands. This task is not finished while it refuses.
 
 ## The verified ticket
 

@@ -350,7 +350,7 @@ fn check_refuses_a_candidate_neither_related_nor_dismissed_and_accepts_it_dismis
         BATCH,
         &[answer(&draft, "root-cause", "filed", &[slug], "Verified.")],
     );
-    let refused = world.ok("check", &["check", "--batch", BATCH], "");
+    let (refused, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(refused["sound"], false, "{refused}");
     let message = refused["problems"][0]["message"]
         .as_str()
@@ -365,7 +365,7 @@ fn check_refuses_a_candidate_neither_related_nor_dismissed_and_accepts_it_dismis
     let mut dismissed = answer(&draft, "root-cause", "filed", &[slug], "Verified.");
     dismissed["dismissed"] = json!([{"item": item, "reason": " "}]);
     world.answer_as_given(BATCH, &[dismissed.clone()]);
-    let refused = world.ok("check", &["check", "--batch", BATCH], "");
+    let (refused, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(refused["sound"], false, "{refused}");
     let message = refused["problems"][0]["message"]
         .as_str()

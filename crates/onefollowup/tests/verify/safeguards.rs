@@ -327,7 +327,7 @@ fn prepare_unanswered_scopes_a_redispatch_to_what_the_first_pass_left() {
             "Not at the basis.",
         )],
     );
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "two inputs are unanswered");
     let prepared = world.ok(
         "prepare",

@@ -77,6 +77,7 @@ mod template_refusals;
 mod ticket_images;
 mod unchecked_resume;
 mod unsettled_dispositions;
+mod unsound_check;
 mod world;
 
 #[path = "../groom/mod.rs"]

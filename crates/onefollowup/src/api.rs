@@ -1135,7 +1135,9 @@ pub struct BatchArgs {
 ///
 /// # Errors
 ///
-/// A batch not prepared, or a working file that cannot be read or written.
+/// A batch not prepared, a working file that cannot be read or written, or an unsound batch:
+/// [`Error::Screened`] where the public boundary refuses a write, else [`Error::Unsound`], each
+/// carrying the [`Checked`] document.
 pub fn check(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
     let run = args.batch.clone();
     usage::labelled("check", Some(&run), || verify::check::run(settings, args))

@@ -87,7 +87,8 @@ pub enum Command {
     /// The tools the verifying agent runs.
     #[command(subcommand)]
     Ticket(TicketCommand),
-    /// Hold a batch's dispositions, tickets and staged writes to the rules.
+    /// Hold a batch's dispositions, tickets and staged writes to the rules; exit 1 while any
+    /// problem stands.
     Check(api::BatchArgs),
     /// Send a batch's staged writes and receipt every outcome.
     Publish(api::BatchArgs),

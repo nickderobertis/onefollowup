@@ -4,9 +4,9 @@
 //! (`verify::screen`): one screen per destination, each copy's ticket written to the local
 //! drafts source first. A write whose body holds no reference to rewrite reads nothing of the
 //! destination; one holding one makes only the reads the copy's own rewriting makes. When they
-//! are sound, record what it held so `publish` sends exactly that. A write the boundary refuses
-//! fails it, naming the write, where it lands and the private terms found, which are printed
-//! on this host alone.
+//! are sound, record what it held so `publish` sends exactly that; any problem fails it, naming
+//! each. For a write the boundary refuses that is the write, where it lands and the private
+//! terms found, which are printed on this host alone.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -86,7 +86,8 @@ pub fn named(index: usize, write: &StagedWrite) -> String {
 ///
 /// # Errors
 ///
-/// A batch not prepared, or a working file that cannot be read.
+/// A batch not prepared, a working file that cannot be read, or a batch that breaks a rule,
+/// carrying what was found.
 pub fn run(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
     let batch = Batch::new(settings, &args.batch)?;
     let mut state = batch.state()?;
@@ -115,40 +116,38 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Checked, Error> {
         problems,
         refused,
     };
-    if checked.refused.is_empty() {
+    if checked.sound {
         return Ok(checked);
     }
-    let named: Vec<String> = checked
-        .problems
-        .iter()
-        .filter(|one| {
-            checked
-                .refused
-                .iter()
-                .any(|refused| refused.write == one.subject)
-        })
-        .map(|one| format!("{}: {}", one.subject, one.message))
-        .collect();
-    Err(Error::Screened {
-        message: format!(
-            "batch `{}` is not sound: {} {} the public boundary refuses where {} — {}; nothing is published until a rewrite of each is staged and `onefollowup check --batch {}` passes",
-            batch.batch,
-            named.len(),
-            if named.len() == 1 {
-                "write is one"
-            } else {
-                "writes are ones"
-            },
-            if named.len() == 1 {
-                "it lands"
-            } else {
-                "they land"
-            },
-            named.join("; "),
-            batch.batch
-        ),
-        answer: Box::new(checked),
+    let message = unsound(&checked);
+    let answer = Box::new(checked);
+    Err(if answer.refused.is_empty() {
+        Error::Unsound { message, answer }
+    } else {
+        Error::Screened { message, answer }
     })
+}
+
+/// Every problem on a line of its own, then the batch, how many stand and what must pass. That
+/// line comes last because a caller may show only the tail of a failed command's stderr.
+fn unsound(checked: &Checked) -> String {
+    let Checked {
+        batch, problems, ..
+    } = checked;
+    let mut message = String::from("the batch is not sound:\n");
+    for one in problems {
+        message.push_str(&format!("- {}: {}\n", one.subject, one.message));
+    }
+    let count = problems.len();
+    let stand = if count == 1 {
+        "problem stands"
+    } else {
+        "problems stand"
+    };
+    message.push_str(&format!(
+        "batch `{batch}` is not sound: {count} {stand}; `onefollowup check --batch {batch}` must pass"
+    ));
+    message
 }
 
 /// Screen every write the next `publish` would send, and each awaiting a rewrite, adding a

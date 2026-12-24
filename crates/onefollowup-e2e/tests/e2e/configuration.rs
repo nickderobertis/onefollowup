@@ -322,7 +322,7 @@ fn kinds_destinations_dispositions_and_ordered_routes_drive_the_loop() {
         ]
     };
     world.answer(BATCH, &answers("Fixed upstream somewhere.", "wont-fix"));
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     let problems: Vec<(String, String)> = checked["problems"]
         .as_array()
         .expect("problems")

@@ -173,7 +173,7 @@ fn every_edge_is_held_to_the_configured_kinds_and_relations() {
             "Verified.",
         )],
     );
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(
         problems(&checked).contains("the `symptom` ticket its `occurs-for` edge derives, the one whose `error_signature` is `TIMEOUT-42`, neither exists nor is staged"),
@@ -322,7 +322,7 @@ fn every_edge_is_held_to_the_configured_kinds_and_relations() {
             .expect("writes")
             .push(edit.clone());
         write_outbox(&world, BATCH, &edited);
-        let checked = world.ok("check", &["check", "--batch", BATCH], "");
+        let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
         assert_eq!(checked["sound"], false, "{edit}: {checked}");
         for message in refused {
             assert!(problems(&checked).contains(message), "{edit}: {checked}");
@@ -966,7 +966,7 @@ fn rollups_move_only_the_direct_to_ticket_and_keep_a_persons_priority() {
             .is_some_and(|line| line.contains("held at medium, its related tickets' highest")),
         "{status}"
     );
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert!(
         problems(&checked).contains("prepare has not read the edges `eng:symptom-timeout`"),
         "{checked}"
@@ -1203,14 +1203,14 @@ fn a_parent_across_sources_is_refused_while_a_link_across_them_is_written() {
     let mut edited = sound.clone();
     edited["writes"].as_array_mut().expect("writes").push(json!({"op": "relate", "relation": "filed-under", "from": "drafts:nightly-2026-11-10/tickets/a-task", "to": "drafts:nightly-2026-11-10/tickets/epic-two"}));
     write_outbox(&world, BATCH, &edited);
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert!(
         problems(&checked).contains("the relation `filed-under` is many-to-one, and `drafts:nightly-2026-11-10/tickets/a-task` is the `from` end of 2 of its edges"),
         "{checked}"
     );
     // The parent itself crosses sources: refused at check, with publish writing nothing.
     write_outbox(&world, BATCH, &sound);
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(
         problems(&checked).contains("is held as the store's parent, which joins two items of one source, and `drafts:nightly-2026-11-10/tickets/a-task` is on `one` while `drafts:nightly-2026-11-10/tickets/epic-one` is on `two`"),

@@ -414,14 +414,14 @@ fn refused_everywhere(
             .replace(sound, unsound),
     )
     .expect("edited after its copy was staged");
-    let checked = world.ok("check", &["check", "--batch", batch], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", batch], "");
     assert!(
         checked["problems"].to_string().contains(wanted),
         "check names {wanted:?}: {checked}"
     );
     // Recovery: the sound form restored, check no longer names it.
     write_ticket(world, batch, ticket, sound);
-    let checked = world.ok("check", &["check", "--batch", batch], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", batch], "");
     assert!(
         !checked["problems"].to_string().contains(wanted),
         "the sound form clears {wanted:?}: {checked}"
@@ -707,7 +707,7 @@ pub fn impact_refusals(
         write(world, Some(&sound));
         world.ok("agent", &["ticket", "copy", "--batch", batch, slug], "");
         write(world, impact.as_ref());
-        let checked = world.ok("check", &["check", "--batch", batch], "");
+        let (checked, _) = world.fails_printing(1, &["check", "--batch", batch], "");
         assert!(
             checked["problems"].to_string().contains(&wanted),
             "check names {wanted:?}: {checked}"

@@ -133,7 +133,7 @@ fn filed_judging_nothing(world: &mut World, batch: &str, drafts: &[String]) -> V
         .map(|draft| answer(draft, "root-cause", "filed", &[slug], "Verified."))
         .collect();
     world.answer_as_given(batch, &answers);
-    world.ok("check", &["check", "--batch", batch], "")
+    world.fails_printing(1, &["check", "--batch", batch], "").0
 }
 
 /// That every open candidate `recorded` holds is still rendered for its draft in `prepared`,

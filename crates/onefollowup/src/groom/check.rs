@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::{BATCH_RECORD, Groom, PLAN_MARKDOWN, PLAN_RECORD, batch_id, fix_check, git};
+use super::{BATCH_RECORD, Groom, PLAN_MARKDOWN, PLAN_RECORD, batch_id, fix_check, git, reopen};
 use crate::api::{GroomCheckArgs, GroomChecked, GroomProblem};
 use crate::boards::source_of;
 use crate::config::{Cardinality, Config, DecidedBy, RelationStore, Settings};
@@ -331,7 +331,9 @@ fn decided_elsewhere(
                 ),
             ));
         }
-        if verdict.verdict == GroomVerdict::Regressed && !candidate.groomed {
+        if verdict.verdict == GroomVerdict::Regressed
+            && !reopen::may_reopen(batch.config, candidate)
+        {
             return Some((
                 GroomRule::ReopenNotGroomed,
                 format!(
@@ -598,7 +600,8 @@ fn decided_entry(
 
 /// Plan every ticket a fix check decides, asked of no agent: an open ticket answered `fixed`
 /// closes unless its protection leaves it for a person; a reopen candidate answered `not_fixed`
-/// reopens when grooming closed it and no person acted since; any other stays as it is.
+/// reopens when grooming closed it and no person acted since, or, under
+/// `groom.reopen_ungroomed`, when grooming did not close it; any other stays as it is.
 fn decided(batch: &mut Batch<'_>, plan: &mut GroomPlan) {
     let sharded: BTreeSet<&str> = batch
         .record
@@ -628,7 +631,11 @@ fn decided(batch: &mut Batch<'_>, plan: &mut GroomPlan) {
         };
         if let Some(candidate) = &ticket.reopen {
             let mut entry = decided_entry(ticket, &answer, GroomVerdict::Regressed);
-            match (answer.outcome, candidate.groomed, &candidate.person_acted) {
+            match (
+                answer.outcome,
+                reopen::may_reopen(batch.config, candidate),
+                &candidate.person_acted,
+            ) {
                 (FixOutcome::NotFixed, true, None) => plan.reopened.push(entry),
                 (FixOutcome::NotFixed, true, Some(acted)) => {
                     entry.left_for_person = Some(acted.clone());
@@ -636,7 +643,7 @@ fn decided(batch: &mut Batch<'_>, plan: &mut GroomPlan) {
                 }
                 (FixOutcome::NotFixed, false, _) => {
                     entry.left_for_person = Some(
-                        "reopen-not-groomed: its fix check answered `not_fixed`, and its groom record does not show grooming closed it, so grooming does not reopen it".to_owned(),
+                        "reopen-not-groomed: its fix check answered `not_fixed`, and its groom record does not show grooming closed it, so grooming does not reopen it unless `groom.reopen_ungroomed` is set".to_owned(),
                     );
                     plan.kept.push(entry);
                 }
@@ -1051,7 +1058,7 @@ fn protect(batch: &mut Batch<'_>, plan: &GroomPlan, what: &str) -> Result<(), Er
             );
             continue;
         };
-        if !candidate.groomed {
+        if !reopen::may_reopen(batch.config, candidate) {
             batch.problem(
                 Some(ticket),
                 GroomRule::ReopenNotGroomed,

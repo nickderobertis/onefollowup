@@ -958,7 +958,7 @@ key, the layer its value came from.
 | `routes` | `[]` | Ordered routes (below). |
 | `hooks` | none | Commands run at named moments, and the `owner` a context file names (below). |
 | `snapshot` | `launchable_for: 24h` | How long a dry run's comment snapshot stays launchable. |
-| `groom` | `shard_size: 50`, `comment_overlap_seconds: 3600`, `max_age_days: 30`, `clones: .onefollowup/groom/clones`, `task_template: builtin:groom-task.md.j2`, `persona: builtin:groom-persona.yaml`, `comment_template: builtin:groom-comment.md.j2`, `plan_template: builtin:groom-plan.md.j2`, no `select_command` | The grooming pass (Grooming, below): how many tickets one shard's task holds (at least 1); how far before a record's `verified_at` a comment is still read as possibly unseen, well past GitHub's roughly 30-second search-index lag; how many days a record stays current (at least 1); where each repository's blob-less clone is kept, a relative path read against the store's directory; the shard task's template and its persona; the visible part of every comment `groom publish` posts, before the marker line onefollowup appends; and the template a passing `groom check` renders `plan.md` from; each template a path or `builtin:`. `select_command` is the selection hook, an argv `groom prepare` runs once per board group (Incremental selection, under Grooming below); an empty one is refused. `expire_after_days`, absent by default, is how many days (at least 1; 0 is refused) a filed ticket may go with no evidence before grooming expires it (Expiry, under Grooming below). |
+| `groom` | `shard_size: 50`, `comment_overlap_seconds: 3600`, `max_age_days: 30`, `clones: .onefollowup/groom/clones`, `task_template: builtin:groom-task.md.j2`, `persona: builtin:groom-persona.yaml`, `comment_template: builtin:groom-comment.md.j2`, `plan_template: builtin:groom-plan.md.j2`, no `select_command` | The grooming pass (Grooming, below): how many tickets one shard's task holds (at least 1); how far before a record's `verified_at` a comment is still read as possibly unseen, well past GitHub's roughly 30-second search-index lag; how many days a record stays current (at least 1); where each repository's blob-less clone is kept, a relative path read against the store's directory; the shard task's template and its persona; the visible part of every comment `groom publish` posts, before the marker line onefollowup appends; and the template a passing `groom check` renders `plan.md` from; each template a path or `builtin:`. `select_command` is the selection hook, an argv `groom prepare` runs once per board group (Incremental selection, under Grooming below); an empty one is refused. `expire_after_days`, absent by default, is how many days (at least 1; 0 is refused) a filed ticket may go with no evidence before grooming expires it (Expiry, under Grooming below). `reopen_ungroomed`, `false` by default, lets grooming reopen a closed ticket the hook names that grooming did not close (Reopening, under Grooming below). |
 | `comments` | none | `launch_command`: the argv `comments answer` runs once per launched batch, in onefollowup's working directory and environment, with `{"schema_version": 1, "batch", "feedback", "snapshot"}` on its stdin and, wherever an argument holds one, `{batch}` replaced with the batch, `{feedback}` with the path of the feedback file `comments launches` rendered for it, and `{snapshot}` with the snapshot directory. Its stdout and stderr are not printed; its exit code decides whether the pass settles. Without it `comments answer` is refused. |
 | `governor` | `enabled: true`, `floor_percent: 20`, `reserve_factor: 1`, `peak_window_seconds: 300`, `burn_history_seconds: 86400`, `min_peak_per_minute: {graphql: 40, core: 60}`, `sample_seconds: 30`, `max_content_writes_per_hour: 250`, `max_content_writes_per_minute: 40`, `state_dir: $XDG_STATE_HOME/onefollowup/governor` (else `~/.local/state/onefollowup/governor`) | How every destination call is paced against the quota its destination reports (The quota governor, below): the floor as a percentage of each window's limit, the factor on the reserve kept for others, the span others' peak burn is measured over and how long it is remembered, the least rate in points a minute others are ever assumed to spend each resource at (a resource not named, 0), the longest a reading is used before it is taken again, the most content-creating writes every onefollowup process on the host sends one backend kind in any rolling hour and minute (counts, at least 1: no backend reports GitHub's secondary content-creation limit; half its stated 500 and 80, leaving room for a second machine), and the absolute host-level directory every onefollowup process shares the governor's state in (`null` when neither `XDG_STATE_HOME` nor `HOME` names an absolute directory: the state is then the process's alone). `enabled: false` sends every call at once. |
 
@@ -1918,7 +1918,8 @@ own, since a host may run a test suite many times inside it.
 - Its stdout is `{"schema_version": 1, "outcome": "fixed" | "not_fixed" | "cannot_tell",
   "evidence": <non-empty text>}`. A non-zero exit or another document is recorded as
   `cannot_tell`, its evidence naming the failure, and the pass goes on. A ticket naming no
-  repository prepare fetched is recorded `cannot_tell` without running it.
+  repository prepare fetched is recorded `cannot_tell` without running it. A ticket the store
+  holds no repository for is taken to name its follow-up record's `repository`, throughout grooming.
 - Prepare records each answer as `{"schema_version": 1, "ticket", "repository", "commit",
   "outcome", "evidence", "checked_at"}`, one line of `groom/<batch>/fix-checks.jsonl`, the only
   place `groom check`, `plan.md` and `groom publish` read an outcome from. **It runs once per
@@ -1962,7 +1963,14 @@ record, as every ticket grooming acts on there does. With no selection hook, not
   open ticket); on `keep` it stays closed with nothing posted. A `regressed` verdict needs `high`
   confidence (`reopen-below-bar`) and a deciding commit verified an ancestor of the fetched
   default branch (`commit-not-on-main`), and is refused on a candidate whose `groom` record does
-  not show grooming closed it — a `fixed` or `obsolete` record (`reopen-not-groomed`).
+  not show grooming closed it — a `fixed` or `obsolete` record (`reopen-not-groomed`) — unless
+  `groom.reopen_ungroomed` is set.
+- With `groom.reopen_ungroomed: true` (`false` by default), a candidate grooming did not close —
+  a person did, or another tool — is reopened too, on the same `regressed` verdict or fix check's
+  `not_fixed`. The selection hook then answers for overruling that close. What a person did before
+  prepare read the ticket does not hold it back, as their close is what is being reopened; a
+  comment of theirs, or any change of its status or `groom` record, between prepare's read and
+  publish's leaves it for them (`reopen-person-acted`).
 - A candidate a person has acted on since grooming closed it is left for a person, listed with
   the reason `reopen-person-acted`, its ticket unchanged and uncommented. Acting means a comment
   carrying no onefollowup marker and not written by a bot, made or edited after the record's
@@ -2029,7 +2037,7 @@ line with any other key, `outcome` or `evidence` of a fix check among them, is r
 | `fix-check-decides` | A ticket whose kind's fix check answered is given `fixed` or `regressed`, or a plan closes or reopens a ticket on a fix check whose recorded answer says otherwise. |
 | `fix-check-not-fixed` | A ticket whose fix check answered `not_fixed` is given `obsolete`. |
 | `reopen-not-candidate` | `regressed` is given an open ticket, a reopen candidate is given another verdict or names a duplicate, cause or new evidence, or a plan reopens a ticket that is not a candidate or that a person acted on. |
-| `reopen-not-groomed` | `regressed` is given — or a plan reopens — a candidate whose `groom` record does not show grooming closed it. |
+| `reopen-not-groomed` | `regressed` is given — or a plan reopens — a candidate whose `groom` record does not show grooming closed it, and `groom.reopen_ungroomed` is not set. |
 | `reopen-below-bar` | A `regressed` verdict, or a plan's reopen, is short of `high` confidence. |
 | `unknown-ticket` | It names a ticket its shard does not list. |
 | `missing-verdict`, `duplicate-verdict` | A shard's ticket has no verdict record, or more than one. |

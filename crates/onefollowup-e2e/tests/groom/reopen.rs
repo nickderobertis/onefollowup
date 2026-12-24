@@ -3,7 +3,7 @@
 //! whose deciding commit is on the default branch, or, for a kind with a fix check, on its
 //! `not_fixed` without asking an agent — unless a person acted on it since: commented, edited a
 //! comment, or moved its status, before prepare or between check and publish. One a person
-//! closed is never reopened, and without a hook nothing is.
+//! closed is reopened only under `groom.reopen_ungroomed`, and without a hook nothing is.
 
 use std::collections::BTreeMap;
 
@@ -11,12 +11,15 @@ use onefollowup::formats::groom::{GroomRecord, GroomVerdict, content_digest, rec
 use onefollowup::store::TaskChange;
 use serde_json::{Value, json};
 
+use super::across_boards::{FILED_BY, HOST};
 use super::fix_check::{
     KINDS, WIDGETS, answer_fix, file_kind, fix_calls, fix_check_script, plan_md, refused_rules,
     sharded,
 };
 use super::selection_hook::{HOOKED, answer, hook};
-use super::world::{NAMESPACE, Runner, World, ago, grooming_marker, verdict_on};
+use super::world::{
+    NAMESPACE, Runner, World, ago, filed_body, filed_record, grooming_marker, verdict_on,
+};
 
 /// The batch that closed every groomed ticket here.
 pub const GROOMED_BY: &str = "groom-20261101T000000000Z";
@@ -415,6 +418,158 @@ pub fn regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted(runn
                 .is_some_and(|why| why.contains("reopen-person-acted")),
             "{item}: {reported:#?}"
         );
+    }
+}
+
+/// Under `groom.reopen_ungroomed`, a ticket a person closed is reopened — on a fix check's
+/// `not_fixed` or an agent's `regressed`, whatever they said before prepare read it — while a
+/// comment or status move of theirs between check and publish still leaves it to them. Without
+/// it, the same batch reopens nothing. A ticket whose store item names no repository is checked
+/// in the one its follow-up record names.
+pub fn a_ticket_grooming_did_not_close_is_reopened_only_when_configured(runner: &dyn Runner) {
+    const CHECKED: [&str; 5] = [
+        "followups:f-unnamed",
+        "followups:f-commented",
+        "followups:f-regressed",
+        "followups:f-late-comment",
+        "followups:f-late-move",
+    ];
+    const JUDGED: &str = "followups:c-person";
+    for allowed in [false, true] {
+        let world = World::new();
+        let setting = if allowed {
+            "  reopen_ungroomed: true\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            world.root.join("onefollowup.yaml"),
+            format!("host_label: groom-host\n{KINDS}{HOOKED}{setting}"),
+        )
+        .expect("the configuration");
+        world.repository(WIDGETS, &[("src/a.rs", "a\n")]);
+        let broke = world.commit(WIDGETS, &[("src/a.rs", "a broken\n")], "break it");
+        hook(&world);
+        fix_check_script(&world);
+        for item in CHECKED {
+            let id = item.trim_start_matches("followups:");
+            if id == "f-unnamed" {
+                let mut record = filed_record(FILED_BY, "it flakes", WIDGETS, HOST);
+                record["kind"] = json!("flaky");
+                let body = filed_body("It flakes.", "Seen once.");
+                world.board_ticket(
+                    "followups",
+                    id,
+                    "it flakes",
+                    "done",
+                    &[],
+                    &body,
+                    Some(&record),
+                );
+            } else {
+                file_kind(
+                    &world,
+                    item,
+                    "flaky",
+                    "done",
+                    WIDGETS,
+                    &format!("{id} flakes"),
+                );
+            }
+            answer_fix(&world, item, "not_fixed", "3 of 200 runs failed");
+        }
+        groom_closed(
+            &world,
+            "followups:f-regressed",
+            GroomVerdict::Regressed,
+            &broke,
+        );
+        world.comment_on(
+            "followups:f-commented",
+            "20261211T000000Z-1",
+            &ago(60),
+            "Fixed, closing.",
+        );
+        world.ticket(
+            "c-person",
+            "widgets: it broke",
+            "done",
+            &[WIDGETS],
+            "Closed.",
+        );
+        let all: Vec<&str> = CHECKED.iter().copied().chain([JUDGED]).collect();
+        name_all(&world, &all, NIGHTLY);
+
+        let prepared = world.json(runner, 0, &["groom", "prepare"]);
+        let batch = prepared["batch"].as_str().expect("a batch").to_owned();
+        assert_eq!(fix_calls(&world).len(), CHECKED.len(), "each is checked");
+        world.verdicts_on(&batch, |item| {
+            if allowed {
+                verdict_on(item, "regressed", Some(&broke), &["src/a.rs"], None)
+            } else {
+                verdict_on(item, "keep", None, &["src/a.rs"], None)
+            }
+        });
+        let checked = world.json(runner, 0, &["groom", "check", "--batch", &batch]);
+        let mut expected: Vec<String> = if allowed {
+            all.iter().map(|one| (*one).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        expected.sort();
+        let reopened = checked["plan"].get("reopened").map_or_else(Vec::new, ids);
+        assert_eq!(reopened, expected, "{checked:#}");
+
+        world.comment(
+            "f-late-comment",
+            "20261211T000001Z-1",
+            &ago(-5),
+            &ago(-5),
+            "It is meant to do that.",
+        );
+        world.move_to("f-late-move", "in-progress");
+        let published = world.json(runner, 0, &["groom", "publish", "--batch", &batch]);
+        for item in [
+            "followups:f-unnamed",
+            "followups:f-commented",
+            "followups:f-regressed",
+            JUDGED,
+        ] {
+            let status = if allowed { "backlog" } else { "done" };
+            assert_eq!(world.status_of(item), status, "{item}, allowed: {allowed}");
+            let posted = world
+                .comments_of(item)
+                .into_iter()
+                .find(|body| body.contains(&grooming_marker(&batch, "regressed")));
+            assert_eq!(posted.is_some(), allowed, "{item}");
+            assert!(
+                posted.is_none_or(|body| !body.contains("closed it as")),
+                "{item}: its comment claims grooming closed it"
+            );
+        }
+        assert_eq!(world.status_of("followups:f-late-comment"), "done");
+        assert_eq!(world.status_of("followups:f-late-move"), "in-progress");
+        let report = std::fs::read_to_string(published["report_json"].as_str().expect("a path"))
+            .expect("report.json");
+        let why = if allowed {
+            "reopen-person-acted"
+        } else {
+            "reopen-not-groomed"
+        };
+        let report: Value = serde_json::from_str(&report).expect("JSON");
+        for item in ["followups:f-late-comment", "followups:f-late-move"] {
+            assert!(
+                report["left_for_person"]
+                    .as_array()
+                    .expect("left_for_person")
+                    .iter()
+                    .any(|one| one["ticket"] == *item
+                        && one["reason"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(why))),
+                "{item}: {report:#}"
+            );
+        }
     }
 }
 

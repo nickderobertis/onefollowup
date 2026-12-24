@@ -67,6 +67,7 @@ macro_rules! groom_journeys {
             cause_recheck::a_rechecked_causes_task_names_only_its_own_groups_symptoms,
             new_evidence::new_evidence_on_a_kept_ticket_is_posted_once,
             reopen::regressed_tickets_grooming_closed_are_reopened_unless_a_person_acted,
+            reopen::a_ticket_grooming_did_not_close_is_reopened_only_when_configured,
             reopen::a_shared_boards_closed_ticket_without_its_record_refuses_the_pass,
             reopen::without_a_hook_nothing_is_reopened,
             reopen::fix_check_evidence_and_hook_reasons_stay_on_their_own_ticket,

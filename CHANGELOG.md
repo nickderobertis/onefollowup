@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/nickderobertis/onefollowup/compare/v0.29.0...v0.30.0) - 2026-12-24
+
+### Added
+
+- *(check)* [**breaking**] exit 1 on any unsound batch and show the answers' shape in the task ([#190](https://github.com/nickderobertis/onefollowup/pull/190))
+
 ## [0.29.0](https://github.com/nickderobertis/onefollowup/compare/v0.28.0...v0.29.0) - 2026-12-24
 
 ### Added

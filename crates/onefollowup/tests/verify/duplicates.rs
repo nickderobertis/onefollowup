@@ -391,7 +391,7 @@ fn copy_refuses_an_unsound_ticket_and_check_refuses_an_unsound_batch_writing_not
     );
     edited.without = vec!["Evidence".to_owned()];
     world.ticket(BATCH, &edited);
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false);
     let problems: Vec<String> = checked["problems"]
         .as_array()
@@ -460,7 +460,7 @@ fn under_duplicates_agent_a_filed_answer_accounts_for_every_candidate_prepare_re
 
     let filed = answer(&draft, "root-cause", "filed", &[slug], "Verified.");
     world.answer_as_given(BATCH, std::slice::from_ref(&filed));
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(
         checked["problems"][0]["message"]
@@ -473,7 +473,7 @@ fn under_duplicates_agent_a_filed_answer_accounts_for_every_candidate_prepare_re
     let mut dismissing = filed.clone();
     dismissing["dismissed"] = json!([{"item": "followups:older-palette", "reason": ""}]);
     world.answer_as_given(BATCH, std::slice::from_ref(&dismissing));
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert!(
         checked["problems"][0]["message"]
             .as_str()

@@ -72,11 +72,21 @@ pub enum Error {
         /// The publish's answer: what the read-back confirmed and found.
         answer: Box<crate::api::GroomPublished>,
     },
+    /// `check` found the batch breaking a rule, with no write the public boundary refuses; the
+    /// CLI prints `answer` on stdout as the verb's document and exits failed.
+    #[error("{message}")]
+    Unsound {
+        /// Each problem on its own line, then the batch, how many stand and what must pass.
+        message: String,
+        /// The check's answer: its problems.
+        answer: Box<crate::api::Checked>,
+    },
     /// `check` found a write the public boundary refuses where it lands, or one awaiting a
     /// rewrite; the CLI prints `answer` on stdout as the verb's document and exits failed.
     #[error("{message}")]
     Screened {
-        /// Each refused write, its destination and its terms, and the rewrite.
+        /// As [`Error::Unsound`]'s, a refused write's problem naming where it lands, its terms
+        /// and the rewrite.
         message: String,
         /// The check's answer: its problems and its refused writes.
         answer: Box<crate::api::Checked>,
@@ -112,7 +122,9 @@ impl Error {
             Self::Unpassed { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unpublished { answer, .. } => Some(crate::cli::print(answer)),
             Self::Unresolved { answer, .. } => Some(crate::cli::print(answer)),
-            Self::Screened { answer, .. } => Some(crate::cli::print(answer)),
+            Self::Unsound { answer, .. } | Self::Screened { answer, .. } => {
+                Some(crate::cli::print(answer))
+            }
             _ => None,
         }
     }
@@ -133,6 +145,7 @@ impl Error {
             | Self::Unsettled { .. }
             | Self::Unpublished { .. }
             | Self::Unresolved { .. }
+            | Self::Unsound { .. }
             | Self::Screened { .. } => EXIT_FAILED,
         }
     }

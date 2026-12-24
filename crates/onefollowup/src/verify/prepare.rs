@@ -11,13 +11,15 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    DuplicateQuery, DuplicateSearch, PrepareArgs, Prepared, RefusedWrite, SCHEMA_VERSION,
+    DuplicateQuery, DuplicateSearch, KindShown, PrepareArgs, Prepared, RefusedWrite, SCHEMA_VERSION,
 };
-use crate::config::{DecidedBy, Duplicates, PriorityModel, Settings};
+use crate::config::{DecidedBy, Disposition, Duplicates, PriorityModel, Requirement, Settings};
 use crate::error::Error;
 use crate::formats::Versioned;
 use crate::formats::batch::{BatchState, Input, Read};
-use crate::formats::dispositions::{self, CarriedDispositions, DispositionEntry, Dispositions};
+use crate::formats::dispositions::{
+    self, CarriedDispositions, Dismissal, DispositionEntry, Dispositions,
+};
 use crate::formats::draft::DraftRecord;
 use crate::formats::existing_tickets::ExistingTickets;
 use crate::store::{Search, SearchIn, Store};
@@ -758,6 +760,60 @@ fn rewrites(
         .collect())
 }
 
+/// The answers file the task shows: of the first kind and disposition that file a ticket, and of
+/// the first that do not, an answer each. It is written by the format itself, so the names it
+/// shows are the ones `check` reads.
+fn answers_example(batch: &str, kinds: &[KindShown], catalogue: &[Disposition]) -> String {
+    let first = |files: bool| {
+        kinds.iter().find_map(|kind| {
+            catalogue
+                .iter()
+                .find(|one| {
+                    kind.dispositions.contains(&one.name)
+                        && one.requires.contains(&Requirement::Ticket) == files
+                })
+                .map(|one| (kind, one, files))
+        })
+    };
+    let drafts = [
+        "<the first draft's or input's id>",
+        "<the second draft's or input's id>",
+    ];
+    let dispositions = [first(true), first(false)]
+        .into_iter()
+        .flatten()
+        .zip(drafts)
+        .map(|((kind, disposition, files), draft)| DispositionEntry {
+            draft: draft.to_owned(),
+            disposition: disposition.name.clone(),
+            root_causes: files
+                .then(|| "<the ticket's root-cause slug>".to_owned())
+                .into_iter()
+                .collect(),
+            detail: if disposition.requires.contains(&Requirement::Change) {
+                "<why it became this, naming the change that addressed it, such as https://github.com/example/widgets/pull/17>"
+            } else {
+                "<one or two sentences: why it became this>"
+            }
+            .to_owned(),
+            kind: Some(kind.name.clone()),
+            dismissed: files
+                .then(|| Dismissal {
+                    item: "<a candidate's id>".to_owned(),
+                    reason: "<one sentence: why its root cause differs>".to_owned(),
+                })
+                .into_iter()
+                .collect(),
+        })
+        .collect();
+    Dispositions {
+        batch: batch.to_owned(),
+        drafts: drafts.map(str::to_owned).to_vec(),
+        dispositions,
+    }
+    .render()
+}
+
 /// The verifying agent's task, rendered from the configured task template.
 fn render_task(
     batch: &Batch<'_>,
@@ -785,8 +841,9 @@ fn render_task(
         })
         .collect();
     let config = batch.config;
-    let kinds: Vec<Value> = crate::api::kinds(batch.settings, crate::api::NoArgs {})?
-        .kinds
+    let kinds = crate::api::kinds(batch.settings, crate::api::NoArgs {})?.kinds;
+    let answers_example = answers_example(&batch.batch, &kinds, &config.dispositions);
+    let kinds: Vec<Value> = kinds
         .into_iter()
         .map(|kind| {
             json!({
@@ -853,6 +910,7 @@ fn render_task(
         &json!({
             "batch": batch.batch,
             "answers": batch.work.dispositions(&batch.batch),
+            "answers_example": answers_example.trim_end(),
             "tickets": batch.work.tickets(&batch.batch),
             "drafts": drafts,
             "inputs": inputs,

@@ -245,7 +245,9 @@ fn a_reference_to_a_file_not_held_is_refused_naming_it_and_nothing_is_filed() {
         BATCH,
         &[answer(&id, "root-cause", "filed", &[SLUG], "Verified.")],
     );
-    let checked = boards.world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = boards
+        .world
+        .fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(checked.to_string().contains("./after.png"), "{checked}");
     let stderr = boards.world.fails(2, &["publish", "--batch", BATCH], "");

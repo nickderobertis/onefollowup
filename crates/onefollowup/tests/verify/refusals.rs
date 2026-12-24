@@ -125,7 +125,7 @@ fn check_refuses_every_answer_that_breaks_the_kinds_and_dispositions() {
             + "\n",
     )
     .expect("written");
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false);
     let problems: Vec<(String, String)> = checked["problems"]
         .as_array()

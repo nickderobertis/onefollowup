@@ -715,7 +715,7 @@ fn a_policy_that_cannot_decide_refuses_check_and_leaves_publish_s_writes_to_be_r
     // While the policy cannot decide, `check` holds nothing it could not screen.
     let down = world.root.join("policy-down");
     std::fs::write(&down, "").expect("the policy is down");
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     let problems = checked["problems"].to_string();
     assert!(

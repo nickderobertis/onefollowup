@@ -38,7 +38,7 @@ fn carried(world: &World) -> Vec<Value> {
 fn refused(world: &mut World, draft: &str, entry: &Value) {
     let before = world.items("followups");
     world.answer(BATCH, std::slice::from_ref(entry));
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{entry}: {checked}");
     assert!(
         checked["problems"]

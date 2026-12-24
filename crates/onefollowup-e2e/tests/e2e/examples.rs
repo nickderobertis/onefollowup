@@ -757,7 +757,7 @@ fn symptoms_and_root_causes() {
     );
     // The root cause was found after prepare read the found tickets' edges: check asks for
     // that read, which the prepare it names makes.
-    let checked = world.ok("check", &["check", "--batch", LATER], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", LATER], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(
         checked["problems"]
@@ -936,7 +936,7 @@ fn typed_batch(paging_fails: bool) {
         ),
     ];
     world.answer(BATCH, &answers);
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     assert!(
         checked["problems"]
@@ -1177,7 +1177,7 @@ fn inline_fixes() {
             ),
         ],
     );
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     let problems = checked["problems"].to_string();
     assert!(

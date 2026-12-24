@@ -71,12 +71,14 @@ mod snapshots;
 mod stuck_batches;
 mod takeover_lag;
 mod takeover_writes;
+mod task_answers;
 mod telemetry;
 mod template_data;
 mod template_refusals;
 mod ticket_images;
 mod unchecked_resume;
 mod unsettled_dispositions;
+mod unsound_check;
 mod world;
 
 #[path = "../groom/mod.rs"]

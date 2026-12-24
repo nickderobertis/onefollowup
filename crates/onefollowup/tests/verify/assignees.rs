@@ -303,7 +303,7 @@ fn check_refuses_a_route_assigning_where_a_source_holds_no_assignee() {
                 "Verified.",
             )],
         );
-        let checked = world.ok("check", &["check", "--batch", BATCH], "");
+        let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
         assert_eq!(checked["sound"], false, "{checked}");
         let problems = checked["problems"].to_string();
         assert!(

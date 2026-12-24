@@ -1180,7 +1180,7 @@ fn a_re_prepare_asks_for_each_written_tickets_values_and_check_names_stray_answe
             ),
         ],
     );
-    let checked = world.ok("check", &["check", "--batch", BATCH], "");
+    let (checked, _) = world.fails_printing(1, &["check", "--batch", BATCH], "");
     assert_eq!(checked["sound"], false, "{checked}");
     let said: Vec<String> = checked["problems"]
         .as_array()

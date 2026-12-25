@@ -13,8 +13,8 @@ import { parse } from "yaml";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const WORKFLOW = parse(readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8"));
 const ACTION = "nickderobertis/onebudgetspec-github-action";
-// The release whose action.yml saves the compact `budget-history` on a push to the base branch.
-const ACTION_RELEASE = "v0.5.0";
+// The tag each 1.x release moves; its action.yml saves the base history on a push to the base branch.
+const ACTION_RELEASE = "v1";
 
 // GitHub's `github` context for each event the workflow runs on.
 function push(sha) {

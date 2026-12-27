@@ -63,6 +63,7 @@ mod refused_accounts;
 mod refused_landing;
 mod renamed_shape;
 mod resumed_github;
+mod review_records;
 mod rollups;
 mod routed_duplicates;
 mod safeguards;

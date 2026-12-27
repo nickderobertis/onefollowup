@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0](https://github.com/nickderobertis/onefollowup/compare/v0.30.0...v0.31.0) - 2026-12-27
+
+### Added
+
+- *(deps)* [**breaking**] read the plan store records of onetaskgraph 0.22.0 ([#196](https://github.com/nickderobertis/onefollowup/pull/196))
+
 ## [0.30.0](https://github.com/nickderobertis/onefollowup/compare/v0.29.0...v0.30.0) - 2026-12-24
 
 ### Added

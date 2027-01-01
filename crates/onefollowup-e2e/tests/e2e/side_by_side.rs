@@ -25,8 +25,8 @@ use crate::world::World;
 
 const BATCH: &str = "nightly-2026-12-30";
 
-/// How long a board holds an answer for the other before giving the wait up as lost: a prepare
-/// that searched in turn would wait it out, and fail its journey rather than hang it.
+/// How long a board holds an answer for the other before giving the wait up as lost, and every
+/// wait after it: a prepare that searched in turn fails its journey rather than hangs it.
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The public board of these journeys, and the private one: small, each carrying the words the
@@ -137,6 +137,9 @@ impl Meeting {
         let mut arrived = self.arrived.lock().expect("the meeting");
         arrived[step][who] = true;
         self.changed.notify_all();
+        if self.missed.load(Ordering::SeqCst) {
+            return;
+        }
         let (arrived, waited) = self
             .changed
             .wait_timeout_while(arrived, PATIENCE, |arrived| !arrived[step][1 - who])
@@ -288,7 +291,7 @@ fn whichever_board_answers_first_the_result_is_that_of_searching_them_in_turn() 
         let (flight, late) = (Arc::clone(flight), Arc::clone(&late));
         let wanted = flight.landed() + wanted;
         move || {
-            if !flight.wait_for(wanted, PATIENCE) {
+            if !late.load(Ordering::SeqCst) && !flight.wait_for(wanted, PATIENCE) {
                 late.store(true, Ordering::SeqCst);
             }
         }

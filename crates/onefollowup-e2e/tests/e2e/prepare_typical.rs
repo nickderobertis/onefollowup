@@ -6,10 +6,10 @@
 //! The figure is the built process's elapsed from spawn to exit plus its remote requests, each
 //! at the recorded seconds of its kind — GitHub's from `recorded`, Linear's from
 //! `loopback_linear` — those sent side by side counted once. Which were is observed, never
-//! assumed: each loopback holds an answer for a [`PACE`]th of its charged seconds, so requests
-//! overlap here as they would at the real boards, and the figure is the longest chain of
-//! requests each received after the one before it was answered ([`longest_chain`]). A prepare
-//! that searched its boards in turn would be charged the sum.
+//! assumed: a phase two boards were asked in at once takes as long as the longer board's
+//! requests, and one whose boards were asked in turn takes them all ([`end_to_end`]). Each
+//! loopback holds an answer for a [`PACE`]th of its charged seconds, so the boards overlap here
+//! as they would at the real ones, and each board is asked one request at a time.
 //!
 //! Boards on one allowance take turns, so the gain is not theirs: the same batch over two
 //! GitHub boards on one token is measured beside the figure, and reported unjudged.
@@ -47,62 +47,89 @@ struct Sent {
     ended: Instant,
 }
 
-/// The seconds of the longest chain of `sent`, each request of it received after the one
-/// before it was answered: what they take end to end, those side by side counted once.
-fn longest_chain(sent: &[Sent]) -> f64 {
-    let mut order: Vec<&Sent> = sent.iter().collect();
-    order.sort_by_key(|one| one.began);
-    let mut finished: Vec<(Instant, f64)> = Vec::new();
-    for one in order {
-        let before = finished
-            .iter()
-            .filter(|(ended, _)| *ended <= one.began)
-            .map(|(_, at)| *at)
-            .fold(0.0, f64::max);
-        finished.push((one.ended, before + one.seconds));
-    }
-    finished.iter().map(|(_, at)| *at).fold(0.0, f64::max)
+/// The phases that send requests, in the order `prepare` runs them.
+const PHASES: [&str; 2] = ["duplicate find", "kept-hit detail read"];
+
+/// The seconds `sent` takes end to end: phase after phase, and in each the longest board's
+/// requests where every board was still being asked when the last of them was first asked, or
+/// every board's where they took turns.
+fn end_to_end(sent: &[Sent]) -> f64 {
+    PHASES
+        .iter()
+        .map(|phase| {
+            // Each board's seconds in the phase, its first request's start and its last's end.
+            let mut boards: BTreeMap<&str, (f64, Instant, Instant)> = BTreeMap::new();
+            for one in sent.iter().filter(|one| one.phase == *phase) {
+                let held = boards
+                    .entry(one.board)
+                    .or_insert((0.0, one.began, one.ended));
+                held.0 += one.seconds;
+                held.1 = held.1.min(one.began);
+                held.2 = held.2.max(one.ended);
+            }
+            let latest = boards.values().map(|(_, began, _)| *began).max();
+            let overlapped = boards
+                .values()
+                .all(|(_, _, ended)| latest.is_some_and(|began| began < *ended));
+            let seconds = boards.values().map(|(seconds, _, _)| *seconds);
+            if overlapped {
+                seconds.fold(0.0, f64::max)
+            } else {
+                seconds.sum()
+            }
+        })
+        .sum()
 }
 
-/// What the GitHub loopback answered since its first `from` requests: on `board` for the board
-/// whose project a search names, and the phase each belongs to.
-fn github_sent(github: &LoopbackGitHub, boards: &[(&'static str, String)]) -> Vec<Sent> {
-    let mut board = boards[0].0;
-    github
+/// What the GitHub loopback answered, each request on the board of `boards` — a name and the
+/// owner its searches and its issues' ids carry — and in the phase it was sent for. An allowance
+/// read says neither: the governor takes one before the request it admits, so it is that one's.
+fn github_sent(github: &LoopbackGitHub, boards: &[(&'static str, &str)]) -> Vec<Sent> {
+    let mut of = (boards[0].0, PHASES[0]);
+    let mut sent: Vec<Sent> = github
         .charged()
         .iter()
+        .rev()
         .map(|one| {
-            // A search names its project; a read of its hits follows it, by issue ids.
-            let text =
-                one.searches.first().cloned().unwrap_or_else(|| {
-                    one.variables["id0"].as_str().unwrap_or_default().to_owned()
-                });
-            if let Some((named, _)) = boards.iter().find(|(_, owner)| {
-                text.contains(&format!("{owner}/")) || text.contains(&format!("I_{owner}_"))
-            }) {
-                board = named;
+            if one.document != "rate_limit" {
+                let asked = one
+                    .searches
+                    .first()
+                    .map(String::as_str)
+                    .or_else(|| one.variables["id0"].as_str())
+                    .or_else(|| one.variables["id"].as_str())
+                    .unwrap_or_default();
+                let board = boards
+                    .iter()
+                    .find(|(_, owner)| {
+                        asked.contains(&format!("{owner}/"))
+                            || asked.contains(&format!("I_{owner}_"))
+                    })
+                    .unwrap_or_else(|| panic!("a request of no board: {asked}"));
+                let phase = match one.document.as_str() {
+                    "ISSUE_DETAILS" if one.variables["comments"] == true => PHASES[1],
+                    "SEARCH_BATCH" | "ISSUE_DETAILS" | "ISSUE" => PHASES[0],
+                    other => panic!("prepare sent GitHub a {other}"),
+                };
+                of = (board.0, phase);
             }
-            let phase = match one.document.as_str() {
-                "rate_limit" => "quota reads",
-                "ISSUE_DETAILS" if one.variables["comments"] == true => "kept-hit detail read",
-                "SEARCH_BATCH" | "ISSUE_DETAILS" | "ISSUE" => "duplicate find",
-                other => panic!("prepare sent GitHub a {other}"),
-            };
             Sent {
-                board,
-                phase,
+                board: of.0,
+                phase: of.1,
                 seconds: one.seconds,
                 began: one.began,
                 ended: one.ended,
             }
         })
-        .collect()
+        .collect();
+    sent.reverse();
+    sent
 }
 
-/// What of `elapsed` is the process's own: the loopbacks held a [`PACE`]th of `chain` inside it,
+/// What of `elapsed` is the process's own: the loopbacks held a [`PACE`]th of `taken` inside it,
 /// which the requests' own seconds already count.
-fn own(elapsed: f64, chain: f64) -> f64 {
-    (elapsed - chain / PACE).max(0.0)
+fn own(elapsed: f64, taken: f64) -> f64 {
+    (elapsed - taken / PACE).max(0.0)
 }
 
 /// Run `prepare` over `world`: its elapsed seconds, its stderr and what it printed.
@@ -199,10 +226,7 @@ fn an_ordinary_prepare_over_a_github_board_and_a_linear_team_records_its_seconds
             .any(|one| one.asked == Asked::Search && one.aliases > 1),
         "with the store's cache on, one request carries many searches of the team"
     );
-    let mut sent = github_sent(
-        &github,
-        &[("GitHub", crate::prepare_cost::PUBLIC_OWNER.to_owned())],
-    );
+    let mut sent = github_sent(&github, &[("GitHub", crate::prepare_cost::PUBLIC_OWNER)]);
     sent.extend(linear.received().iter().map(|one| Sent {
         board: "Linear",
         phase: match one.asked {
@@ -229,27 +253,28 @@ fn an_ordinary_prepare_over_a_github_board_and_a_linear_team_records_its_seconds
             "{board} is asked for the {phase}"
         );
     }
+    assert_eq!(
+        (github.flight.most(), linear.flight.most()),
+        (1, 1),
+        "each board is asked one request at a time, so its requests' seconds add up"
+    );
     let said = progress_lines::phases("prepare", &stderr);
     assert_eq!(
         said.iter().map(|phase| phase.requests).sum::<u64>(),
         sent.len() as u64,
         "every request is in a phase: {stderr}"
     );
-    let (chain, all) = (
-        longest_chain(&sent),
+    let (taken, all) = (
+        end_to_end(&sent),
         sent.iter().map(|one| one.seconds).sum::<f64>(),
     );
-    assert!(
-        chain < all,
-        "the boards overlapped: {chain:.1} of {all:.1} s"
-    );
-    let own_seconds = own(elapsed, chain);
-    let seconds = own_seconds + chain;
+    let own_seconds = own(elapsed, taken);
+    let seconds = own_seconds + taken;
     telemetry::record(
         BUDGET,
         seconds.ceil() as usize,
         &format!(
-            "{seconds:.1} s, rounded up: the process's measured elapsed {own_seconds:.1} s (less the {PACE:.0}th of its requests' seconds the loopbacks held inside it) plus {chain:.1} s of its {} requests, those sent side by side counted once ({all:.1} s one after another); by phase and board: {}; {PUBLIC} drafts routed to a public GitHub board of 2,138 issues and {PRIVATE} to a Linear team of 400 tickets, {searches} searches; GitHub's seconds as recorded for each request's binding, a Linear request's alone as measured on this host and a batched one's {:.0} s from onetaskgraph-linear's documentation rather than measured",
+            "{seconds:.1} s, rounded up: the process's measured elapsed {own_seconds:.1} s (less the {PACE:.0}th of its requests' seconds the loopbacks held inside it) plus {taken:.1} s of its {} requests, those sent side by side counted once ({all:.1} s one after another); by phase and board: {}; {PUBLIC} drafts routed to a public GitHub board of 2,138 issues and {PRIVATE} to a Linear team of 400 tickets, {searches} searches; GitHub's seconds as recorded for each request's binding, a Linear request's alone as measured on this host and a batched one's {:.0} s from onetaskgraph-linear's documentation rather than measured",
             sent.len(),
             by_phase(&sent),
             crate::loopback_linear::seconds_of(2),
@@ -270,31 +295,26 @@ fn an_ordinary_prepare_over_a_github_board_and_a_linear_team_records_its_seconds
     let sent = github_sent(
         &github,
         &[
-            (
-                "the public board",
-                crate::prepare_cost::PUBLIC_OWNER.to_owned(),
-            ),
-            (
-                "the private board",
-                crate::prepare_cost::PRIVATE_OWNER.to_owned(),
-            ),
+            ("the public board", crate::prepare_cost::PUBLIC_OWNER),
+            ("the private board", crate::prepare_cost::PRIVATE_OWNER),
         ],
     );
-    let (chain, all) = (
-        longest_chain(&sent),
+    let (taken, all) = (
+        end_to_end(&sent),
         sent.iter().map(|one| one.seconds).sum::<f64>(),
     );
-    assert!(
-        (chain - all).abs() < 1e-6,
-        "two boards on one token never have two requests in flight: {chain:.1} of {all:.1} s"
+    assert_eq!(
+        github.flight.most(),
+        1,
+        "two boards on one token never have two requests in flight"
     );
     telemetry::record_breakdown(
         BUDGET,
         "two-github-boards-on-one-token",
         &format!(
-            "{:.1} s for the same 13 drafts over two GitHub boards on one token, which take turns, so nothing of theirs is side by side: the process's {:.1} s plus its {} requests' {all:.1} s one after another; by phase and board: {}",
-            own(elapsed, all) + all,
-            own(elapsed, all),
+            "{:.1} s for the same 13 drafts over two GitHub boards on one token, which take turns, so nothing of theirs is side by side: the process's {:.1} s plus its {} requests' {taken:.1} s, {all:.1} s one after another; by phase and board: {}",
+            own(elapsed, taken) + taken,
+            own(elapsed, taken),
             sent.len(),
             by_phase(&sent),
         ),

@@ -26,7 +26,7 @@ use crate::comment_boards::{
 };
 use crate::evidence_hosts::{self, Hold, ISSUE, ITEM, P, Q};
 use crate::loopback_boards::name_of;
-use crate::loopback_github::LoopbackGitHub;
+use crate::loopback_github::{Faults, LoopbackGitHub};
 use crate::world::World;
 
 const A: &str = "nightly-2026-11-01";
@@ -473,6 +473,44 @@ fn a_ticket_gone_from_the_board_after_prepare_read_it_is_written_by_no_path() {
             evidence_hosts::written_since(&github.ledger(), from),
             Vec::<String>::new(),
             "{write:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ticket_whose_board_fields_cannot_be_read_is_written_nothing_until_they_can() {
+    for write in [Write::ReCopy, Write::Withdrawal] {
+        let (github, mut world, _state, draft) = evidence_hosts::filed();
+        write.stage(&mut world, &draft);
+        let from = github.ledger().writes.len();
+        github.set_faults(Faults {
+            refuse_reads: true,
+            ..Faults::default()
+        });
+        let printed = published(&github, &mut world, write.batch());
+        assert_eq!(
+            outcome_of(&printed, write.op()).as_deref(),
+            Some("store-refused"),
+            "{write:?}: {printed}"
+        );
+        assert!(
+            printed.to_string().contains(&format!(
+                "reading the Host field of {ITEM} failed, so nothing was written to it"
+            )),
+            "{write:?}: {printed}"
+        );
+        assert_eq!(
+            evidence_hosts::written_since(&github.ledger(), from),
+            Vec::<String>::new(),
+            "{write:?}"
+        );
+
+        github.set_faults(Faults::default());
+        let printed = published(&github, &mut world, write.batch());
+        assert_eq!(
+            outcome_of(&printed, write.op()).as_deref(),
+            Some("updated"),
+            "{write:?}: the next publish sends it: {printed}"
         );
     }
 }

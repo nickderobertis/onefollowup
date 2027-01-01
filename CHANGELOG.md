@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0](https://github.com/nickderobertis/onefollowup/compare/v0.31.0...v0.32.0) - 2027-01-01
+
+### Added
+
+- *(deps)* [**breaking**] tell a document by its title template through onetaskgraph 0.23.0 ([#204](https://github.com/nickderobertis/onefollowup/pull/204))
+
 ## [0.31.0](https://github.com/nickderobertis/onefollowup/compare/v0.30.0...v0.31.0) - 2026-12-27
 
 ### Added

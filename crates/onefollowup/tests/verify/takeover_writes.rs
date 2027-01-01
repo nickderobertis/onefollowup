@@ -726,8 +726,8 @@ fn a_write_to_a_ticket_reassigned_away_or_with_a_shortened_owning_runs_field_wai
     let (github, mut world, _state, draft) = filed();
     let from = github.ledger().writes.len();
 
-    // A person reassigns the ticket's Host field to another host: publish's listing of this
-    // host's items no longer lists it, and its re-copy waits.
+    // A person reassigns the ticket's Host field to another host: publish reads
+    // it there, and its re-copy waits.
     github.edit_ledger(|ledger| ledger.item_mut(ISSUE).host = Some(OTHER_HOST.to_owned()));
     recopied(&mut world, &draft);
     let copied = world.ok("publish", &["publish", "--batch", P], "");
@@ -782,6 +782,70 @@ fn a_write_to_a_ticket_reassigned_away_or_with_a_shortened_owning_runs_field_wai
     );
     world.ok("settle", &["settle", "--batch", P], "");
     assert_eq!(withheld(&world, P), Vec::<Value>::new(), "nothing waits");
+    assert!(github.ledger().item(ISSUE).visible().contains(AGAIN));
+}
+
+/// Publish `P`'s re-copy, hold that it is withheld under `kind`, saying `why`, and that nothing
+/// reached the ticket.
+fn held_back(github: &BoardGitHub, world: &mut World, kind: &str, why: &str) {
+    let from = github.ledger().writes.len();
+    let copied = world.ok("publish", &["publish", "--batch", P], "");
+    assert_eq!(
+        outcomes(&copied),
+        [("copy".to_owned(), kind.to_owned())],
+        "{copied}"
+    );
+    assert!(copied.to_string().contains(why), "{why}: {copied}");
+    assert_eq!(
+        github.ledger().writes.len(),
+        from,
+        "{why}: nothing is written"
+    );
+}
+
+#[test]
+fn a_ticket_unreadable_then_hosted_by_none_then_gone_is_written_nothing_until_it_is_this_hosts() {
+    let (github, mut world, _state, draft) = filed();
+    recopied(&mut world, &draft);
+
+    // GitHub refuses the read of the ticket's fields: nothing says whose it is.
+    github.refuse(true);
+    held_back(
+        &github,
+        &mut world,
+        "store-refused",
+        &format!("reading the Host field of {ITEM} failed, so nothing was written to it"),
+    );
+    github.refuse(false);
+
+    // A person clears the Host field.
+    github.edit_ledger(|ledger| ledger.item_mut(ISSUE).host = None);
+    held_back(
+        &github,
+        &mut world,
+        "reassigned-away",
+        &format!("{ITEM} is reassigned away: its Host field names no host"),
+    );
+
+    // A person takes the ticket off the board altogether.
+    let mut item = github.ledger().item(ISSUE).clone();
+    github.edit_ledger(|ledger| ledger.items.retain(|one| one.id != ISSUE));
+    held_back(
+        &github,
+        &mut world,
+        "reassigned-away",
+        &format!("{ITEM} is reassigned away: it is gone from `followups`"),
+    );
+
+    // Back, and this host's: the next publish sends the re-copy.
+    item.host = Some(THIS_HOST.to_owned());
+    github.edit_ledger(|ledger| ledger.items.push(item));
+    let copied = world.ok("publish", &["publish", "--batch", P], "");
+    assert_eq!(
+        outcomes(&copied),
+        [("copy".to_owned(), "updated".to_owned())],
+        "{copied}"
+    );
     assert!(github.ledger().item(ISSUE).visible().contains(AGAIN));
 }
 

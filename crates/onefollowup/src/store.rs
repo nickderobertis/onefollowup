@@ -2871,14 +2871,23 @@ struct Lane {
     sent: std::sync::Mutex<Sent>,
 }
 
+/// Where a request went, which is whether a phase counts it.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SentTo {
+    /// A destination's backend: counted.
+    Backend,
+    /// A source's own files, or nowhere yet: not counted.
+    #[default]
+    OwnFiles,
+}
+
 /// The request a lane last sent, until it ends.
 #[derive(Default)]
 struct Sent {
     /// Its hint.
     hint: Option<u64>,
-    /// Whether it went to a destination's backend, which is what a phase counts: a source's
-    /// write to its own files did not.
-    backend: bool,
+    /// Where it went.
+    to: SentTo,
     /// What its response said it cost, when it said.
     reported: Option<u64>,
 }
@@ -2936,7 +2945,11 @@ impl RequestGate for Gate {
         // source's write to its own files is no request to a destination's backend.
         *lane.sent() = Sent {
             hint: request.cost_hint,
-            backend: request.resource != governor::OWN_FILES,
+            to: if request.resource == governor::OWN_FILES {
+                SentTo::OwnFiles
+            } else {
+                SentTo::Backend
+            },
             reported: None,
         };
         Ok(())
@@ -2956,7 +2969,7 @@ impl RequestGate for Gate {
     fn request_ended(&self) {
         let lane = self.lane();
         let sent = std::mem::take(&mut *lane.sent());
-        if sent.backend {
+        if sent.to == SentTo::Backend {
             lane.progress
                 .ended(sent.reported.or(sent.hint).unwrap_or(0));
         }

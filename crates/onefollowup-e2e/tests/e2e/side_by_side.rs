@@ -140,6 +140,7 @@ impl Meeting {
         if self.missed.load(Ordering::SeqCst) {
             return;
         }
+        // llmlint: ignore[tests_hold_no_nonfunctional_thresholds] no speed is judged: the case passes at the event, the other board's request arriving, however long that takes within a bound far past any real arrival; the bound only keeps a `prepare` that asks the boards in turn, whose second request can never come, from hanging the case.
         let (arrived, waited) = self
             .changed
             .wait_timeout_while(arrived, PATIENCE, |arrived| !arrived[step][1 - who])

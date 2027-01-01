@@ -4,6 +4,9 @@
 //! The `onefollowup` crate's library journeys over a GitHub Projects board include this file
 //! and `loopback_comments.rs` by path, serving the same board in process.
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use onetaskgraph_github_projects::graphql as documents;
 use serde_json::Value;
 
@@ -18,6 +21,70 @@ impl Received {
     /// Whether it adds a comment: a content-creating write.
     pub fn adds_comment(&self) -> bool {
         self.document.contains("addComment(")
+    }
+}
+
+/// The requests one loopback has in flight: received, and not answered yet.
+#[derive(Default)]
+pub struct Flight {
+    counts: Mutex<Counts>,
+    landed: Condvar,
+}
+
+#[derive(Default)]
+struct Counts {
+    now: usize,
+    most: usize,
+    landed: usize,
+}
+
+/// One request in flight, until this is dropped.
+pub struct Flying(Arc<Flight>);
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        let mut counts = self.0.counts.lock().expect("the counts");
+        counts.now -= 1;
+        counts.landed += 1;
+        self.0.landed.notify_all();
+    }
+}
+
+impl Flight {
+    /// One more request in flight.
+    pub fn take_off(self: &Arc<Self>) -> Flying {
+        let mut counts = self.counts.lock().expect("the counts");
+        counts.now += 1;
+        counts.most = counts.most.max(counts.now);
+        Flying(Arc::clone(self))
+    }
+
+    /// The most requests it ever had in flight at once.
+    pub fn most(&self) -> usize {
+        self.counts.lock().expect("the counts").most
+    }
+
+    /// How many requests it has answered.
+    pub fn landed(&self) -> usize {
+        self.counts.lock().expect("the counts").landed
+    }
+
+    /// Wait until it has answered `wanted` requests: whether it did within `patience`.
+    pub fn wait_for(&self, wanted: usize, patience: Duration) -> bool {
+        let until = Instant::now() + patience;
+        let mut counts = self.counts.lock().expect("the counts");
+        while counts.landed < wanted {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            counts = self
+                .landed
+                .wait_timeout(counts, left)
+                .expect("the counts")
+                .0;
+        }
+        true
     }
 }
 
@@ -61,6 +128,8 @@ pub fn name_of(document: &str) -> String {
         ("ADD_COMMENT", documents::ADD_COMMENT),
         ("WRITE_TASKS", documents::WRITE_TASKS),
         ("BOARD", documents::BOARD),
+        ("LISTED_ITEMS", documents::LISTED_ITEMS),
+        ("LISTED_BODIES", documents::LISTED_BODIES),
         ("FIELD_ITEMS", documents::FIELD_ITEMS),
         ("OPEN_ITEMS", documents::OPEN_ITEMS),
         ("ISSUE_COMMENTS", documents::ISSUE_COMMENTS),

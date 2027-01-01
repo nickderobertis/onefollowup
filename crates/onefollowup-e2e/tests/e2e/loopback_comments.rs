@@ -115,6 +115,11 @@ fn reason(item: &Item) -> Value {
     }
 }
 
+/// The person `login` names, as GitHub answers a user.
+fn user(login: &str) -> Value {
+    json!({"id": format!("U_{login}"), "login": login})
+}
+
 /// Lower-case words joined by single spaces, wrapped in spaces: what a word-start match reads.
 fn normalized(text: &str) -> String {
     let mut out = String::from(" ");
@@ -175,6 +180,8 @@ pub struct Ledger {
     added: u64,
     /// Each issue created off the board and not yet added to it.
     off_board: Vec<String>,
+    /// Who each issue is assigned to: the issue and a login, one entry a person.
+    pub assigned: Vec<(String, String)>,
 }
 
 const HOST_FIELD: &str = "F_host";
@@ -246,6 +253,7 @@ impl Ledger {
             writes: Vec::new(),
             added: 0,
             off_board: Vec::new(),
+            assigned: Vec::new(),
         }
     }
 
@@ -353,8 +361,13 @@ impl Ledger {
             "commentCount": {"totalCount": item.comments.len()},
             "relationshipEvents": {"totalCount": 0},
             "labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
-            // No one is assigned; a source not opted in to assignees never selects this.
-            "assignees": {"nodes": []},
+            // A source not opted in to assignees never selects this.
+            "assignees": {"nodes": self
+                .assigned
+                .iter()
+                .filter(|(id, _)| *id == item.id)
+                .map(|(_, login)| user(login))
+                .collect::<Vec<_>>()},
             "projectItems": {
                 "nodes": [{
                     "id": format!("PVTI_{}", item.id),
@@ -650,10 +663,20 @@ impl Ledger {
         );
         let id = input["id"].as_str().unwrap_or_default().to_owned();
         let mut written = Vec::new();
+        let mut assigned = None;
         let item = self.item_mut(&id);
         if let Some(state) = input["stateInput"]["value"].as_str() {
             item.open = state == "OPEN";
             written.push(("state", state.to_owned()));
+        }
+        if let Some(people) = input["assigneeIds"].as_array() {
+            let people: Vec<String> = people
+                .iter()
+                .filter_map(|one| one.as_str()?.strip_prefix("U_"))
+                .map(str::to_owned)
+                .collect();
+            written.push(("assignees", people.join(", ")));
+            assigned = Some(people);
         }
         for key in ["title", "body"] {
             if let Some(text) = input[key].as_str() {
@@ -666,6 +689,11 @@ impl Ledger {
             }
         }
         item.updated_at = now;
+        if let Some(people) = assigned {
+            self.assigned.retain(|(issue, _)| *issue != id);
+            self.assigned
+                .extend(people.into_iter().map(|login| (id.clone(), login)));
+        }
         for (key, text) in written {
             self.writes.push(Write {
                 issue: id.clone(),
@@ -1132,6 +1160,16 @@ impl Ledger {
                     .find(input["contentId"].as_str().unwrap_or_default())
                     .unwrap_or_else(|| panic!("an issue the board created: {input}"));
                 json!({"addProjectV2ItemById": {"item": {"id": self.board_item(item)["id"]}}})
+            }
+            // The people an assignee write names, each by the login asked for.
+            other if other.starts_with("other:query($login0:") => {
+                let people = variables.as_object().into_iter().flatten();
+                people
+                    .filter_map(|(name, login)| {
+                        let at = name.strip_prefix("login")?;
+                        Some((format!("u{at}"), user(login.as_str()?)))
+                    })
+                    .collect()
             }
             other => panic!(
                 "the loopback comment board answers no {other} (variables {variables}); grow loopback_comments.rs"

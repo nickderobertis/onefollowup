@@ -253,6 +253,37 @@ budgets:
     unit: seconds
     direction: max
     threshold: 300
+  # A batch of ordinary size, recorded by tests/e2e/prepare_typical.rs: the budget above holds 50
+  # drafts on GitHub alone, which an ordinary batch at 87 s never came near. The workload: 13
+  # drafts, each searching its title, up to 5 terms and up to 2 file names, routed to a public
+  # GitHub board of 2,138 issues and a Linear team of 400 tickets, the store's cache on, with quota
+  # to spare; the detail gives requests and seconds by phase and by board. The figure is the
+  # built `prepare` process's elapsed from spawn to exit plus its remote requests, those sent side
+  # by side counted once: a phase two boards were asked in at once takes the longer board's
+  # seconds, one whose boards took turns takes both's, as observed at loopbacks that hold each
+  # answer a fortieth of its seconds. GitHub's
+  # seconds are those of the recorded real request of the same document and page sizes, a search
+  # round of a mix of sizes no recorded round sent at the dearest recorded one's; Linear's are in
+  # tests/e2e/fixtures/real-board/linear.json — a request alone at the 0.31 s this host's records
+  # give, a batched one at the 5 s onetaskgraph documents for twice as many, which is no
+  # measurement (manager ruling a8). Basis, arithmetic: with Linear batched and the two boards
+  # side by side, GitHub's 13 searches and 3 detail reads decide it, about 30 s. Evidence, this
+  # host's records of 92 prepares since 2026-12-13: a 13-draft batch took 73 s with 13 GitHub and
+  # 120 Linear search requests, and a fit gives 4.5 s plus 1.58 s a GitHub request and 0.31 s a
+  # Linear one. Two boards on one token take turns (manager ruling a7), so the detail gives the
+  # same batch over two GitHub boards beside the figure, unjudged. Rounded up to whole seconds.
+  # About 20 seconds to report.
+  - id: prepare-seconds-typical-batch
+    description: >-
+      Preparing an ordinary follow-up batch: seconds one `onefollowup prepare` of 13 drafts over a
+      GitHub board and a Linear team takes to its result, its remote requests included and those
+      sent side by side counted once. It protects how soon a person hears what a finished run
+      left to do.
+    measure: reported
+    command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
+    unit: seconds
+    direction: max
+    threshold: 40
   # One publish of the batch this host's slow follow-up run of 2026-11-28 filed, recorded by
   # tests/e2e/publish_cost.rs: the built `publish` process's elapsed from spawn to exit, timed
   # with a monotonic clock, every governor hold inside it as real time, plus each GitHub request
@@ -293,6 +324,29 @@ budgets:
     unit: seconds
     direction: max
     threshold: 180
+  # A batch of ordinary size with quota to spare, recorded by tests/e2e/publish_cost.rs: the budget
+  # above stands for one run under quota pressure, whose 88 s this one uses nothing of. The
+  # workload: 5 operations (1 new ticket, 2 evidence comments, 2 re-estimates) on a GitHub board of
+  # 2,138 issues, 900 of them naming this host; the detail gives requests and seconds by operation.
+  # The figure
+  # is the built `publish` process's elapsed from spawn to exit, holds included, plus each remote
+  # request at the median seconds this host recorded for its operation, by the word onetaskgraph
+  # recorded the request under (tests/e2e/fixtures/real-board/publish-operations.json); a request
+  # of an operation the table lacks fails the journey. Basis, arithmetic over this host's request
+  # log of 21 to 31 December 2026: the batch's nine requests at their operations' medians come to
+  # 9.5 s, and about 1 s is the process's own. The one listing it no longer makes is nine pages at
+  # 3.8 s: of 92 publishes since 2026-12-13, the 29 that made no listing took 5.7 s at the median
+  # and the 63 that did 34.8 s. Rounded up to whole seconds. About 20 seconds to report.
+  - id: publish-seconds-typical-batch
+    description: >-
+      Publishing an ordinary follow-up batch: seconds one `onefollowup publish` of 5 operations
+      takes to its result, holds and remote requests included. It protects filing a run's
+      follow-up tickets while its context is fresh.
+    measure: reported
+    command: ["cargo", "test", "--quiet", "-p", "onefollowup-e2e", "--locked", "--test", "e2e", "--", "budget_runner::report", "--exact", "--nocapture", "../../target/debug/telemetry/onefollowup-e2e"]
+    unit: seconds
+    direction: max
+    threshold: 15
   # The same journey's points: the GitHub GraphQL points that publish spends of its own, from its
   # first destination request to its result, counted from its own progress lines — each
   # request's reported cost, else its hint — and never from a window's fall. The loopback

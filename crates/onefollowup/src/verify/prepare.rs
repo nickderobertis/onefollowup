@@ -1,7 +1,8 @@
 //! `prepare`: snapshot the batch's input set — its drafts and the `batch_preparing` hook's
 //! inputs — read the destination once for the whole batch (one search per source searched,
 //! each input's duplicate queries going only to the source a ticket about it would land in by
-//! the store's routes, one comments read, and under a configuration with relations one
+//! the store's routes, one comments read per source found on, sources on different allowances
+//! side by side in both, and under a configuration with relations one
 //! `task relations` read of the tickets found), and write the verifying agent's task, with
 //! each input's duplicate candidates, and answers skeleton. Each phase prints its progress on
 //! standard error, for people (`Store::phase`).
@@ -22,7 +23,7 @@ use crate::formats::dispositions::{
 };
 use crate::formats::draft::DraftRecord;
 use crate::formats::existing_tickets::ExistingTickets;
-use crate::store::{Search, SearchIn, Store};
+use crate::store::{BoardFind, Search, SearchIn, Store};
 use crate::verify::candidates;
 use crate::verify::context::Batch;
 use crate::verify::hook;
@@ -473,22 +474,23 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         }
         routed.entry(destination).or_default().0.extend(searches);
     }
-    for (source, (searches, inputs)) in &routed {
-        if searches.is_empty() {
-            continue;
-        }
-        let phase = store.phase(
-            "prepare",
-            &format!("duplicate find on {source}"),
-            &format!(
+    let finds: Vec<BoardFind> = routed
+        .into_iter()
+        .filter(|(_, (searches, _))| !searches.is_empty())
+        .map(|(source, (searches, inputs))| BoardFind {
+            source,
+            covers: format!(
                 "{} drafts ({}), {} searches",
                 inputs.len(),
                 inputs.join(", "),
                 searches.len()
             ),
-        );
-        let found = store.find(source, searches)?;
-        phase.finish();
+            searches,
+        })
+        .collect();
+    // Boards on different allowances are searched side by side; what each found is taken in the
+    // order they are named here, so the reads are the same whichever answered first.
+    for found in store.find_each("prepare", &finds)? {
         for found in found {
             *answered.entry(found.key.clone()).or_default() += found.total;
             for item in found.items {
@@ -558,9 +560,9 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
             "kept-hit detail read",
             &format!("{} items ({})", ids.len(), ids.join(", ")),
         );
-        let details = store.read(&ids, true)?;
+        let details = store.read_commented(&ids);
         phase.finish();
-        for (id, detail) in ids.iter().zip(details) {
+        for (id, detail) in ids.iter().zip(details?) {
             let Some(item) = detail.item else {
                 continue;
             };

@@ -30,7 +30,7 @@ library is the `onefollowup` crate.
 |---|---|
 | `draft --batch <ID> --title <T> --repository <ORIGIN> [--path <P>]... [--author <LABEL>] [--stamp <KEY=VALUE>]... [--asset <PATH>]...` | Record one draft; its body is read from stdin. Filed under the batch's drafts project, `<drafts_source>:<batch>`; see Private drafts, below. Each `--asset` is a file the draft carries, which its body references by the file's name, an image as `![alt](./<name>)` (Ticket images, below). |
 | `snapshot --batch <ID> [--alias <ID>]...` | Run `prepare`'s input-set step alone — the drafts search for the batch and its aliases, and the `batch_preparing` hook — and say whether the batch holds anything to verify: `empty` is `true` exactly when the input set holds no draft and no hook input. It reads no destination and renders no task. An empty batch leaves no working file; a non-empty first pass is saved as the batch's state, which the next `prepare` continues without running the hook again. A pass stays open — reported from the state's input set, which the next `prepare` continues, running no hook and no drafts search — until no publish of it is unresolved: none yet, or one with a write `settle` has not closed out (`settle`, below). An earlier release's publish marked settled whose writes `pending.json` still holds as `unknown` for the batch is unresolved too, so such a batch is continued and its writes resumed. After a settled pass it reports the new pass's input set but saves nothing, so the next `prepare` opens that pass itself, running the hook and the drafts search again. Prints `{"schema_version": 1, "batch", "drafts", "inputs", "empty", "store_operations"}`. |
-| `prepare --batch <ID> [--alias <ID>]... [--unanswered]` | Snapshot the batch's inputs (its drafts and the `batch_preparing` hook's inputs), make its destination reads in one batched search per source searched — each input's duplicate queries going only to the source a ticket about it would land in (Duplicate candidates, below) — and one comments read — under relations, also one `task relations` read of the tickets found and one read of the tickets at their edges' other ends — and write the verifying agent's task, each input's duplicate candidates rendered in it; it continues a pass `snapshot` opened, running no hook again. Continuing an open pass, it screens each unresolved write of its publishes against the public boundary (Recovering refused writes, below) and lists each the boundary refuses, and each an earlier publish recorded `boundary-refused`, under the task's "Writes awaiting a rewrite", with the destination it lands on, where the boundary stopped, the private terms found and how to rewrite it. It reports each phase's progress on stderr (Progress, below). Prints `{"schema_version": 1, "batch", "drafts", "inputs", "answers", "task_template"}`, with `absent_targets` and `missing_links` when there are any (Relations, below), `duplicate_searches` under a kind whose duplicates the agent judges, and `rewrites` — each listed write as `check`'s `refused` names one — when there are any. |
+| `prepare --batch <ID> [--alias <ID>]... [--unanswered]` | Snapshot the batch's inputs (its drafts and the `batch_preparing` hook's inputs), make its destination reads in one batched search per source searched — each input's duplicate queries going only to the source a ticket about it would land in (Duplicate candidates, below) — and one comments read per source, sources on different allowances side by side (The quota governor, below) — under relations, also one `task relations` read of the tickets found and one read of the tickets at their edges' other ends — and write the verifying agent's task, each input's duplicate candidates rendered in it; it continues a pass `snapshot` opened, running no hook again. Continuing an open pass, it screens each unresolved write of its publishes against the public boundary (Recovering refused writes, below) and lists each the boundary refuses, and each an earlier publish recorded `boundary-refused`, under the task's "Writes awaiting a rewrite", with the destination it lands on, where the boundary stopped, the private terms found and how to rewrite it. A source that cannot be searched or read fails it, naming the source, with nothing prepared: what it holds could be a duplicate. It reports each phase's progress on stderr (Progress, below). Prints `{"schema_version": 1, "batch", "drafts", "inputs", "answers", "task_template"}`, with `absent_targets` and `missing_links` when there are any (Relations, below), `duplicate_searches` under a kind whose duplicates the agent judges, and `rewrites` — each listed write as `check`'s `refused` names one — when there are any. |
 | `ticket validate --batch <ID> <TICKET>` | Hold one ticket to the rules; `absent_targets` names each edge its fields derive whose target does not exist. |
 | `ticket board-status --batch <ID> <ITEM>` | Read one destination item's state and comments from the batch's prepared reads. |
 | `ticket search --batch <ID> --ticket <TICKET> <QUERY>` | Search the destination for a ticket's duplicates. |
@@ -1071,16 +1071,19 @@ filed by the same batch, or one a concurrent batch files after this batch search
 candidate: only what the destination held when `prepare` searched is.
 
 **Progress.** `prepare` writes one line on stderr as each phase starts and as it ends: the
-snapshot read (`onefollowup prepare: snapshot read: started: batch <ID>`), the duplicate find
-on each source searched with its drafts and searches (`duplicate find on <source>: started: <N>
-drafts (<ids>), <M> searches`), the read of the kept hits with its items, and, under relations,
-the relation reads with their tickets — each ending `finished: <R> requests, <P> points`.
-`publish` does the same for each destination call it makes: each copy (`onefollowup publish:
-copy: started: <N> new tickets to <destination>`, or bound tickets, or withdrawals), each
-`update-many` (`<N> updates on <source>`), each `comment add-many` (`<N> comments on
-<source>`) and, under relations, the edge writes. While
-a phase runs it writes one line every 20 store requests it sent, `<R> requests, <P> points so
-far`: the requests it sent a destination's backend — a source's write to its own files is
+snapshot read (`onefollowup prepare: snapshot read: started at <T>: batch <ID>`), the duplicate
+find on each source searched with its drafts and searches (`duplicate find on <source>: started
+at <T>: <N> drafts (<ids>), <M> searches`), the read of the kept hits with its items, and, under
+relations, the relation reads with their tickets — each ending `finished: <R> requests, <P>
+points, started at <T>, took <S> s`. Two finds running side by side print their lines as they
+come, each naming its source. `publish` does the same for each destination call it makes: each
+copy (`onefollowup publish: copy: started at <T>: <N> new tickets to <destination>`, or bound
+tickets, or withdrawals), the ownership read of the existing items it writes (`<N> items to write
+on <source>`), each `update-many` (`<N> updates on <source>`), each `comment add-many` (`<N>
+comments on <source>`) and, under relations, the edge writes. `<T>` is when the phase began, to
+the millisecond in UTC, and `<S>` how long it took, so a run's own log says where its time went.
+While a phase runs it writes one line every 20 store requests it sent, `<R> requests, <P> points
+so far, started at <T>, <S> s in`: the requests it sent a destination's backend — a source's write to its own files is
 none — and the points each request's own response reported it cost (GitHub's `rateLimit {
 cost }`), or, where none reported one, the source's own estimate — never a window's fall,
 which other work on a shared token moves too, so a rate-limit read counts none. A phase that
@@ -1153,9 +1156,11 @@ nothing — local-md, a stdio peer without `quota` — is never held.
   A hold on the content-write caps prints a line each time it waits out to its resume and
   holds again.
 - **What it guarantees.** Each request is admitted only against the latest reading of the
-  window that answered last, less onefollowup's own spend no reading has shown. One process has at most one metered request in flight, even
-  where a destination sends several at once: the next waits for its response's reading, or
-  for its store call to end when the response carried none. Every process on the host admits
+  window that answered last, less onefollowup's own spend no reading has shown. One process has at most one metered request in flight to
+  each backend kind, even where a destination sends several at once: the next waits for its
+  response's reading, or for its store call to end when the response carried none. So boards of
+  different kinds, which draw on different allowances, are searched and read side by side, and
+  boards of one kind, which share one token, take turns. Every process on the host admits
   against the one host state, which counts every process's cost in flight. So onefollowup's own
   spend can take a window under the floor by at most one request's estimate error per process. When others' spend
   takes remaining under the floor plus the reserve, nothing more is sent until a reading
@@ -1720,11 +1725,12 @@ the item it is staged on whichever host its Host field names, takeover or not, a
 with the store's answer: several hosts run against one board, and a recurrence another host's
 ticket already tracks is evidence its owner reads there. Every other write to an existing item
 stays the owning host's. Before its first such write on a destination whose configuration
-projects the record's `host` to a field (its `metadata_fields`), it makes one field-narrowed
-task listing of this host's items there — a publish whose only writes to existing items are
-evidence comments makes none; a destination that projects no Host field is not listed and
-holds no write. A bound copy, withdrawal, re-estimate or assignee to an item it does not list
-is receipted `reassigned-away`, and one to an item under takeover `awaiting-takeover` — each
+projects the record's `host` to a field (its `metadata_fields`), it reads the Host and Owning
+runs fields of the existing items it writes there, by their ids in one batched read; it lists no
+board. A publish whose only writes to existing items are evidence comments reads none, and a
+destination that projects no Host field is not read and holds no write. A bound copy, withdrawal,
+re-estimate or assignee to an item whose Host field does not name this host, or that is gone, is
+receipted `reassigned-away`, one to an item whose fields could not be read `store-refused`, and one to an item under takeover `awaiting-takeover` — each
 named withheld in `pending.json` and sent by the next `publish` once the board lets this host
 write it — and each write carries a person's Owning runs edit into the record. An evidence
 comment an earlier release withheld so is sent by the next `publish`, its entry dropped, and

@@ -1377,6 +1377,76 @@ pub fn answer_filing(
                 "items": {"nodes": items, "pageInfo": {"hasNextPage": false, "endCursor": null}},
             }}))})
         }
+        // Where a listing of the board's projects begins: every issue the board holds, each filed
+        // nowhere, as its `no:parent-issue` filter answers them, as its newest items and as its
+        // issue search do — by the few fields a project is told by, none of them its body.
+        "LISTED_ITEMS" => {
+            let board = boards.iter().find(|board| {
+                board.owner == variables["owner"].as_str().unwrap_or_default()
+                    && Some(board.number) == variables["number"].as_u64()
+            });
+            let issues = board.map_or(&[][..], |board| &board.issues[..]);
+            let first = variables["first"].as_u64().unwrap_or_default() as usize;
+            assert!(
+                variables["filter"] == "no:parent-issue" && issues.len() <= first,
+                "a listing of more than one page, or by another filter: grow loopback_boards.rs"
+            );
+            let rows: Vec<Value> = issues
+                .iter()
+                .map(|issue| {
+                    json!({
+                        "__typename": "Issue",
+                        "id": issue.id,
+                        "createdAt": "2026-10-01T00:00:00Z",
+                        "number": issue.number,
+                        "parent": null,
+                        "subIssuesSummary": {"total": 0},
+                    })
+                })
+                .collect();
+            // A board lists its items in the order they were added, the oldest first.
+            let items: Vec<Value> = rows
+                .iter()
+                .rev()
+                .map(|row| {
+                    json!({
+                        "id": format!("PVTI_{}", row["id"].as_str().unwrap_or_default()),
+                        "fullDatabaseId": row["number"].to_string(),
+                        "content": row,
+                    })
+                })
+                .collect();
+            let ended = json!({"hasNextPage": false, "endCursor": null});
+            json!({
+                "listedItems": board.map(|board| json!({"projectV2": {
+                    "id": board.project_id(),
+                    "matching": {"totalCount": items.len(), "nodes": items, "pageInfo": ended},
+                    "newest": {"nodes": items},
+                }})),
+                "search": {"issueCount": rows.len(), "nodes": rows, "pageInfo": ended},
+            })
+        }
+        // The bodies of the issues a listing could not tell by those fields alone.
+        "LISTED_BODIES" => {
+            let mut bodies = serde_json::Map::new();
+            for slot in (0..).take_while(|slot| !variables[format!("send{slot}")].is_null()) {
+                if variables[format!("send{slot}")] != true {
+                    continue;
+                }
+                let node = boards
+                    .iter()
+                    .flat_map(|board| &board.issues)
+                    .find(|issue| {
+                        Some(issue.id.as_str()) == variables[format!("id{slot}")].as_str()
+                    })
+                    .map_or(
+                        Value::Null,
+                        |issue| json!({"__typename": "Issue", "id": issue.id, "body": issue.body}),
+                    );
+                bodies.insert(format!("i{slot}"), node);
+            }
+            Value::Object(bodies)
+        }
         // The board's items one Host field filter answers — `host:"<value>"`, matching the
         // whole value case-insensitively, or the `no:host` bucket — a page at a time.
         "FIELD_ITEMS" => {

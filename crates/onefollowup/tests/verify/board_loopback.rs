@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onetaskgraph_github_projects::graphql as documents;
@@ -19,6 +20,7 @@ use crate::loopback_wire::Received;
 pub struct BoardGitHub {
     pub port: u16,
     ledger: Arc<Mutex<Ledger>>,
+    refusing: Arc<AtomicBool>,
 }
 
 impl BoardGitHub {
@@ -28,14 +30,27 @@ impl BoardGitHub {
         let port = listener.local_addr().expect("its address").port();
         let ledger = Arc::new(Mutex::new(ledger));
         let serving = Arc::clone(&ledger);
+        let refusing = Arc::new(AtomicBool::new(false));
+        let refused = Arc::clone(&refusing);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let serving = Arc::clone(&serving);
-                std::thread::spawn(move || serve(stream, &serving));
+                let refused = Arc::clone(&refused);
+                std::thread::spawn(move || serve(stream, &serving, &refused));
             }
         });
-        Self { port, ledger }
+        Self {
+            port,
+            ledger,
+            refusing,
+        }
+    }
+
+    /// Refuse every GraphQL request with HTTP 403 from now on, as GitHub does a token that may
+    /// not read the board, or answer them again.
+    pub fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::SeqCst);
     }
 
     pub fn endpoint(&self) -> String {
@@ -101,7 +116,7 @@ fn headers(reader: &mut impl BufRead) -> Option<(String, usize)> {
     }
 }
 
-fn serve(stream: TcpStream, ledger: &Mutex<Ledger>) {
+fn serve(stream: TcpStream, ledger: &Mutex<Ledger>, refusing: &AtomicBool) {
     let mut writer = stream.try_clone().expect("a stream");
     let mut reader = BufReader::new(stream);
     let reset = chrono::Utc::now().timestamp() + 3600;
@@ -110,11 +125,15 @@ fn serve(stream: TcpStream, ledger: &Mutex<Ledger>) {
         if reader.read_exact(&mut body).is_err() {
             return;
         }
+        let mut status = "200 OK";
         let answer = if line.starts_with("GET /rate_limit") {
             json!({"resources": {
                 "graphql": {"limit": 5000, "used": 0, "remaining": 5000, "reset": reset},
                 "core": {"limit": 5000, "used": 0, "remaining": 5000, "reset": reset},
             }})
+        } else if refusing.load(Ordering::SeqCst) {
+            status = "403 Forbidden";
+            json!({"message": "Resource not accessible by personal access token"})
         } else {
             let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let received = Received {
@@ -135,7 +154,7 @@ fn serve(stream: TcpStream, ledger: &Mutex<Ledger>) {
         let text = answer.to_string();
         if write!(
             writer,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nDate: {}\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 5000\r\nx-ratelimit-used: 0\r\nx-ratelimit-reset: {reset}\r\nx-ratelimit-resource: graphql\r\nContent-Length: {}\r\n\r\n{text}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nDate: {}\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 5000\r\nx-ratelimit-used: 0\r\nx-ratelimit-reset: {reset}\r\nx-ratelimit-resource: graphql\r\nContent-Length: {}\r\n\r\n{text}",
             chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT"),
             text.len()
         )

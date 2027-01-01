@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use onefollowup::governor::{self, Clock as _, Parts};
-use onefollowup::store::{Search, Store};
+use onefollowup::store::{BoardFind, Search, Store};
 
 mod support;
 use support::{Virtual, shipped};
@@ -26,7 +26,8 @@ struct Received {
 /// GitHub on 127.0.0.1: `GET /rate_limit` answers `graphql` at `remaining`, resetting at
 /// `reset`; every GraphQL request is answered with no `x-ratelimit-*` headers — so no response
 /// refreshes the governor's reading — and charges nothing. With `drop_first`, the first GraphQL
-/// request is read and its connection closed before any header: a transport failure.
+/// request is read and its connection closed before any header: a transport failure. One started
+/// [`Loopback::refusing`] answers every GraphQL request HTTP 401, as a board does a revoked key.
 struct Loopback {
     port: u16,
     received: Arc<Mutex<Vec<Received>>>,
@@ -37,7 +38,21 @@ impl Loopback {
         Self::serving(clock, remaining, reset, false)
     }
 
+    fn refusing(clock: Arc<Virtual>, reset: i64) -> Self {
+        Self::answering(clock, 5000, reset, false, "401 Unauthorized")
+    }
+
     fn serving(clock: Arc<Virtual>, remaining: u64, reset: i64, drop_first: bool) -> Self {
+        Self::answering(clock, remaining, reset, drop_first, "200 OK")
+    }
+
+    fn answering(
+        clock: Arc<Virtual>,
+        remaining: u64,
+        reset: i64,
+        drop_first: bool,
+        graphql_status: &'static str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let port = listener.local_addr().expect("its address").port();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -84,9 +99,10 @@ impl Loopback {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
+                let status = if graphql { graphql_status } else { "200 OK" };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
                     answer.len()
                 );
             }
@@ -260,15 +276,33 @@ fn two_board_store_noting(
     clock: &Arc<Virtual>,
     notices: governor::Notices,
 ) -> Store {
+    store_of(
+        root,
+        &(github_source("board", 7, port) + &github_source("other-board", 8, port)),
+        clock,
+        notices,
+    )
+}
+
+/// The `name` source of a store: GitHub Projects board `number` at the loopback on `port`.
+fn github_source(name: &str, number: u64, port: u16) -> String {
+    format!(
+        "  {name}:\n    plugin: github-projects\n    config:\n      owner: example\n      project_number: {number}\n      endpoint: http://127.0.0.1:{port}/graphql\n      token_env: LOOPBACK_TOKEN\n"
+    )
+}
+
+/// A store of a local-md `drafts` source and the `boards` sources, governed on `clock` by the
+/// store's own readings and the shipped defaults, its lines going to `notices`.
+fn store_of(
+    root: &std::path::Path,
+    boards: &str,
+    clock: &Arc<Virtual>,
+    notices: governor::Notices,
+) -> Store {
     std::fs::create_dir_all(root.join("drafts-root")).expect("the drafts root");
-    let mut store = String::from(
-        "sources:\n  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n",
+    let store = format!(
+        "sources:\n  drafts:\n    plugin: local-md\n    config:\n      root: drafts-root\n{boards}"
     );
-    for (name, number) in [("board", 7), ("other-board", 8)] {
-        store.push_str(&format!(
-            "  {name}:\n    plugin: github-projects\n    config:\n      owner: example\n      project_number: {number}\n      endpoint: http://127.0.0.1:{port}/graphql\n      token_env: LOOPBACK_TOKEN\n"
-        ));
-    }
     std::fs::write(root.join("onetaskgraph.yaml"), store).expect("the store");
     let environment = vec![
         ("HOME".to_owned(), root.display().to_string()),
@@ -406,14 +440,20 @@ fn a_phase_says_when_it_starts_every_20_requests_it_sends_and_when_it_ends() {
         .iter()
         .filter(|line| line.starts_with("onefollowup prepare: kept-hit detail read: "))
         .collect();
+    // Every line says when the phase began, on the governor's clock, and the later ones how long
+    // it has run: this clock moves only when something waits on it, and nothing did.
+    let began = start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     assert_eq!(
         progress.first().map(|line| line.as_str()),
-        Some("onefollowup prepare: kept-hit detail read: started: 30 items"),
+        Some(
+            format!("onefollowup prepare: kept-hit detail read: started at {began}: 30 items")
+                .as_str()
+        ),
         "{lines:?}"
     );
-    let ticks = regex::Regex::new(
-        r"^onefollowup prepare: kept-hit detail read: (\d+) requests, (\d+) points so far$",
-    )
+    let ticks = regex::Regex::new(&format!(
+        r"^onefollowup prepare: kept-hit detail read: (\d+) requests, (\d+) points so far, started at {began}, 0\.000 s in$",
+    ))
     .expect("a pattern");
     let ticked: Vec<(u64, u64)> = progress
         .iter()
@@ -425,9 +465,9 @@ fn a_phase_says_when_it_starts_every_20_requests_it_sends_and_when_it_ends() {
             )
         })
         .collect();
-    let finished = regex::Regex::new(
-        r"^onefollowup prepare: kept-hit detail read: finished: (\d+) requests, (\d+) points$",
-    )
+    let finished = regex::Regex::new(&format!(
+        r"^onefollowup prepare: kept-hit detail read: finished: (\d+) requests, (\d+) points, started at {began}, took 0\.000 s$",
+    ))
     .expect("a pattern");
     let last = progress
         .last()
@@ -454,4 +494,165 @@ fn a_phase_says_when_it_starts_every_20_requests_it_sends_and_when_it_ends() {
         "{ticked:?} of {points}"
     );
     assert_eq!(progress.len(), 2 + expected.len(), "{lines:?}");
+}
+
+/// A store of `board`, a GitHub Projects board at `github`, and `team`, a Linear team at
+/// `linear`: two boards on two allowances.
+fn two_allowance_store(
+    root: &std::path::Path,
+    github: &Loopback,
+    linear: &Loopback,
+    clock: &Arc<Virtual>,
+    notices: governor::Notices,
+) -> Store {
+    let team = format!(
+        "  team:\n    plugin: linear\n    config:\n      team: FLW\n      endpoint: http://127.0.0.1:{}/graphql\n      api_key_env: LOOPBACK_TOKEN\n",
+        linear.port
+    );
+    store_of(
+        root,
+        &(github_source("board", 7, github.port) + &team),
+        clock,
+        notices,
+    )
+}
+
+/// How many requests `loopback` received whose first line starts with `line`.
+fn sent(loopback: &Loopback, line: &str) -> usize {
+    loopback
+        .received()
+        .iter()
+        .filter(|one| one.line.starts_with(line))
+        .count()
+}
+
+#[test]
+fn boards_on_two_allowances_are_read_in_the_order_asked_and_counted_as_one_store_s_calls() {
+    let start = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Virtual::at(start);
+    let reset = start.timestamp() + 3600;
+    let github = Loopback::start(Arc::clone(&clock), 5000, reset);
+    let linear = Loopback::start(Arc::clone(&clock), 5000, reset);
+    let directory = tempfile::tempdir().expect("a directory");
+    let store = two_allowance_store(
+        directory.path(),
+        &github,
+        &linear,
+        &clock,
+        Arc::new(|line: &str| eprintln!("{line}")),
+    );
+    let ids = ["board:I_kwDOAAAA", "team:FLW-1", "board:I_kwDOBBBB"].map(str::to_owned);
+
+    let read = store
+        .read(&ids, false)
+        .expect("the read is answered item by item");
+
+    // Each answer is its own id's, though each board answered for all of its own at once.
+    assert_eq!(read.len(), 3);
+    for at in [0, 2] {
+        let error = read[at].error.as_deref().unwrap_or_default();
+        let (_, id) = ids[at].split_once(':').expect("a qualified id");
+        assert!(error.contains(id), "{at}: {error}");
+    }
+    assert!(read[1].error.is_some(), "{read:?}");
+    assert!(sent(&linear, "POST /graphql") > 0, "the team was asked");
+    // What each board's lane did is the store's: one read a board, and the quota read GitHub's
+    // lane took, which the next call is admitted on rather than asking again.
+    let operations: Vec<(String, String, usize)> = store
+        .operations()
+        .into_iter()
+        .map(|op| (op.op, op.source, op.items))
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ("read".to_owned(), "board".to_owned(), 2),
+            ("read".to_owned(), "team".to_owned(), 1)
+        ]
+    );
+    let quota_reads = store.quota_reads();
+    assert_eq!(sent(&github, "GET /rate_limit"), 1);
+    assert!(quota_reads >= 1, "the lanes' quota reads are the store's");
+    store.read(&ids[..1], false).expect("answered");
+    assert_eq!(
+        (sent(&github, "GET /rate_limit"), store.quota_reads()),
+        (1, quota_reads),
+        "the next call goes on the reading the lane took"
+    );
+    assert_eq!(
+        store.governor_report().expect("governed").waits,
+        Vec::new(),
+        "nothing waited on quota"
+    );
+}
+
+#[test]
+fn a_board_that_cannot_be_searched_or_read_is_named_beside_one_on_another_allowance() {
+    // The team refuses every call. The board holds no such node: it refuses a search as GitHub
+    // does a project it cannot resolve, and answers a read that the item is gone.
+    let start = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Virtual::at(start);
+    let reset = start.timestamp() + 3600;
+    let github = Loopback::start(Arc::clone(&clock), 5000, reset);
+    let linear = Loopback::refusing(Arc::clone(&clock), reset);
+    let directory = tempfile::tempdir().expect("a directory");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    let store = two_allowance_store(
+        directory.path(),
+        &github,
+        &linear,
+        &clock,
+        Arc::new(move |line: &str| sink.lock().expect("the lines").push(line.to_owned())),
+    );
+
+    // Whichever answers first, the one named is the first in the order asked.
+    for order in [["board", "team"], ["team", "board"]] {
+        lines.lock().expect("the lines").clear();
+        let finds = order.map(|source| BoardFind {
+            source: source.to_owned(),
+            covers: "1 searches".to_owned(),
+            searches: vec![Search {
+                key: "title".to_owned(),
+                text: Some("a layout save".to_owned()),
+                ..Search::default()
+            }],
+        });
+        let refused = store
+            .find_each("prepare", &finds)
+            .expect_err("a board not searched is no board without duplicates")
+            .to_string();
+        assert!(
+            refused.contains(&format!("the store refused a search on {}: ", order[0])),
+            "{refused}"
+        );
+    }
+    // Each board's search is a phase of its own, and says what it took however it ended.
+    let lines = lines.lock().expect("the lines").clone();
+    for source in ["board", "team"] {
+        let phase = format!("onefollowup prepare: duplicate find on {source}: ");
+        let said: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(&phase))
+            .collect();
+        assert_eq!(said.len(), 2, "{source}: {lines:?}");
+        assert!(said[0].starts_with("started at "), "{lines:?}");
+        assert!(said[1].starts_with("finished: "), "{lines:?}");
+    }
+
+    let ids = ["board:I_kwDOAAAA", "team:FLW-1"].map(str::to_owned);
+    let refused = store
+        .read_commented(&ids)
+        .expect_err("the team's read failed")
+        .to_string();
+    assert!(
+        refused.contains("the store refused a read on team: "),
+        "{refused}"
+    );
+    // An item its board holds no more is no failure of the board's.
+    let gone = store.read_commented(&ids[..1]).expect("the board answered");
+    assert!(
+        gone[0].item.is_none() && gone[0].error.is_some(),
+        "{gone:?}"
+    );
 }

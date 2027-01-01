@@ -39,8 +39,8 @@ use crate::formats::receipts::{
 use crate::formats::ticket::{Edge as RecordEdge, TicketRecord};
 use crate::formats::{HeldPriority, Level};
 use crate::store::{
-    CommentPost, Copied, CopyBatch, EdgeAnswer, EdgeWrite, HeldUpdate, PlannedScreen, ScreenWord,
-    Store, StoreError, StoreItem, WriteState,
+    BoardRead, CommentPost, Copied, CopyBatch, EdgeAnswer, EdgeWrite, HeldUpdate, PlannedScreen,
+    ScreenWord, Store, StoreError, StoreItem, WriteState,
 };
 use crate::verify::check::{self, named};
 use crate::verify::command;
@@ -103,19 +103,21 @@ const ROUTE_COMMAND_FAILED: &str = "route-command-failed";
 /// A write held to the board: its receipt's error kind and message.
 type Held = (String, String);
 
-/// The board's Host and Owning runs fields of each existing item this publish writes, read
-/// by one field-narrowed `task list` per destination projecting a Host field — the items whose
-/// Host field names this host — the first time a write there needs them. Only the host an item's Host field names
-/// writes it, and none but the comment pass's takeover-ending write reaches an item under
-/// takeover; an evidence comment is no such write, and never asks.
+/// The board's Host and Owning runs fields of each existing item this publish writes, read by
+/// those items' ids in one batched detail read per destination projecting a Host field, the first
+/// time a write there needs them — never by listing the board, which reads every ticket to check
+/// a handful. Only the host an item's Host field names writes it, and none but the comment pass's
+/// takeover-ending write reaches an item under takeover; an evidence comment is no such write,
+/// and never asks.
 struct Hosting<'a> {
     store: &'a Store,
     host: String,
     key: String,
     drafts: String,
-    /// Each destination listed, and the listing's refusal where it failed.
-    listed: RefCell<BTreeMap<String, Option<String>>>,
-    boards: RefCell<BTreeMap<String, Board>>,
+    /// The existing items this publish means to write, read together.
+    expected: RefCell<BTreeSet<String>>,
+    /// What the read of each item answered.
+    read: RefCell<BTreeMap<String, Result<BoardRead, String>>>,
     /// The items this publish's copies created: this host's by their record.
     created: RefCell<BTreeSet<String>>,
 }
@@ -127,8 +129,8 @@ impl<'a> Hosting<'a> {
             host: batch.config.host_label.clone(),
             key: batch.record_key(),
             drafts: batch.config.drafts_source.clone(),
-            listed: RefCell::new(BTreeMap::new()),
-            boards: RefCell::new(BTreeMap::new()),
+            expected: RefCell::new(BTreeSet::new()),
+            read: RefCell::new(BTreeMap::new()),
             created: RefCell::new(BTreeSet::new()),
         }
     }
@@ -138,72 +140,102 @@ impl<'a> Hosting<'a> {
         self.created.borrow_mut().insert(item.to_owned());
     }
 
-    /// Whether this host may write `item` now: its board fields, to carry into the write's
-    /// record — `None` for an item of the drafts source or one this publish created — or the
-    /// kind and message the write is withheld under.
-    fn hold(&self, item: &str) -> Result<Option<Board>, Held> {
-        let source = item
-            .split_once(':')
-            .map(|(source, _)| source.to_owned())
-            .unwrap_or_default();
-        // A destination projecting no Host field has no Host but the record's, which prepare
-        // read and the version hold keeps: there is nothing a person reassigns, and no listing.
-        if source == self.drafts
-            || self.created.borrow().contains(item)
-            || !self
+    /// Note each of `items` as one this publish means to write, so the read the first of them
+    /// needs reads them all.
+    fn expect(&self, items: impl IntoIterator<Item = String>) {
+        self.expected.borrow_mut().extend(items);
+    }
+
+    /// Whether `item`'s Host field is the board's to say: not an item of the drafts source, one
+    /// this publish created, or one of a destination projecting no Host field — which has no Host
+    /// but the record's, which prepare read and the version hold keeps, and nothing a person
+    /// reassigns.
+    fn governs(&self, item: &str) -> bool {
+        let source = source_of(item);
+        source != self.drafts
+            && !self.created.borrow().contains(item)
+            && self
                 .store
-                .projects(&source, &self.key, &[crate::comments::ownership::HOST])
-        {
+                .projects(source, &self.key, &[crate::comments::ownership::HOST])
+    }
+
+    /// Read `item`'s board fields, and with it every expected item of its source not read yet.
+    fn read(&self, item: &str) {
+        if self.read.borrow().contains_key(item) {
+            return;
+        }
+        let source = source_of(item);
+        let mut ids = vec![item.to_owned()];
+        ids.extend(
+            self.expected
+                .borrow()
+                .iter()
+                .filter(|one| {
+                    *one != item
+                        && source_of(one) == source
+                        && !self.read.borrow().contains_key(*one)
+                        && self.governs(one)
+                })
+                .cloned(),
+        );
+        let phase = self.store.phase(
+            "publish",
+            "ownership read",
+            &format!("{} items to write on {source}", ids.len()),
+        );
+        let answered = self.store.read_boards(&ids);
+        phase.finish();
+        let mut read = self.read.borrow_mut();
+        match answered {
+            Ok(boards) => read.extend(ids.into_iter().zip(boards.into_iter().map(Ok))),
+            Err(error) => {
+                let refusal = error.to_string();
+                read.extend(ids.into_iter().map(|id| (id, Err(refusal.clone()))));
+            }
+        }
+    }
+
+    /// Whether this host may write `item` now: its board fields, to carry into the write's
+    /// record — `None` for an item whose Host field the board does not say — or the kind and
+    /// message the write is withheld under.
+    fn hold(&self, item: &str) -> Result<Option<Board>, Held> {
+        if !self.governs(item) {
             return Ok(None);
         }
-        if !self.listed.borrow().contains_key(&source) {
-            let narrowing = crate::store::Narrowing {
-                projected: vec![(
-                    format!("{}/{}", self.key, crate::comments::ownership::HOST),
-                    self.host.clone(),
-                )],
-                ..crate::store::Narrowing::default()
-            };
-            let phase =
-                self.store
-                    .phase("publish", "list", &format!("this host's items on {source}"));
-            let listed = self.store.list_narrowed(&source, &narrowing);
-            phase.finish();
-            let refusal = match listed {
-                Ok(tasks) => {
-                    let mut boards = self.boards.borrow_mut();
-                    for task in tasks {
-                        boards.insert(task.item.clone(), Board::of(&task, &self.key));
-                    }
-                    None
-                }
-                Err(error) => Some(error.to_string()),
-            };
-            self.listed.borrow_mut().insert(source.clone(), refusal);
-        }
-        if let Some(Some(refusal)) = self.listed.borrow().get(&source) {
-            return Err((
-                "store-refused".to_owned(),
-                format!(
-                    "the listing of this host's items on `{source}` failed, so nothing was written to {item}: {refusal}"
-                ),
-            ));
-        }
+        self.read(item);
         let host = &self.host;
-        let Some(board) = self
-            .boards
-            .borrow()
-            .get(item)
-            .filter(|board| board.hosted_by(host))
-            .cloned()
-        else {
-            return Err((
+        let away = |why: String| {
+            (
                 REASSIGNED_AWAY.to_owned(),
                 format!(
-                    "{item} is reassigned away: the listing of the items whose Host field names this host (`{host}`) does not list it — its Host field names another host, or it is gone — so this host writes nothing to it; publish sends it once its Host field names this host"
+                    "{item} is reassigned away: {why}, so this host (`{host}`) writes nothing to it; publish sends it once its Host field names this host"
                 ),
-            ));
+            )
         };
+        let board = match self.read.borrow().get(item) {
+            Some(Ok(BoardRead::Held(task))) => Board::of(task, &self.key),
+            Some(Ok(BoardRead::Gone)) => {
+                return Err(away(format!("it is gone from `{}`", source_of(item))));
+            }
+            answered => {
+                let why = match answered {
+                    Some(Ok(BoardRead::Failed(why)) | Err(why)) => why.as_str(),
+                    _ => "the store answered nothing for it",
+                };
+                return Err((
+                    "store-refused".to_owned(),
+                    format!(
+                        "reading the Host field of {item} failed, so nothing was written to it: {why}"
+                    ),
+                ));
+            }
+        };
+        if !board.hosted_by(host) {
+            return Err(away(match &board.host {
+                Some(other) => format!("its Host field names `{other}`"),
+                None => "its Host field names no host".to_owned(),
+            }));
+        }
         if board.takeover(host) {
             return Err((
                 AWAITING_TAKEOVER.to_owned(),
@@ -236,6 +268,11 @@ impl<'a> Hosting<'a> {
         })?;
         Ok(())
     }
+}
+
+/// The source `item` is on.
+fn source_of(item: &str) -> &str {
+    item.split_once(':').map_or("", |(source, _)| source)
 }
 
 /// Name in `pending.json` each staged write this publish held to the board, withheld until a
@@ -746,6 +783,17 @@ pub fn run(settings: &Settings, args: BatchArgs) -> Result<Published, Error> {
         });
     }
     levels(&state, &bound, &mut planned);
+    // Every existing item written below but one only the batch's edges reach, which is not told
+    // until the copies land: read together the first time one of them is written.
+    hosting.expect(
+        planned
+            .iter()
+            .filter_map(|plan| plan.decision.card.clone())
+            .chain(outbox.writes.iter().filter_map(|write| match write {
+                StagedWrite::ReEstimate { item, .. } => Some(item.clone()),
+                _ => None,
+            })),
+    );
 
     // Level by level: each ticket's record, with the items its edges point to; what this
     // publish sends recorded, and the outbox emptied, before anything is sent; each ticket
@@ -1875,11 +1923,7 @@ fn updates(
     }
     let mut by_source: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     let mut withheld: Vec<(String, String, String)> = Vec::new();
-    let source_of = |item: &str| {
-        item.split_once(':')
-            .map(|(source, _)| source.to_owned())
-            .unwrap_or_default()
-    };
+    hosting.expect(targets.iter().map(|(_, item, _, _)| item.clone()));
     for (index, item, edges, staged) in targets {
         let board = match hosting.hold(&item) {
             Ok(board) => board,
@@ -1983,14 +2027,7 @@ fn updates(
                 "paths": Vec::<String>::new(),
                 "route": route.name,
             });
-            match route_command(
-                batch,
-                store,
-                route,
-                argv,
-                &document,
-                &[source_of(&item).as_str()],
-            ) {
+            match route_command(batch, store, route, argv, &document, &[source_of(&item)]) {
                 Err(message) => {
                     answers.push(
                         index,
@@ -2070,7 +2107,7 @@ fn updates(
             },
             metadata: BTreeMap::from([(
                 batch.record_key(),
-                ticket::record_value(&decide::carried(store, &source_of(&item), &record)),
+                ticket::record_value(&decide::carried(store, source_of(&item), &record)),
             )]),
             assignee: None,
             when_assignees: None,
@@ -2107,7 +2144,7 @@ fn updates(
                 recorded: record.board_assignee.clone(),
                 record: record.clone(),
             });
-        let entries = by_source.entry(source_of(&item)).or_default();
+        let entries = by_source.entry(source_of(&item).to_owned()).or_default();
         entries.push(Entry::ReEstimate(index, update, summary, None));
         if let Some(assignment) = assignment {
             entries.push(assign_entry(batch, store, assignment));
@@ -2115,7 +2152,7 @@ fn updates(
     }
     for assignment in assignments {
         by_source
-            .entry(source_of(&assignment.item))
+            .entry(source_of(&assignment.item).to_owned())
             .or_default()
             .push(assign_entry(batch, store, assignment));
     }
@@ -2130,7 +2167,9 @@ fn updates(
             continue;
         }
         let (status, metadata) = reopen::write(batch.config, &reopen);
-        let entries = by_source.entry(source_of(&reopen.item)).or_default();
+        let entries = by_source
+            .entry(source_of(&reopen.item).to_owned())
+            .or_default();
         let estimate = entries.iter_mut().find_map(|entry| match entry {
             Entry::ReEstimate(_, update, _, carried) if update.item == reopen.item => {
                 Some((update, carried))

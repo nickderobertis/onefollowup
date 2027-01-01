@@ -18,12 +18,14 @@ authors = ["Nick DeRobertis"]
 # 0.23.0 reads an issue of GitHub Projects, or of Linear with `plans: issue`, as a document
 # exactly when its metadata holds `onetaskgraph.title_template`, whatever its title says; an
 # earlier release reads a document titled `SPIKE: ` on a shared board as a task.
-onetaskgraph-core = { version = "=0.23.0", features = ["github-projects", "linear"] }
+onetaskgraph-core = { version = "=0.23.1", features = ["github-projects", "linear"] }
 # The contract crate, for the status vocabulary a status role maps to.
-onetaskgraph-plugin-api = "=0.23.0"
+onetaskgraph-plugin-api = "=0.23.1"
 # The e2e loopback GitHub names the documents it answers by the GitHub Projects plugin's own
 # constants: the release onetaskgraph-core's `github-projects` feature already resolves.
-onetaskgraph-github-projects = "=0.23.0"
+onetaskgraph-github-projects = "=0.23.1"
+# The e2e loopback Linear does the same by the Linear plugin's, for a board on another allowance.
+onetaskgraph-linear = "=0.23.1"
 # The labels each verb's GitHub requests are recorded under: the onevcs-usage release
 # onetaskgraph-core records through, so both read one label context.
 onevcs-usage = "=0.1.1"
@@ -48,6 +50,9 @@ sha2 = "0.10.9"
 minijinja = { version = "2.24.0", features = ["loader"] }
 # onetaskgraph's engine is async; each verb drives it on one current-thread runtime.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "sync", "time"] }
+# The store drives its calls to boards on different allowances side by side: the release
+# onetaskgraph's HTTP client already resolves.
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 thiserror = "2.0.20"
 
 assert_cmd = "2.2.2"

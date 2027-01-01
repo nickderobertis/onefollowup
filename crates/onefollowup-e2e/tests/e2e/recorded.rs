@@ -143,6 +143,27 @@ pub fn price(document: &str, variables: &Value) -> Price {
     })
 }
 
+/// [`price`], a search round of a mix of page sizes no recorded round sent at the dearest
+/// recorded round's points and seconds.
+pub fn price_or_dearest(document: &str, variables: &Value) -> Price {
+    if document != "SEARCH_BATCH" {
+        return price(document, variables);
+    }
+    price_of(&binding(document, variables)).unwrap_or_else(|| {
+        let rounds: Vec<Price> = FIXTURE["prices"]
+            .as_object()
+            .expect("the prices")
+            .keys()
+            .filter(|binding| binding.starts_with("SEARCH_BATCH "))
+            .filter_map(|binding| price_of(binding))
+            .collect();
+        Price {
+            points: rounds.iter().map(|one| one.points).max().expect("a round"),
+            seconds: rounds.iter().map(|one| one.seconds).fold(0.0, f64::max),
+        }
+    })
+}
+
 /// The seconds GitHub took to answer `GET /rate_limit` in the recorded run, at the median.
 pub fn rate_limit_seconds() -> f64 {
     FIXTURE["rate_limit_seconds"]

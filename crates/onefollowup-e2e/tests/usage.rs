@@ -86,6 +86,8 @@ mod loopback_wire;
     reason = "shared with the e2e suite; this journey uses part of it"
 )]
 mod recorded;
+#[path = "e2e/usage_records.rs"]
+mod usage_records;
 #[path = "e2e/world.rs"]
 #[allow(
     dead_code,
@@ -93,14 +95,13 @@ mod recorded;
 )]
 mod world;
 
-use std::path::{Path, PathBuf};
-
 use serde_json::{Value, json};
 
 use crate::answering::{account, launches, quoted, response};
 use crate::comment_boards::{THIS_HOST, ago, board, commented, mark, post, ticket};
 use crate::loopback_comments::Item;
 use crate::loopback_github::LoopbackGitHub;
+use crate::usage_records::records;
 use crate::world::{Ticket, World, answer};
 
 /// The run whose follow-ups the journey files: its batch.
@@ -138,36 +139,6 @@ fn project_of(run: &str) -> Item {
 /// The journey's run's project issue.
 fn project() -> Item {
     project_of(RUN)
-}
-
-/// Every record the store at `root` holds, in the order written.
-fn records(root: &Path) -> Vec<Value> {
-    fn files(directory: &Path, into: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return;
-        };
-        for entry in entries {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                files(&path, into);
-            } else {
-                into.push(path);
-            }
-        }
-    }
-    let mut paths = Vec::new();
-    files(&root.join("records"), &mut paths);
-    paths.sort();
-    paths
-        .iter()
-        .flat_map(|path| {
-            std::fs::read_to_string(path)
-                .expect("a plain record file")
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).expect("a JSON record"))
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 /// How many of `requests` went to each API: `(rest, graphql)`.

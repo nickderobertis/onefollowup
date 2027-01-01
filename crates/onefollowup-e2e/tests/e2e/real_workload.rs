@@ -328,3 +328,47 @@ pub fn record_drafts(world: &mut World) -> Vec<(String, bool)> {
     }
     drafts
 }
+
+/// Record a batch of ordinary size under `batch`: `public` drafts about the public
+/// repositories, the first of every three a real cluster's later member and the rest
+/// generated, and `private` generated ones about the private repositories; answers each id
+/// with whether it is private.
+pub fn record_ordinary(
+    world: &mut World,
+    batch: &str,
+    public: usize,
+    private: usize,
+) -> Vec<(String, bool)> {
+    let words = words();
+    let order: Vec<&str> = (0..words.len())
+        .map(|at| words[(at * 37) % words.len()].0.as_str())
+        .collect();
+    let clusters = clusters();
+    (0..public + private)
+        .map(|at| {
+            let is_private = at >= public;
+            let (repository, title, paths, body) = if !is_private && at.is_multiple_of(3) {
+                let cluster = &clusters[at / 3];
+                (
+                    origin(&cluster.repository),
+                    cluster.draft.title.clone(),
+                    cluster.draft.paths.clone(),
+                    format!("{}\n", cluster.draft.body),
+                )
+            } else {
+                let repository = if is_private {
+                    private_origin(PRIVATE_REPOSITORIES[at % PRIVATE_REPOSITORIES.len()])
+                } else {
+                    origin(REPOSITORIES[at % REPOSITORIES.len()])
+                };
+                let terms: Vec<&str> = (0..TERMS)
+                    .map(|one| order[(at * TERMS + one) % order.len()])
+                    .collect();
+                generated(at, &repository, &terms)
+            };
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let id = world.draft_in(batch, &repository, &title, &paths, &body);
+            (id, is_private)
+        })
+        .collect()
+}

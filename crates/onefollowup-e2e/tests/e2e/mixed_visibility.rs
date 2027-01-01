@@ -220,7 +220,7 @@ fn a_mixed_batch_is_refused_at_check_for_private_text_and_then_files_each_ticket
     assert_eq!(
         private_locations(&published),
         [
-            "SEARCH_ISSUES {\"search\":\"project:vault-org/2 is:issue\",\"type\":\"ISSUE\",\"first\":100,\"after\":null,\"nestedFirst\":50,\"boardItems\":3,\"duplicates\":true}"
+            "LISTED_ITEMS {\"owner\":\"vault-org\",\"number\":2,\"first\":100,\"filter\":\"no:parent-issue\",\"search\":\"project:vault-org/2 is:issue no:parent-issue sort:created-desc\",\"type\":\"ISSUE\"}"
         ],
         "{published:?}"
     );

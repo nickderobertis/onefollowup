@@ -495,8 +495,9 @@ pub struct Governor {
     /// Each source's backend kind, which is what its state is shared by.
     backends: Mutex<BTreeMap<String, String>>,
     /// The shared state, as last read from the host or as the process alone holds it.
-    shared: Mutex<BTreeMap<String, Shared>>,
-    keeper: Mutex<Keeper>,
+    /// One with every lane.
+    shared: Arc<Mutex<BTreeMap<String, Shared>>>,
+    keeper: Arc<Mutex<Keeper>>,
     /// This process's name in the host state.
     process: String,
     /// Run once each request is admitted, before it is sent: a test's seam.
@@ -553,12 +554,68 @@ impl Governor {
             notices,
             state: Mutex::new(State::default()),
             backends: Mutex::new(BTreeMap::new()),
-            shared: Mutex::new(BTreeMap::new()),
-            keeper: Mutex::new(Keeper::Process),
+            shared: Arc::new(Mutex::new(BTreeMap::new())),
+            keeper: Arc::new(Mutex::new(Keeper::Process)),
             process: host::process_name(),
             admitted: Mutex::new(None),
             released: Notify::new(),
             stamp: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// A lane for the calls to one backend kind, to run beside the lanes of other kinds: this
+    /// governor's settings, clock, readings and shared state, what it learned so far of each
+    /// destination, and a call and a slot of its own. Two lanes never serve one backend kind at
+    /// once; [`Self::rejoin`] takes back what the lane did.
+    #[must_use]
+    pub fn lane(&self) -> Self {
+        let state = self.state();
+        Self {
+            settings: Mutex::new(self.settings().clone()),
+            clock: Arc::clone(&self.clock),
+            readings: Arc::clone(&self.readings),
+            notices: Arc::clone(&self.notices),
+            state: Mutex::new(State {
+                read_at: state.read_at.clone(),
+                requested: state.requested.clone(),
+                drawn: state.drawn.clone(),
+                ..State::default()
+            }),
+            backends: Mutex::new(
+                self.backends
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+            shared: Arc::clone(&self.shared),
+            keeper: Arc::clone(&self.keeper),
+            process: self.process.clone(),
+            admitted: Mutex::new(
+                self.admitted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+            released: Notify::new(),
+            stamp: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Take in what `lane`, whose calls are over, did: its calls, quota readings and waits, and
+    /// when it read each destination and what its calls drew on.
+    pub fn rejoin(&self, lane: &Self) {
+        let done = std::mem::take(&mut *lane.state());
+        let mut state = self.state();
+        state.calls += done.calls;
+        state.quota_reads += done.quota_reads;
+        state.waits.extend(done.waits);
+        for (source, at) in done.read_at {
+            let held = state.read_at.entry(source).or_insert(at);
+            *held = at.max(*held);
+        }
+        state.requested.extend(done.requested);
+        for (drawing, resources) in done.drawn {
+            state.drawn.entry(drawing).or_default().extend(resources);
         }
     }
 
@@ -574,7 +631,9 @@ impl Governor {
         *self.backends.lock().unwrap_or_else(PoisonError::into_inner) = backends;
     }
 
-    fn backend(&self, source: &str) -> String {
+    /// The backend kind `source`'s state is shared by.
+    #[must_use]
+    pub fn backend(&self, source: &str) -> String {
         self.backends
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

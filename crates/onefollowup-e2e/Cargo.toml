@@ -25,6 +25,8 @@ regex.workspace = true
 onefollowup = { path = "../onefollowup" }
 # The loopback GitHub tells the documents it answers apart by the plugin's own constants.
 onetaskgraph-github-projects.workspace = true
+# The loopback Linear does the same.
+onetaskgraph-linear.workspace = true
 # One journey makes a real copy alone, through onetaskgraph's engine over the world's own store,
 # to hold the reads `check` makes to the reads that copy makes; the release onefollowup pins.
 onetaskgraph-core.workspace = true

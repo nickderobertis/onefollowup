@@ -41,7 +41,7 @@ routes:
 ";
 
 /// Configure `world` from here on by [`ASSIGNING`], over sources that hold assignees.
-fn assigning(world: &World) {
+pub fn assigning(world: &World) {
     std::fs::write(world.root.join("onefollowup.yaml"), ASSIGNING).expect("the configuration");
     let store = world.root.join("onetaskgraph.yaml");
     let text = std::fs::read_to_string(&store).expect("the store");
@@ -68,7 +68,7 @@ pub enum Hold {
 
 impl Hold {
     /// The receipt kind of a write the hold withholds.
-    fn kind(self) -> &'static str {
+    pub fn kind(self) -> &'static str {
         match self {
             Self::ReassignedAway => "reassigned-away",
             Self::AwaitingTakeover => "awaiting-takeover",
@@ -176,7 +176,7 @@ pub fn recurred(world: &mut World, re_estimate: bool) {
 
 /// `P` re-dispatched: its ticket re-copied to its bound item — its evidence grown, or withdrawn
 /// where `withdrawn` asks — checked.
-fn redispatched(world: &mut World, draft: &str, withdrawn: bool) {
+pub fn redispatched(world: &mut World, draft: &str, withdrawn: bool) {
     world.ok("prepare", &["prepare", "--batch", P, "--unanswered"], "");
     let mut again = Ticket::new(SLUG, TITLE, &[draft]);
     again.evidence.push_str(&format!(" {AGAIN}"));

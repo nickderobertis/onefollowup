@@ -26,6 +26,7 @@ path = "src/main.rs"
 async-trait.workspace = true
 clap.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
 gethostname.workspace = true
 indexmap.workspace = true
 minijinja.workspace = true

@@ -15,22 +15,33 @@
 //! through the [`RequestGate`] installed on the engine, so a store call any verb adds is paced
 //! without the verb knowing (README.md, "The quota governor"). The governor's quota reads are
 //! not store operations: a verb reports them as `quota_reads` beside its `store_operations`.
+//!
+//! **Calls to several boards go side by side where their allowances differ.** A find or a detail
+//! read of several boards ([`Store::find_each`], [`Store::read`]) makes one call per board: boards
+//! of different backend kinds draw on different allowances, so their calls overlap, each kind on
+//! a lane of its own; boards of one backend kind share one token, so their calls take turns, in
+//! the order given, and no token ever has two metered requests in flight (`Store::side_by_side`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock, Weak};
 
+use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::future::join_all;
+use indexmap::IndexMap;
 use onetaskgraph_core::config::{self, Layer, Routes, SourceVisibility};
 use onetaskgraph_core::{
     BATCH_SCHEMA_VERSION, Body, CommentBatch, CommentBatchItem, CommentsSinceRequest, CopyAction,
     CopyConditions, CopyItems, CopyRequest, CopyScope, Engine, EngineError, Environment, Filters,
-    FindIn, FindQuery, FindRequest, GlobalId, LinkBatch, LinkItem, LocateLookup, LocateRequest,
-    OtherEnd, Paging, ParentBatch, ParentEdge, PlannedWrite, ProjectCreate, ProjectSelector,
-    Qualified, RELATIONS_SCHEMA_VERSION, RefusedSurface, ScreenRequest, ScreenVerdict, SourceState,
-    StatusPolicy, TaskCreate, TaskRequest, UpdateBatch, UpdateBatchItem,
+    FindIn, FindQuery, FindRequest, FoundTasks, GlobalId, LinkBatch, LinkItem, LocateLookup,
+    LocateRequest, OtherEnd, Paging, ParentBatch, ParentEdge, PlannedWrite, ProjectCreate,
+    ProjectSelector, Qualified, RELATIONS_SCHEMA_VERSION, RefusedSurface, ScreenRequest,
+    ScreenVerdict, SourceState, StatusPolicy, TaskCreate, TaskDetail, TaskRequest, UpdateBatch,
+    UpdateBatchItem,
 };
 use onetaskgraph_plugin_api::{
     AssetName, AssetPayload, AuthorKind, Classification, CommentBody, GatedRequest, LinkDirection,
@@ -43,7 +54,7 @@ use serde_json::Value;
 
 use crate::config::GovernorSettings;
 use crate::formats::receipts::BoundarySurface;
-use crate::governor::{self, Governor, Kind, Pending, Reading, Readings, Report, Request};
+use crate::governor::{self, Clock, Governor, Kind, Pending, Reading, Readings, Report, Request};
 
 /// The store status categories, in onetaskgraph's spelling, that a status role may map to.
 /// `tests/store.rs` reconciles this list with onetaskgraph's own vocabulary.
@@ -60,7 +71,7 @@ pub const STATUS_CATEGORIES: &[&str] = &[
 
 /// The store a snapshot records it was gathered through: onetaskgraph at the version this
 /// crate pins. `tests/store.rs` holds it to the workspace's pin.
-pub const STORE_LINE: &str = "onetaskgraph 0.23.0";
+pub const STORE_LINE: &str = "onetaskgraph 0.23.1";
 
 /// The name of the onetaskgraph configuration document a `store` directory holds.
 pub const STORE_DOCUMENT: &str = "onetaskgraph.yaml";
@@ -688,6 +699,28 @@ pub struct Listing {
     pub tasks: Vec<ListedTask>,
 }
 
+/// What one task read by its id answered, for a caller deciding by its board fields.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoardRead {
+    /// The task, with what each field its source projects held at this read.
+    Held(Box<ListedTask>),
+    /// The source holds no such task.
+    Gone,
+    /// It could not be read, and why.
+    Failed(String),
+}
+
+/// One board's searches among several boards' ([`Store::find_each`]), and the phase they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardFind {
+    /// The source searched.
+    pub source: String,
+    /// What its phase's first line says it covers.
+    pub covers: String,
+    /// Its searches, in order.
+    pub searches: Vec<Search>,
+}
+
 /// What a comments-since listing or a task listing keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Narrowing {
@@ -1038,7 +1071,10 @@ impl Store {
                 engine: Arc::clone(&engine_of_readings),
             })
         });
-        let progress = Arc::new(Progress::new(Arc::clone(&parts.notices)));
+        let progress = Arc::new(Progress::new(
+            Arc::clone(&parts.notices),
+            Arc::clone(&parts.clock),
+        ));
         let governor = Arc::new(Governor::new(
             crate::config::defaults("").governor,
             parts.clock,
@@ -1048,8 +1084,7 @@ impl Store {
         governor.set_backends(backends);
         let engine = Arc::new(
             Engine::build(&loaded.config, &loaded.secrets).with_request_gate(Arc::new(Gate {
-                governor: Arc::clone(&governor),
-                progress: Arc::clone(&progress),
+                lane: Arc::new(Lane::new(Arc::clone(&governor), Arc::clone(&progress))),
             })),
         );
         // Set once, here, before any call can ask for a reading.
@@ -1112,6 +1147,18 @@ impl Store {
         contents: Option<usize>,
         call: F,
     ) -> F::Output {
+        self.runtime
+            .block_on(self.governed(&self.governor, named, (kind, contents), call))
+    }
+
+    /// `call`, to the sources `named`, once `governor` admits it to every destination among them.
+    async fn governed<F: Future>(
+        &self,
+        governor: &Governor,
+        named: &[&str],
+        (kind, contents): (Kind, Option<usize>),
+        call: F,
+    ) -> F::Output {
         let mut destinations: Vec<String> = named
             .iter()
             .filter(|source| self.local.as_deref() != Some(**source))
@@ -1120,21 +1167,88 @@ impl Store {
         destinations.sort_unstable();
         destinations.dedup();
         if destinations.is_empty() {
-            return self.runtime.block_on(call);
+            return call.await;
         }
-        self.runtime.block_on(async {
-            match contents {
-                Some(contents) => {
-                    self.governor
-                        .admit_content_call(&destinations, kind, contents)
-                        .await;
-                }
-                None => self.governor.admit_call(&destinations, kind).await,
+        match contents {
+            Some(contents) => {
+                governor
+                    .admit_content_call(&destinations, kind, contents)
+                    .await;
             }
-            let answered = call.await;
-            self.governor.end_call();
-            answered
-        })
+            None => governor.admit_call(&destinations, kind).await,
+        }
+        let answered = call.await;
+        governor.end_call();
+        answered
+    }
+
+    /// Every read of `calls`, one board's each, answered in the order given.
+    ///
+    /// **Which overlap is decided here, by allowance.** Calls to boards of different backend
+    /// kinds draw on different allowances and run side by side, each kind on a lane of its own.
+    /// Calls to boards of one backend kind draw on one shared token, so they stay on one lane and
+    /// take turns in the order given, every request admitted against the reading the one before
+    /// it refreshed: two metered requests are never in flight on one token. A call's own requests
+    /// are in order either way.
+    fn side_by_side<T>(&self, calls: Vec<BoardCall<'_, T>>) -> Vec<T> {
+        let mut lanes: IndexMap<Option<String>, Vec<(usize, BoardCall<'_, T>)>> = IndexMap::new();
+        for (at, call) in calls.into_iter().enumerate() {
+            // The local drafts source draws on no allowance.
+            let allowance = (self.local.as_deref() != Some(call.source))
+                .then(|| self.governor.backend(call.source));
+            lanes.entry(allowance).or_default().push((at, call));
+        }
+        let alone = lanes.len() < 2;
+        let (governors, running): (Vec<Arc<Governor>>, Vec<_>) = lanes
+            .into_values()
+            .map(|calls| {
+                let governor = if alone {
+                    Arc::clone(&self.governor)
+                } else {
+                    Arc::new(self.governor.lane())
+                };
+                let pacing = Arc::clone(&governor);
+                let running = async move {
+                    let mut answered = Vec::with_capacity(calls.len());
+                    for (at, call) in calls {
+                        let lane = Arc::new(Lane::new(
+                            Arc::clone(&pacing),
+                            Arc::clone(call.progress.as_ref().unwrap_or(&self.progress)),
+                        ));
+                        let sent = async {
+                            if let (Some(progress), Some((phase, what))) =
+                                (&call.progress, &call.phase)
+                            {
+                                progress.start(phase, what);
+                            }
+                            let answer = self
+                                .governed(&pacing, &[call.source], (Kind::Read, None), call.call)
+                                .await;
+                            if let Some(progress) = &call.progress {
+                                progress.finish();
+                            }
+                            answer
+                        };
+                        answered.push((at, LANE.scope(lane, sent).await));
+                    }
+                    answered
+                };
+                (governor, running)
+            })
+            .unzip();
+        let mut answered: Vec<(usize, T)> = self
+            .runtime
+            .block_on(join_all(running))
+            .into_iter()
+            .flatten()
+            .collect();
+        if !alone {
+            for lane in &governors {
+                self.governor.rejoin(lane);
+            }
+        }
+        answered.sort_by_key(|(at, _)| *at);
+        answered.into_iter().map(|(_, answer)| answer).collect()
     }
 
     /// How many items a call to `named` that may create content takes: the governor's
@@ -1311,9 +1425,9 @@ impl Store {
             .collect()
     }
 
-    /// Start one phase of `verb`: one line on standard error naming it and `what` it covers,
-    /// then one every [`PROGRESS_EVERY`] requests its calls send, with the requests and points
-    /// spent so far, until it is finished. For people: no record holds these lines.
+    /// Start one phase of `verb`: one line on standard error naming it, when it began and `what`
+    /// it covers, then one every [`PROGRESS_EVERY`] requests its calls send, with the requests and
+    /// points spent so far, until it is finished. For people: no record holds these lines.
     #[must_use]
     pub fn phase(&self, verb: &str, name: &str, what: &str) -> Phase<'_> {
         self.progress
@@ -1359,6 +1473,63 @@ impl Store {
     ///
     /// The store's refusal of the request.
     pub fn find(&self, source: &str, searches: &[Search]) -> Result<Vec<Found>, StoreError> {
+        let (name, request) = Self::find_request(source, searches)?;
+        let answered = self.send(
+            &[source],
+            Kind::Read,
+            self.engine.find_tasks(&name, &request, page()),
+        );
+        self.found(source, searches, answered)
+    }
+
+    /// Each of `finds`, one board's searches in one call, as [`Self::find`] answers it alone and
+    /// in the order given: boards on different allowances side by side, boards on one allowance
+    /// in turn. Each is a phase of `verb`, `duplicate find on <source>`.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal in the order given, naming its board: a search its source cut short is
+    /// one, since a caller looking for duplicates would take what it did not read for none.
+    pub fn find_each(
+        &self,
+        verb: &str,
+        finds: &[BoardFind],
+    ) -> Result<Vec<Vec<Found>>, StoreError> {
+        let requests = finds
+            .iter()
+            .map(|find| Self::find_request(&find.source, &find.searches))
+            .collect::<Result<Vec<_>, _>>()?;
+        let calls = finds
+            .iter()
+            .zip(&requests)
+            .map(|(find, (name, request))| BoardCall {
+                source: &find.source,
+                progress: Some(Arc::new(self.progress.beside())),
+                phase: Some((
+                    format!("onefollowup {verb}: duplicate find on {}", find.source),
+                    find.covers.clone(),
+                )),
+                call: Box::pin(self.engine.find_tasks(name, request, page())),
+            })
+            .collect();
+        finds
+            .iter()
+            .zip(self.side_by_side(calls))
+            .map(|(find, answered)| {
+                let found = self.found(&find.source, &find.searches, answered)?;
+                match found.iter().find_map(|one| one.incomplete.as_ref()) {
+                    Some(why) => Err(Self::failed("a search", &find.source, why)),
+                    None => Ok(found),
+                }
+            })
+            .collect()
+    }
+
+    /// `searches` of `source` as onetaskgraph takes them.
+    fn find_request(
+        source: &str,
+        searches: &[Search],
+    ) -> Result<(SourceName, FindRequest), StoreError> {
         let name = source_name(source)?;
         let request = FindRequest {
             schema_version: BATCH_SCHEMA_VERSION,
@@ -1403,12 +1574,16 @@ impl Store {
                 })
                 .collect::<Result<Vec<_>, StoreError>>()?,
         };
-        let page = NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN);
-        let answered = self.send(
-            &[source],
-            Kind::Read,
-            self.engine.find_tasks(&name, &request, page),
-        );
+        Ok((name, request))
+    }
+
+    /// What `answered` holds of `searches` over `source`, counted as the one operation it was.
+    fn found(
+        &self,
+        source: &str,
+        searches: &[Search],
+        answered: Result<FoundTasks, EngineError>,
+    ) -> Result<Vec<Found>, StoreError> {
         let found = answered.map_err(|error| Self::failed("a search", source, error))?;
         // The operation counts every distinct task the store answered, kept or not.
         let mut seen: Vec<String> = found
@@ -1472,7 +1647,7 @@ impl Store {
             projected: Vec::new(),
             include_members: false,
             paging: Paging {
-                limit: NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN),
+                limit: page(),
                 token: None,
             },
         };
@@ -1521,7 +1696,7 @@ impl Store {
             projected: matches(&narrowing.projected)?,
             include_members: false,
             paging: Paging {
-                limit: NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN),
+                limit: page(),
                 token: None,
             },
         };
@@ -1547,70 +1722,155 @@ impl Store {
             .collect())
     }
 
-    /// Every task of `ids`, all of one source, each with its comments when `comments` is set,
-    /// in one read.
+    /// Every task of `ids`, in order, each with its comments when `comments` is set, in one read
+    /// per source they name: sources on different allowances side by side, sources on one
+    /// allowance in turn.
     ///
     /// # Errors
     ///
     /// An id that is not a qualified id.
     pub fn read(&self, ids: &[String], comments: bool) -> Result<Vec<ReadItem>, StoreError> {
-        let globals = ids
-            .iter()
-            .map(|id| global(id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut sources: Vec<String> = globals.iter().map(|id| id.source.to_string()).collect();
-        sources.dedup();
-        let named: Vec<&str> = sources.iter().map(String::as_str).collect();
-        let details = self.send(
-            &named,
-            Kind::Read,
-            self.engine.task_details(&globals, comments),
-        );
-        for source in &sources {
-            let items = globals
-                .iter()
-                .filter(|id| &id.source.to_string() == source)
-                .count();
-            self.count("read", source, items);
-        }
-        Ok(details
-            .details
+        Ok(self
+            .details(ids, comments)?
+            .into_iter()
+            .map(|detail| self.read_item(detail))
+            .collect())
+    }
+
+    /// [`Self::read`] `ids` with their comments, refused where a board could not be read: an item
+    /// its source no longer holds is answered as [`Self::read`] answers it, and any other failure
+    /// is that board's.
+    ///
+    /// # Errors
+    ///
+    /// An id that is not a qualified id, or the first board in the order of `ids` that could not
+    /// be read, by name.
+    pub fn read_commented(&self, ids: &[String]) -> Result<Vec<ReadItem>, StoreError> {
+        self.details(ids, true)?
             .into_iter()
             .map(|detail| {
-                let error = (!detail.response.errors.is_empty()).then(|| {
+                match detail
+                    .response
+                    .errors
+                    .iter()
+                    .find(|failure| !matches!(failure.error, SourceError::Refused { .. }))
+                {
+                    Some(failure) => Err(Self::failed(
+                        "a read",
+                        failure.source.as_str(),
+                        &failure.error,
+                    )),
+                    None => Ok(self.read_item(detail)),
+                }
+            })
+            .collect()
+    }
+
+    fn read_item(&self, detail: TaskDetail) -> ReadItem {
+        let error = (!detail.response.errors.is_empty()).then(|| {
+            detail
+                .response
+                .errors
+                .iter()
+                .map(|failure| failure.error.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        ReadItem {
+            item: detail
+                .response
+                .items
+                .into_iter()
+                .next()
+                .map(|task| self.item(task)),
+            comments: detail.comments.map(|list| {
+                list.into_iter()
+                    .map(|comment| StoreComment {
+                        id: comment.id.to_string(),
+                        author: comment.author,
+                        url: comment.url,
+                        last_changed: comment
+                            .updated_at
+                            .or(comment.created_at)
+                            .map(|at| at.to_rfc3339_opts(chrono_seconds(), true)),
+                        body: comment.body,
+                    })
+                    .collect()
+            }),
+            error,
+        }
+    }
+
+    /// Every task of `ids`, in order, read by its id as [`Self::read`] reads it without its
+    /// comments, each with what its source's projected fields held at this read: what deciding
+    /// who may write a few tickets costs, which listing their board would pay for every ticket.
+    ///
+    /// # Errors
+    ///
+    /// An id that is not a qualified id.
+    pub fn read_boards(&self, ids: &[String]) -> Result<Vec<BoardRead>, StoreError> {
+        Ok(self
+            .details(ids, false)?
+            .into_iter()
+            .map(|detail| match detail.response.items.into_iter().next() {
+                Some(mut task) => {
+                    let projected = task.projected.take().unwrap_or_default();
+                    let item = self.item(task);
+                    BoardRead::Held(Box::new(ListedTask {
+                        item: item.id.clone(),
+                        task: item,
+                        projected,
+                    }))
+                }
+                // onetaskgraph answers an id its source holds nothing for as refused; a source
+                // that could not be asked answers what went wrong.
+                None if detail
+                    .response
+                    .errors
+                    .iter()
+                    .all(|failure| matches!(failure.error, SourceError::Refused { .. })) =>
+                {
+                    BoardRead::Gone
+                }
+                None => BoardRead::Failed(
                     detail
                         .response
                         .errors
                         .iter()
                         .map(|failure| failure.error.to_string())
                         .collect::<Vec<_>>()
-                        .join("; ")
-                });
-                ReadItem {
-                    item: detail
-                        .response
-                        .items
-                        .into_iter()
-                        .next()
-                        .map(|task| self.item(task)),
-                    comments: detail.comments.map(|list| {
-                        list.into_iter()
-                            .map(|comment| StoreComment {
-                                id: comment.id.to_string(),
-                                author: comment.author,
-                                url: comment.url,
-                                last_changed: comment
-                                    .updated_at
-                                    .or(comment.created_at)
-                                    .map(|at| at.to_rfc3339_opts(chrono_seconds(), true)),
-                                body: comment.body,
-                            })
-                            .collect()
-                    }),
-                    error,
-                }
+                        .join("; "),
+                ),
             })
             .collect())
+    }
+
+    /// The detail of every task of `ids`, in order, each source asked once for all of its own
+    /// and counted as one operation.
+    fn details(&self, ids: &[String], comments: bool) -> Result<Vec<TaskDetail>, StoreError> {
+        let mut asked: IndexMap<String, (Vec<usize>, Vec<GlobalId>)> = IndexMap::new();
+        for (at, id) in ids.iter().enumerate() {
+            let id = global(id)?;
+            let (places, globals) = asked.entry(id.source.to_string()).or_default();
+            places.push(at);
+            globals.push(id);
+        }
+        let calls = asked
+            .iter()
+            .map(|(source, (_, globals))| BoardCall {
+                source,
+                progress: None,
+                phase: None,
+                call: Box::pin(self.engine.task_details(globals, comments)),
+            })
+            .collect();
+        let mut details: Vec<(usize, TaskDetail)> = Vec::with_capacity(ids.len());
+        for ((source, (places, _)), read) in asked.iter().zip(self.side_by_side(calls)) {
+            self.count("read", source, places.len());
+            details.extend(places.iter().copied().zip(read.details));
+        }
+        details.sort_by_key(|(at, _)| *at);
+        Ok(details.into_iter().map(|(_, detail)| detail).collect())
     }
 
     /// Every comment on each of `tasks` — all of `source`'s, each as a listing read it — in
@@ -2587,18 +2847,85 @@ fn reading(reading: &QuotaReading) -> Reading {
     }
 }
 
+/// One board's read among several ([`Store::side_by_side`]): its source, the phase it is where it
+/// is one of its own, and the call.
+struct BoardCall<'a, T> {
+    source: &'a str,
+    /// Where its requests are counted; the verb's phase in progress when it has none.
+    progress: Option<Arc<Progress>>,
+    /// Its phase's name and what it covers.
+    phase: Option<(String, String)>,
+    call: Pin<Box<dyn Future<Output = T> + 'a>>,
+}
+
+/// How many tasks one page of a search asks for, as onetaskgraph takes it.
+fn page() -> NonZeroU32 {
+    NonZeroU32::new(PAGE_SIZE).unwrap_or(NonZeroU32::MIN)
+}
+
+/// What one request of a call is asked of and told to: the governor pacing the call's allowance
+/// and the phase it is counted in. One request of it is in flight at a time.
+struct Lane {
+    governor: Arc<Governor>,
+    progress: Arc<Progress>,
+    sent: std::sync::Mutex<Sent>,
+}
+
+/// The request a lane last sent, until it ends.
+#[derive(Default)]
+struct Sent {
+    /// Its hint.
+    hint: Option<u64>,
+    /// Whether it went to a destination's backend, which is what a phase counts: a source's
+    /// write to its own files did not.
+    backend: bool,
+    /// What its response said it cost, when it said.
+    reported: Option<u64>,
+}
+
+impl Lane {
+    fn new(governor: Arc<Governor>, progress: Arc<Progress>) -> Self {
+        Self {
+            governor,
+            progress,
+            sent: std::sync::Mutex::default(),
+        }
+    }
+
+    fn sent(&self) -> std::sync::MutexGuard<'_, Sent> {
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+tokio::task_local! {
+    /// The lane of the board call being driven, when it is one of several: the engine's one gate
+    /// is told nothing of which call a request belongs to. A call is driven, and dropped, on the
+    /// task that made it, so every request it makes or ends finds its lane here.
+    static LANE: Arc<Lane>;
+}
+
 /// The governor as the engine's request gate: asked before every backend request a call sends,
 /// told every response's reading and what the response said the request cost. It only ever
 /// waits, never refuses. Each request is counted toward the phase in progress, too.
 struct Gate {
-    governor: Arc<Governor>,
-    progress: Arc<Progress>,
+    /// The lane of every call made alone.
+    lane: Arc<Lane>,
+}
+
+impl Gate {
+    fn lane(&self) -> Arc<Lane> {
+        LANE.try_with(Arc::clone)
+            .unwrap_or_else(|_| Arc::clone(&self.lane))
+    }
 }
 
 #[async_trait::async_trait]
 impl RequestGate for Gate {
     async fn before_request(&self, request: &GatedRequest) -> Result<(), SourceError> {
-        self.governor
+        let lane = self.lane();
+        lane.governor
             .before_request(&Request {
                 resource: request.resource.clone(),
                 cost_hint: request.cost_hint,
@@ -2607,124 +2934,131 @@ impl RequestGate for Gate {
             .await;
         // Once admitted: any reading its admission took passed the gate, and ended, first. A
         // source's write to its own files is no request to a destination's backend.
-        self.progress
-            .hinted(request.cost_hint, request.resource != governor::OWN_FILES);
+        *lane.sent() = Sent {
+            hint: request.cost_hint,
+            backend: request.resource != governor::OWN_FILES,
+            reported: None,
+        };
         Ok(())
     }
 
     fn after_response(&self, readings: &[QuotaReading]) {
         let readings: Vec<Reading> = readings.iter().map(reading).collect();
-        self.governor.after_response(&readings);
+        self.lane().governor.after_response(&readings);
     }
 
     fn cost_reported(&self, cost: &ReportedCost) {
-        self.progress.reported(cost.cost);
-        self.governor.cost_reported(&cost.resource, cost.cost);
+        let lane = self.lane();
+        lane.sent().reported = Some(cost.cost);
+        lane.governor.cost_reported(&cost.resource, cost.cost);
     }
 
     fn request_ended(&self) {
-        self.progress.ended();
-        self.governor.request_ended();
+        let lane = self.lane();
+        let sent = std::mem::take(&mut *lane.sent());
+        if sent.backend {
+            lane.progress
+                .ended(sent.reported.or(sent.hint).unwrap_or(0));
+        }
+        lane.governor.request_ended();
     }
 }
 
 /// How many requests a phase sends between two of its progress lines.
 pub const PROGRESS_EVERY: u64 = 20;
 
-/// What the phase in progress has sent: its requests, and the points they spent — each
+/// The phase in progress and what it has sent: its requests, and the points they spent — each
 /// request's own cost as its response reported it, or, where none reported one, the request's
 /// own hint. Never a window's fall, which every other user of a shared token moves too: a
 /// rate-limit read, whose hint is nothing, counts nothing.
-#[derive(Default)]
 struct Counted {
-    phase: Option<String>,
+    phase: String,
+    began: DateTime<Utc>,
     requests: u64,
     points: u64,
-    /// The hint of the request last sent, until it ends.
-    hint: Option<u64>,
-    /// Whether the request last sent went to a destination's backend, which is what a phase
-    /// counts: a source's write to its own files did not.
-    backend: bool,
-    /// What its response said it cost, when it said.
-    reported: Option<u64>,
+}
+
+impl Counted {
+    /// When the phase began and how long it has run by `now`, as each of its lines says it.
+    fn timed(&self, now: DateTime<Utc>) -> (String, String) {
+        let ran = (now - self.began).num_milliseconds().max(0);
+        (
+            self.began.to_rfc3339_opts(SecondsFormat::Millis, true),
+            format!("{}.{:03} s", ran / 1000, ran % 1000),
+        )
+    }
 }
 
 /// Progress lines for people: one as each phase starts and ends, and one every
-/// [`PROGRESS_EVERY`] requests while it runs, on the governor's notices.
+/// [`PROGRESS_EVERY`] requests while it runs, on the governor's notices. Every line says when
+/// its phase began, and each after the first how long it has run, by the governor's clock.
 struct Progress {
     notices: governor::Notices,
-    counted: std::sync::Mutex<Counted>,
+    clock: Arc<dyn Clock>,
+    counted: std::sync::Mutex<Option<Counted>>,
 }
 
 impl Progress {
-    fn new(notices: governor::Notices) -> Self {
+    fn new(notices: governor::Notices, clock: Arc<dyn Clock>) -> Self {
         Self {
             notices,
-            counted: std::sync::Mutex::new(Counted::default()),
+            clock,
+            counted: std::sync::Mutex::new(None),
         }
     }
 
-    fn counted(&self) -> std::sync::MutexGuard<'_, Counted> {
+    /// Another phase's progress, to run beside this one's.
+    fn beside(&self) -> Self {
+        Self::new(Arc::clone(&self.notices), Arc::clone(&self.clock))
+    }
+
+    fn counted(&self) -> std::sync::MutexGuard<'_, Option<Counted>> {
         self.counted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn start(&self, phase: &str, what: &str) {
-        {
-            let mut counted = self.counted();
-            counted.phase = Some(phase.to_owned());
-            counted.requests = 0;
-            counted.points = 0;
-        }
-        (self.notices)(&format!("{phase}: started: {what}"));
+        let counted = Counted {
+            phase: phase.to_owned(),
+            began: self.clock.now(),
+            requests: 0,
+            points: 0,
+        };
+        let (began, _) = counted.timed(counted.began);
+        *self.counted() = Some(counted);
+        (self.notices)(&format!("{phase}: started at {began}: {what}"));
     }
 
     fn finish(&self) {
+        let now = self.clock.now();
+        let Some(counted) = self.counted().take() else {
+            return;
+        };
+        let (began, took) = counted.timed(now);
+        (self.notices)(&format!(
+            "{}: finished: {} requests, {} points, started at {began}, took {took}",
+            counted.phase, counted.requests, counted.points
+        ));
+    }
+
+    /// One request to a destination's backend is over, having cost `cost`.
+    fn ended(&self, cost: u64) {
+        let now = self.clock.now();
         let line = {
             let mut counted = self.counted();
-            counted.phase.take().map(|phase| {
+            let Some(counted) = counted.as_mut() else {
+                return;
+            };
+            counted.requests += 1;
+            counted.points += cost;
+            let (began, ran) = counted.timed(now);
+            counted.requests.is_multiple_of(PROGRESS_EVERY).then(|| {
                 format!(
-                    "{phase}: finished: {} requests, {} points",
-                    counted.requests, counted.points
+                    "{}: {} requests, {} points so far, started at {began}, {ran} in",
+                    counted.phase, counted.requests, counted.points
                 )
             })
-        };
-        if let Some(line) = line {
-            (self.notices)(&line);
-        }
-    }
-
-    fn hinted(&self, hint: Option<u64>, backend: bool) {
-        let mut counted = self.counted();
-        counted.hint = hint;
-        counted.backend = backend;
-        counted.reported = None;
-    }
-
-    /// What the response to the request last sent said it cost.
-    fn reported(&self, cost: u64) {
-        self.counted().reported = Some(cost);
-    }
-
-    fn ended(&self) {
-        let line = {
-            let mut counted = self.counted();
-            let cost = counted.reported.take().or(counted.hint.take()).unwrap_or(0);
-            let backend = std::mem::take(&mut counted.backend);
-            match counted.phase.clone() {
-                Some(phase) if backend => {
-                    counted.requests += 1;
-                    counted.points += cost;
-                    counted.requests.is_multiple_of(PROGRESS_EVERY).then(|| {
-                        format!(
-                            "{phase}: {} requests, {} points so far",
-                            counted.requests, counted.points
-                        )
-                    })
-                }
-                _ => None,
-            }
         };
         if let Some(line) = line {
             (self.notices)(&line);
@@ -2738,7 +3072,8 @@ pub struct Phase<'a> {
 }
 
 impl Phase<'_> {
-    /// The phase is over: one line naming the requests and points it spent.
+    /// The phase is over: one line naming the requests and points it spent, when it began and how
+    /// long it took.
     pub fn finish(self) {
         self.store.progress.finish();
     }

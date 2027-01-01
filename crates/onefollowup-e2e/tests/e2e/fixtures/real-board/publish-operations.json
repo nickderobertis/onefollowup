@@ -1,0 +1,20 @@
+{
+  "about": "What an ordinary publish's requests are charged: by onetaskgraph's own word for the operation — what it records each request under in the host's request log — how many were recorded and their median seconds. Taken 2027-01-01 from this host's log of 21 to 31 December 2026, onefollowup's own answered requests; an operation with fewer than ten of its own is filled from every onetaskgraph caller's of those days, `from: every caller`, answers under 50 ms left out as loopback tests'. Counts and durations alone.",
+  "operations": {
+    "GET /rate_limit": {"requests": 328, "seconds": 0.41, "from": "onefollowup"},
+    "reading a batch of issues by their references": {"requests": 171, "seconds": 1.25, "from": "onefollowup"},
+    "reading a batch of issues with their comments": {"requests": 694, "seconds": 1.47, "from": "onefollowup"},
+    "looking up the items copied from one origin": {"requests": 30, "seconds": 0.69, "from": "onefollowup"},
+    "reading one issue": {"requests": 135, "seconds": 0.41, "from": "onefollowup"},
+    "reading the board's fields and the destination repository": {"requests": 10, "seconds": 0.36, "from": "onefollowup"},
+    "reading the destination repository": {"requests": 12, "seconds": 0.31, "from": "onefollowup"},
+    "creating an issue": {"requests": 30, "seconds": 1.04, "from": "every caller"},
+    "creating several issues together": {"requests": 21, "seconds": 3.62, "from": "every caller"},
+    "reading the board items of the issues a copy created": {"requests": 17, "seconds": 0.36, "from": "onefollowup"},
+    "writing board fields of the items a copy created": {"requests": 21, "seconds": 1.48, "from": "onefollowup"},
+    "adding a comment": {"requests": 10, "seconds": 0.57, "from": "every caller"},
+    "adding several comments together": {"requests": 6, "seconds": 1.49, "from": "every caller"},
+    "updating several tasks together": {"requests": 7, "seconds": 1.61, "from": "every caller, under the word an earlier release recorded them by, `updating several issues together`"},
+    "reading the board's items by a projected field": {"requests": 126, "seconds": 3.84, "from": "onefollowup"}
+  }
+}

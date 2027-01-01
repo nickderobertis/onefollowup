@@ -1,0 +1,5 @@
+{
+  "about": "What `prepare`'s Linear requests are charged, in seconds. `alone_seconds`, a request of one search or read: measured, by a fit over this host's own records of 92 prepares since 2026-12-13, which sent Linear one request a search. `aliased_seconds`, a request carrying several: NOT measured here but taken from a document, as a conservative figure. onetaskgraph-linear 0.23.1 (`READ_BATCH` in src/batch.rs) states that one request of a hundred listings, answering 2,100 issues, took Linear 5 seconds; a request of prepare's carries fifty at most and is charged the same 5 seconds.",
+  "alone_seconds": 0.31,
+  "aliased_seconds": 5.0
+}

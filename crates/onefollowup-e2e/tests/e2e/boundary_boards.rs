@@ -431,15 +431,16 @@ pub fn outcomes(published: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The reads among `sent` that list the private board — its `BOARD` pages and its
-/// `SEARCH_ISSUES` pages — each `(document, variables)` spelled once per request, sorted: what
+/// The reads among `sent` that list the private board — where a listing of its projects begins,
+/// `LISTED_ITEMS`, its `BOARD` pages and its `SEARCH_ISSUES` pages — each `(document, variables)` spelled once per request, sorted: what
 /// a copy reads of a source declared private before it writes a public body that may address
 /// one of its items.
 pub fn private_locations(sent: &[(String, Value)]) -> Vec<String> {
     let mut found: Vec<String> = sent
         .iter()
         .filter(|(document, variables)| {
-            (document == "BOARD" && variables["owner"] == "vault-org")
+            (["BOARD", "LISTED_ITEMS"].contains(&document.as_str())
+                && variables["owner"] == "vault-org")
                 || (document == "SEARCH_ISSUES"
                     && variables["search"]
                         .as_str()

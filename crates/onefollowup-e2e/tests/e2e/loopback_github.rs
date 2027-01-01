@@ -38,12 +38,13 @@
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetaskgraph_github_projects::graphql as documents;
 use serde_json::{Value, json};
 
 pub use crate::loopback_wire::Received;
+use crate::loopback_wire::{Flight, name_of};
 
 /// GitHub's rate-limit state the loopback reports: GraphQL `remaining` of 5,000 until `reset`
 /// (seconds since the epoch), every GraphQL request it answers taking `charge` from it.
@@ -62,6 +63,9 @@ pub struct Shared {
     pub others_per_minute: f64,
 }
 
+/// What runs before a GraphQL request is answered, told its document's name and its variables.
+pub type Before = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
 /// What each GraphQL request a loopback serving boards takes from the quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pricing {
@@ -74,6 +78,10 @@ pub enum Pricing {
     /// same document and page sizes (`recorded`); a rate-limit read at the seconds GitHub took
     /// for one.
     Recorded,
+    /// [`Self::Recorded`], a search round whose mix of page sizes no recorded round sent at the
+    /// dearest recorded round's points and seconds: what a batch of another size asks after its
+    /// first round is a mix of its own.
+    RecordedOrDearest,
     /// A read as [`Self::Recorded`] prices it where a real request of its binding was recorded,
     /// else at its published price and the seconds of the recorded single-issue read; a write
     /// at its published price — a mutation's point — and no seconds, which the recorded run's
@@ -109,6 +117,10 @@ struct Held {
     written: Vec<Vec<String>>,
     /// Every image uploaded, in order.
     uploads: Vec<Upload>,
+    /// What runs before each GraphQL request is answered.
+    before: Option<Before>,
+    /// The share of its charged seconds each request's answer is held for.
+    pace: f64,
 }
 
 /// One image GitHub's uploads host took: what the upload named and carried, and the URL it
@@ -132,8 +144,12 @@ pub struct Charged {
     /// What it took from the quota, in points (0 for the REST read, which GraphQL's
     /// allowance does not meter).
     pub points: u64,
-    /// The seconds GitHub takes to answer it, as its pricing says: charged, never slept.
+    /// The seconds GitHub takes to answer it, as its pricing says: charged, never slept but
+    /// for the share of them a paced loopback holds its answer ([`LoopbackGitHub::pace`]).
     pub seconds: f64,
+    /// When it was received, and when its answer went out.
+    pub began: Instant,
+    pub ended: Instant,
     /// The issue rows its answer held.
     pub rows: u64,
     /// The searches (aliased search slots) it asked, by their text.
@@ -245,6 +261,8 @@ pub struct LoopbackGitHub {
     pub port: u16,
     held: Arc<Mutex<Held>>,
     token: Arc<Mutex<Token>>,
+    /// The GraphQL requests it has in flight.
+    pub flight: Arc<Flight>,
 }
 
 impl LoopbackGitHub {
@@ -356,18 +374,38 @@ impl LoopbackGitHub {
         let port = listener.local_addr().expect("its address").port();
         let held = Arc::new(Mutex::new(held));
         let token = Arc::new(Mutex::new(token));
+        let flight = Arc::new(Flight::default());
         let (serving, quoting) = (Arc::clone(&held), Arc::clone(&token));
+        let flying = Arc::clone(&flight);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let (serving, quoting) = (Arc::clone(&serving), Arc::clone(&quoting));
-                std::thread::spawn(move || serve(stream, &serving, &quoting));
+                let flying = Arc::clone(&flying);
+                std::thread::spawn(move || serve(stream, &serving, &quoting, &flying));
             }
         });
-        Self { port, held, token }
+        Self {
+            port,
+            held,
+            token,
+            flight,
+        }
     }
 
-    /// Go wrong as `faults` says from now on: the single-issue loopback alone.
+    /// Hold each answer, from now on, for `share` of the seconds it is charged, so requests
+    /// overlap here as they would if GitHub took those seconds, `1 / share` times as fast.
+    pub fn pace(&self, share: f64) {
+        self.held.lock().expect("the log").pace = share;
+    }
+
+    /// Run `before` ahead of each GraphQL answer from now on.
+    pub fn before_each(&self, before: Before) {
+        self.held.lock().expect("the log").before = Some(before);
+    }
+
+    /// Go wrong as `faults` says from now on: the single-issue loopback, and a loopback serving
+    /// boards for its reads alone.
     pub fn set_faults(&self, faults: Faults) {
         self.held.lock().expect("the log").faults = faults;
     }
@@ -475,7 +513,12 @@ impl LoopbackGitHub {
 }
 
 /// Serve one connection, request after request, until the client closes it.
-fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) {
+fn serve(
+    stream: std::net::TcpStream,
+    held: &Mutex<Held>,
+    token: &Mutex<Token>,
+    flight: &Arc<Flight>,
+) {
     let mut writer = stream.try_clone().expect("a stream");
     let mut reader = BufReader::new(stream);
     loop {
@@ -532,6 +575,19 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             .strip_prefix("GET /repos/")
             .and_then(|rest| rest.split_whitespace().next())
             .map(str::to_owned);
+        // In flight from here until just before its answer is written, so a client reading the
+        // answer never sends its next request while this one still counts.
+        let flying = (!rate_limit && repository.is_none()).then(|| flight.take_off());
+        let before = held.lock().expect("the log").before.clone();
+        if let (Some(before), Some(_)) = (before, &flying) {
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let document = name_of(request["query"].as_str().unwrap_or_default());
+            before(&document, &request["variables"]);
+        }
+        let began = Instant::now();
+        let pace = held.lock().expect("the log").pace;
+        let held_for = |seconds: f64| Duration::from_secs_f64(seconds * pace);
+        let mut ended = began;
         // The window that answers this request, and what it has left once it has.
         let (answer, window) = if let Some(repository) = repository {
             let window = {
@@ -545,6 +601,8 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                 variables: json!({"repository": repository}),
                 points: 0,
                 seconds: 0.0,
+                began,
+                ended,
                 rows: 0,
                 searches: Vec::new(),
                 window: 0,
@@ -565,15 +623,20 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             let at = token.next();
             let window = token.windows[at];
             if let Some((_, pricing)) = &boards {
+                let seconds = match pricing {
+                    Pricing::Recorded | Pricing::RecordedOrDearest => {
+                        crate::recorded::rate_limit_seconds()
+                    }
+                    _ => 0.0,
+                };
+                ended = began + held_for(seconds);
                 held.lock().expect("the log").charged.push(Charged {
                     document: "rate_limit".to_owned(),
                     variables: Value::Null,
                     points: 0,
-                    seconds: if *pricing == Pricing::Recorded {
-                        crate::recorded::rate_limit_seconds()
-                    } else {
-                        0.0
-                    },
+                    seconds,
+                    began,
+                    ended,
                     rows: 0,
                     searches: Vec::new(),
                     window: at,
@@ -605,9 +668,10 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                         .map(|filed| filed.written(boards, &received))
                         .unwrap_or_default();
                     held.written.push(written.clone());
-                    if written
-                        .iter()
-                        .any(|project| held.refusing.contains(project))
+                    if held.faults.refuse_reads
+                        || written
+                            .iter()
+                            .any(|project| held.refusing.contains(project))
                     {
                         held.received.push(received);
                         let text =
@@ -647,6 +711,13 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                                 crate::recorded::price(&answered.document, &received.variables);
                             (price.points, price.seconds)
                         }
+                        Pricing::RecordedOrDearest => {
+                            let price = crate::recorded::price_or_dearest(
+                                &answered.document,
+                                &received.variables,
+                            );
+                            (price.points, price.seconds)
+                        }
                         Pricing::Filing => {
                             let published = crate::graphql_cost::points(
                                 &received.document,
@@ -671,6 +742,7 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                         ),
                     };
                     held.searched |= searching;
+                    ended = began + held_for(seconds);
                     let (at, window) = {
                         let mut token = token.lock().expect("the token");
                         token.now(period, true);
@@ -689,6 +761,8 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
                         variables: received.variables.clone(),
                         points,
                         seconds,
+                        began,
+                        ended,
                         rows: answered.rows,
                         searches: answered.searches,
                         window: at,
@@ -740,6 +814,8 @@ fn serve(stream: std::net::TcpStream, held: &Mutex<Held>, token: &Mutex<Token>) 
             }
         };
         let text = answer.to_string();
+        std::thread::sleep(ended.saturating_duration_since(Instant::now()));
+        drop(flying);
         // Filing or commenting, every response is dated as GitHub dates one: a read spells an item's version
         // only once its last change is a minute older than the response.
         let stamped = {

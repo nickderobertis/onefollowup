@@ -14,6 +14,13 @@
 //! both windows' falls, read as a 104.9-a-minute peak and held that run for 3,015 of its 3,103
 //! seconds. Prepare, the agent's staging and check run first, over the same loopback, untimed.
 //!
+//! An ordinary batch, the workload of `publish-seconds-typical-batch`, is a third: 1 new ticket, 2
+//! evidence comments on open tickets and their 2 re-estimates, with quota to spare, on the same
+//! board with 900 of its issues naming this host. Its figure uses none of that run's 88 s: each
+//! request is charged the median seconds this host recorded for its operation
+//! (`fixtures/real-board/publish-operations.json`), by the word onetaskgraph itself recorded the
+//! request under, and one of an operation the table lacks fails the journey, naming it.
+//!
 //! A second case starts from a host whose other work really spent heavily in one window: there
 //! the governor holds the batch for the reserve, and it still completes. It is the library's
 //! `publish`, in process over local-md, on a doubled clock — the one seam a test has into the
@@ -21,7 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -165,6 +172,100 @@ struct Target {
     root_cause: String,
 }
 
+/// The budget the ordinary batch measures.
+pub const TYPICAL_BUDGET: &str = "publish-seconds-typical-batch";
+
+/// The issues of the ordinary batch's board whose Host field names this host.
+const HOSTED: usize = 900;
+
+/// The ordinary batch's board: [`filing_board`]'s shape, [`HOSTED`] of its issues naming this
+/// host, and its two targets both open, the evidence on each two days old.
+fn ordinary_board() -> (Board, Vec<Target>, Filed) {
+    let (mut board, mut targets, filed) = filing_board();
+    for issue in &mut board.issues {
+        issue.texts.retain(|(name, _)| name != "Host");
+    }
+    // The second target is the next open issue, in place of the expired one.
+    targets.truncate(1);
+    let second = board
+        .issues
+        .iter()
+        .position(|issue| {
+            issue.open && issue.id != targets[0].id && !issue.id.starts_with("I_project_")
+        })
+        .expect("a second open issue");
+    targets.push(Target {
+        id: board.issues[second].id.clone(),
+        title: board.issues[second].title.clone(),
+        origin: format!("github.com/{}", board.issues[second].repository),
+        root_cause: "earlier-cause-1".to_owned(),
+    });
+    let recent =
+        (Utc::now() - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut hosted = 0;
+    for issue in &mut board.issues {
+        if let Some(target) = targets.iter().find(|target| target.id == issue.id) {
+            let metadata = json!({
+                "orchestrator.follow-up":
+                    record(&target.origin, &target.root_cause, "nightly-2026-10-01"),
+                "orchestrator.evidence": {"schema_version": 1, "latest_evidence_at": recent},
+            });
+            *issue = BoardIssue::clone(issue)
+                .with_body(format!(
+                    "{}\n\n<!-- onetaskgraph.metadata\n{metadata}\n-->",
+                    filed_body(&issue.title)
+                ))
+                .with_text("Host", "build-host-1")
+                .with_text("Owning runs", "nightly-2026-10-01");
+            hosted += 1;
+        }
+    }
+    for issue in &mut board.issues {
+        if targets.iter().any(|target| target.id == issue.id) || issue.id.starts_with("I_project_")
+        {
+            continue;
+        }
+        let host = if hosted < HOSTED {
+            hosted += 1;
+            "build-host-1"
+        } else {
+            "build-host-2"
+        };
+        *issue = BoardIssue::clone(issue).with_text("Host", host);
+    }
+    (board, targets, filed)
+}
+
+/// What this host recorded of each operation a publish sends: how many, and their median
+/// seconds.
+static OPERATIONS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("fixtures/real-board/publish-operations.json"))
+        .expect("the recorded operations are JSON")
+});
+
+/// The operation one request-log record names — onetaskgraph's own word for a GraphQL request,
+/// a REST read's method and route — and the median seconds this host recorded for it, or why
+/// it cannot be charged.
+fn charge(record: &Value) -> Result<(String, f64), String> {
+    let operation = match record["operation"].as_str() {
+        Some(word) => word.to_owned(),
+        None => format!(
+            "{} {}",
+            record["method"].as_str().unwrap_or_default(),
+            record["route"].as_str().unwrap_or_default()
+        ),
+    };
+    OPERATIONS["operations"][&operation]["seconds"]
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0)
+        .map(|seconds| (operation.clone(), seconds))
+        .ok_or_else(|| {
+            format!(
+                "no recorded seconds for the operation `{operation}`; take it from the host's request log and add it to fixtures/real-board/publish-operations.json"
+            )
+        })
+}
+
 /// The public board at the followups board's shape, two of its open issues the tickets the
 /// batch's evidence goes to — each filed by an earlier batch, estimating `medium` from one
 /// occurrence: the first open, its evidence record 29 days and an hour old, a day from expiry;
@@ -173,8 +274,7 @@ struct Target {
 ///
 /// Its Host and Owning runs fields project each ticket record as the followups board's do: the
 /// targets name this host and their filing batch, and of the rest one in ten names this host
-/// and the others one of two hosts beside it — so publish's write-time listing of this host's
-/// items reads the share a host of three owns.
+/// and the others one of two hosts beside it.
 ///
 /// Beside them the board holds the batch's project issue, its origin field naming the drafts
 /// project: a task copy files a new ticket under its project's counterpart on the board and
@@ -377,21 +477,12 @@ fn stage(world: &mut World, targets: &[Target]) {
     assert_eq!(checked["sound"], true, "{checked}");
 }
 
-/// Publish's progress lines on `stderr`: each phase's finished requests and points, in order.
+/// Publish's progress lines on `stderr`: each phase's finished requests and points, in order,
+/// every line held to carry its phase's start and duration (`progress_lines`).
 fn finished(stderr: &str) -> Vec<(String, u64, u64)> {
-    let line =
-        regex::Regex::new(r"^onefollowup publish: (.+?): finished: (\d+) requests, (\d+) points$")
-            .expect("valid");
-    stderr
-        .lines()
-        .filter_map(|one| line.captures(one))
-        .map(|held| {
-            (
-                held[1].to_owned(),
-                held[2].parse().expect("a count"),
-                held[3].parse().expect("a count"),
-            )
-        })
+    crate::progress_lines::phases("publish", stderr)
+        .into_iter()
+        .map(|phase| (phase.name, phase.requests, phase.points))
         .collect()
 }
 
@@ -407,7 +498,8 @@ fn operation_of(charged: &Charged, after: Option<&str>) -> &'static str {
         | "WRITE_FIELD_VALUES" => "copy",
         "ADD_COMMENTS" => "comment",
         "ISSUE" | "ISSUE_DETAILS" if after == Some("ADD_COMMENTS") => "post-comment read",
-        "FIELD_ITEMS" => "write-time listing of this host's items",
+        // The targets' Host fields, read by their ids right after the new ticket's copy.
+        "ISSUE_DETAILS" if after == Some("WRITE_FIELD_VALUES") => "ownership read",
         "ISSUE_DETAILS" if after == Some("WRITE_TASKS") => "read-back",
         // The expired target's reopen rides its re-estimate's entry of the one update-many.
         "WRITE_TASKS" | "ISSUE_DETAILS" => "re-estimate and reopen",
@@ -666,6 +758,146 @@ fn a_publish_of_the_recorded_batch_on_a_full_allowance_writes_all_five_operation
             falls.join(" and ")
         ),
     );
+}
+
+#[test]
+fn an_ordinary_publish_writes_all_five_operations_lists_no_board_and_is_charged_each_requests_recorded_seconds()
+ {
+    let (board, targets, filed) = ordinary_board();
+    let hosted = board
+        .issues
+        .iter()
+        .filter(|issue| {
+            issue
+                .texts
+                .contains(&("Host".to_owned(), "build-host-1".to_owned()))
+        })
+        .count();
+    assert_eq!(
+        (board.issues.len(), hosted),
+        (crate::real_workload::PUBLIC_TICKETS + 1, HOSTED),
+        "the followups board's 2,138 issues and the batch's project issue"
+    );
+    let start = Utc::now().timestamp();
+    let github = LoopbackGitHub::filing(
+        &Shared {
+            windows: vec![(5000, start + 3600), (4800, start + 1800)],
+            others_per_minute: 14.3,
+        },
+        vec![board.clone()],
+        filed,
+    );
+    let (mut world, _state) = filing_world(&github, &board);
+    stage(&mut world, &targets);
+
+    let log = tempfile::tempdir().expect("a request log");
+    let before = github.charged().len();
+    let mut command =
+        crate::isolated::command(crate::isolated::binary(), &world.root, world.environment());
+    command
+        .env("ONEVCS_USAGE_DIR", log.path())
+        .args(["publish", "--batch", BATCH]);
+    let started = Instant::now();
+    let output = command.output().expect("the binary runs");
+    let elapsed = started.elapsed().as_secs_f64();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "publish: {stderr}");
+    let published: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+
+    // All five operations written, and nothing waited for quota.
+    let mut outcomes: Vec<(&str, &str)> = published["outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .map(|one| {
+            (
+                one["op"].as_str().unwrap_or_default(),
+                one["outcome"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(
+        outcomes,
+        [
+            ("comment", "written"),
+            ("comment", "written"),
+            ("copy", "created"),
+            ("re-estimate", "written"),
+            ("re-estimate", "written"),
+        ],
+        "{published}"
+    );
+    assert_eq!(published["governor"], json!({"waits": []}), "{stderr}");
+
+    // Every request it sent is in its log once, and none of them lists the board.
+    let charged: Vec<Charged> = github.charged()[before..].to_vec();
+    let documents: Vec<&str> = charged.iter().map(|one| one.document.as_str()).collect();
+    assert!(
+        !documents
+            .iter()
+            .any(|document| ["FIELD_ITEMS", "OPEN_ITEMS", "BOARD"].contains(document)),
+        "publish checks the tickets it writes, and lists no board: {documents:?}"
+    );
+    let logged = crate::usage_records::records(log.path());
+    assert_eq!(
+        logged.len(),
+        charged.len(),
+        "each request is logged once: {documents:?}"
+    );
+    let phases = crate::progress_lines::phases("publish", &stderr);
+    assert_eq!(
+        phases.iter().map(|phase| phase.requests).sum::<u64>(),
+        charged.len() as u64,
+        "every request is in a phase: {stderr}"
+    );
+
+    let mut by_operation: BTreeMap<String, (u64, f64)> = BTreeMap::new();
+    for record in &logged {
+        let (operation, seconds) = charge(record).unwrap_or_else(|why| panic!("{why}"));
+        let held = by_operation.entry(operation).or_default();
+        held.0 += 1;
+        held.1 += seconds;
+    }
+    let requests_seconds: f64 = by_operation.values().map(|(_, seconds)| seconds).sum();
+    let seconds = elapsed + requests_seconds;
+    telemetry::record(
+        TYPICAL_BUDGET,
+        seconds.ceil() as usize,
+        &format!(
+            "{seconds:.1} s, rounded up: the publish process's measured elapsed {elapsed:.1} s, no governor hold in it, plus its {} requests, each at the median seconds this host recorded for its operation ({requests_seconds:.1} s); requests and seconds by operation: {}; 1 new ticket, 2 evidence comments and 2 re-estimates on a board of 2,138 issues, {HOSTED} of them naming this host",
+            logged.len(),
+            by_operation
+                .iter()
+                .map(|(operation, (requests, seconds))| {
+                    format!("{operation}: {requests} requests, {seconds:.2} s")
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+    );
+}
+
+#[test]
+fn a_request_of_an_operation_with_no_recorded_seconds_is_refused_by_its_name() {
+    let refused = charge(&json!({"kind": "graphql", "operation": "reading the board"}))
+        .expect_err("the table holds no such operation");
+    assert!(refused.contains("`reading the board`"), "{refused}");
+    let refused =
+        charge(&json!({"kind": "rest", "method": "GET", "route": "/repos/{owner}/{repo}"}))
+            .expect_err("nor such a route");
+    assert!(refused.contains("`GET /repos/{owner}/{repo}`"), "{refused}");
+    for (operation, recorded) in OPERATIONS["operations"].as_object().expect("the table") {
+        assert!(
+            recorded["seconds"]
+                .as_f64()
+                .is_some_and(|seconds| seconds > 0.0)
+                && recorded["requests"]
+                    .as_u64()
+                    .is_some_and(|requests| requests > 0),
+            "{operation} is charged what was recorded: {recorded}"
+        );
+    }
 }
 
 /// The world's verbs' settings, resolved as the binary resolves them there.

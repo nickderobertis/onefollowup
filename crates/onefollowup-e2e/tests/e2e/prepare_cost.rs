@@ -401,39 +401,25 @@ pub struct Phases {
     pub progress: BTreeMap<String, Vec<(u64, u64)>>,
 }
 
-/// Read prepare's progress lines off `stderr`.
+/// Read prepare's progress lines off `stderr`, each held to carry its phase's start and
+/// duration (`progress_lines`).
 pub fn phases(stderr: &str) -> Phases {
-    let started = regex::Regex::new(r"^onefollowup prepare: (.+?): started: (.*)$").expect("ok");
-    let finished =
-        regex::Regex::new(r"^onefollowup prepare: (.+?): finished: (\d+) requests, (\d+) points$")
-            .expect("ok");
-    let progress =
-        regex::Regex::new(r"^onefollowup prepare: (.+?): (\d+) requests, (\d+) points so far$")
-            .expect("ok");
-    let mut phases = Phases {
-        started: Vec::new(),
-        finished: BTreeMap::new(),
-        progress: BTreeMap::new(),
-    };
-    let count = |text: &str| text.parse::<u64>().expect("a count");
-    for line in stderr.lines() {
-        if let Some(held) = started.captures(line) {
-            phases
-                .started
-                .push((held[1].to_owned(), held[2].to_owned()));
-        } else if let Some(held) = finished.captures(line) {
-            phases
-                .finished
-                .insert(held[1].to_owned(), (count(&held[2]), count(&held[3])));
-        } else if let Some(held) = progress.captures(line) {
-            phases
-                .progress
-                .entry(held[1].to_owned())
-                .or_default()
-                .push((count(&held[2]), count(&held[3])));
-        }
+    let said = crate::progress_lines::phases("prepare", stderr);
+    Phases {
+        started: said
+            .iter()
+            .map(|phase| (phase.name.clone(), phase.covers.clone()))
+            .collect(),
+        finished: said
+            .iter()
+            .map(|phase| (phase.name.clone(), (phase.requests, phase.points)))
+            .collect(),
+        progress: said
+            .into_iter()
+            .filter(|phase| !phase.ticks.is_empty())
+            .map(|phase| (phase.name, phase.ticks))
+            .collect(),
     }
-    phases
 }
 
 /// The phase a request the loopback answered belongs to.

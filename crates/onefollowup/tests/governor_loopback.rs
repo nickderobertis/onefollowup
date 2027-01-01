@@ -406,14 +406,20 @@ fn a_phase_says_when_it_starts_every_20_requests_it_sends_and_when_it_ends() {
         .iter()
         .filter(|line| line.starts_with("onefollowup prepare: kept-hit detail read: "))
         .collect();
+    // Every line says when the phase began, on the governor's clock, and the later ones how long
+    // it has run: this clock moves only when something waits on it, and nothing did.
+    let began = start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     assert_eq!(
         progress.first().map(|line| line.as_str()),
-        Some("onefollowup prepare: kept-hit detail read: started: 30 items"),
+        Some(
+            format!("onefollowup prepare: kept-hit detail read: started at {began}: 30 items")
+                .as_str()
+        ),
         "{lines:?}"
     );
-    let ticks = regex::Regex::new(
-        r"^onefollowup prepare: kept-hit detail read: (\d+) requests, (\d+) points so far$",
-    )
+    let ticks = regex::Regex::new(&format!(
+        r"^onefollowup prepare: kept-hit detail read: (\d+) requests, (\d+) points so far, started at {began}, 0\.000 s in$",
+    ))
     .expect("a pattern");
     let ticked: Vec<(u64, u64)> = progress
         .iter()
@@ -425,9 +431,9 @@ fn a_phase_says_when_it_starts_every_20_requests_it_sends_and_when_it_ends() {
             )
         })
         .collect();
-    let finished = regex::Regex::new(
-        r"^onefollowup prepare: kept-hit detail read: finished: (\d+) requests, (\d+) points$",
-    )
+    let finished = regex::Regex::new(&format!(
+        r"^onefollowup prepare: kept-hit detail read: finished: (\d+) requests, (\d+) points, started at {began}, took 0\.000 s$",
+    ))
     .expect("a pattern");
     let last = progress
         .last()

@@ -10,6 +10,13 @@
 //! edited is answered by the batch they named, and its record takes their value while the field
 //! keeps their text. A field shortened past its limit that disagrees with the record names its
 //! comment unanswered rather than guess an owner.
+//!
+//! `publish` asks the same of the handful of tickets it writes, by reading them: it lists no
+//! board. A re-copy, a re-estimate, an assignee and a withdrawal reach a ticket whose Host field
+//! names this host, carrying the Owning runs a person edited there; each is withheld from a
+//! ticket that moved to another host, came under takeover or went from the board after `prepare`
+//! read it, while the evidence comment beside it still lands, and is sent once the ticket is
+//! this host's again.
 
 use serde_json::{Value, json};
 
@@ -17,7 +24,10 @@ use crate::comment_boards::{
     CONFIG, FIX, OTHER_HOST, THIS_HOST, ago, board, commented, mark, names, pass, replies,
     selected, ticket, world,
 };
+use crate::evidence_hosts::{self, Hold, ISSUE, ITEM, P, Q};
+use crate::loopback_boards::name_of;
 use crate::loopback_github::LoopbackGitHub;
+use crate::world::World;
 
 const A: &str = "nightly-2026-11-01";
 const B: &str = "nightly-2026-11-05";
@@ -249,4 +259,220 @@ fn a_shortened_owning_runs_field_is_owned_only_where_the_record_agrees() {
         "{:?}",
         ledger.writes_to("I_2")
     );
+}
+
+/// Publish `batch`, and hold that it read the board's fields of the tickets it writes, never a
+/// listing of the board: answers what it printed.
+fn published(github: &LoopbackGitHub, world: &mut World, batch: &str) -> Value {
+    let from = github.received().len();
+    let printed = world.ok("publish", &["publish", "--batch", batch], "");
+    let sent: Vec<String> = github.received()[from..]
+        .iter()
+        .map(|one| name_of(&one.document))
+        .collect();
+    assert!(
+        !sent
+            .iter()
+            .any(|one| ["FIELD_ITEMS", "OPEN_ITEMS", "BOARD"].contains(&one.as_str())),
+        "publish lists no board: {sent:?}"
+    );
+    assert!(
+        !printed["store_operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|one| one["op"] == "list"),
+        "{printed}"
+    );
+    printed
+}
+
+/// The outcome of `op` on the ticket `printed` records.
+fn outcome_of(printed: &Value, op: &str) -> Option<String> {
+    evidence_hosts::outcomes(printed)
+        .into_iter()
+        .find(|(one, _)| one == op)
+        .map(|(_, outcome)| outcome)
+}
+
+#[test]
+fn every_write_to_this_hosts_ticket_lands_carrying_a_persons_owning_runs_and_lists_no_board() {
+    let (github, mut world, _state, draft) = evidence_hosts::filed();
+    // Before each publish a person adds one more batch to the Owning runs field.
+    let mut runs = vec![P.to_owned()];
+    let mut edit = |batch: &str| -> Value {
+        runs.push(batch.to_owned());
+        let text = runs.join("\n");
+        github.edit_ledger(|ledger| ledger.item_mut(ISSUE).runs = Some(text));
+        json!(runs)
+    };
+
+    evidence_hosts::redispatched(&mut world, &draft, false);
+    let held = edit("nightly-2026-11-02");
+    let printed = published(&github, &mut world, P);
+    assert_eq!(
+        outcome_of(&printed, "copy").as_deref(),
+        Some("updated"),
+        "{printed}"
+    );
+    assert_eq!(github.ledger().item(ISSUE).record()["owning_runs"], held);
+    world.ok("settle", &["settle", "--batch", P], "");
+
+    evidence_hosts::assigning(&world);
+    evidence_hosts::recurred(&mut world, true);
+    let held = edit("nightly-2026-11-03");
+    let printed = published(&github, &mut world, Q);
+    for op in ["re-estimate", "assign", "comment"] {
+        assert_eq!(
+            outcome_of(&printed, op).as_deref(),
+            Some("written"),
+            "{op}: {printed}"
+        );
+    }
+    let ledger = github.ledger();
+    assert_eq!(ledger.item(ISSUE).record()["owning_runs"], held);
+    assert_eq!(ledger.assigned, [(ISSUE.to_owned(), "alice".to_owned())]);
+    world.ok("settle", &["settle", "--batch", Q], "");
+
+    evidence_hosts::redispatched(&mut world, &draft, true);
+    let held = edit("nightly-2026-11-04");
+    let printed = published(&github, &mut world, P);
+    assert_eq!(
+        outcome_of(&printed, "copy").as_deref(),
+        Some("updated"),
+        "{printed}"
+    );
+    let ledger = github.ledger();
+    let item = ledger.item(ISSUE);
+    assert_eq!(item.record()["owning_runs"], held);
+    assert_eq!(item.status, "Cancelled", "withdrawn with its status");
+}
+
+/// A write of an existing ticket `publish` sends: its batch and how it is receipted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Write {
+    ReCopy,
+    Withdrawal,
+    ReEstimateAndAssignee,
+}
+
+impl Write {
+    /// Stage and check it, the ticket this host's.
+    fn stage(self, world: &mut World, draft: &str) {
+        match self {
+            Self::ReCopy => evidence_hosts::redispatched(world, draft, false),
+            Self::Withdrawal => evidence_hosts::redispatched(world, draft, true),
+            Self::ReEstimateAndAssignee => {
+                evidence_hosts::assigning(world);
+                evidence_hosts::recurred(world, true);
+            }
+        }
+    }
+
+    fn batch(self) -> &'static str {
+        match self {
+            Self::ReCopy | Self::Withdrawal => P,
+            Self::ReEstimateAndAssignee => Q,
+        }
+    }
+
+    fn op(self) -> &'static str {
+        match self {
+            Self::ReCopy | Self::Withdrawal => "copy",
+            Self::ReEstimateAndAssignee => "re-estimate",
+        }
+    }
+}
+
+const WRITES: [Write; 3] = [
+    Write::ReCopy,
+    Write::Withdrawal,
+    Write::ReEstimateAndAssignee,
+];
+
+#[test]
+fn a_ticket_moved_away_after_prepare_read_it_is_written_by_no_path_until_it_is_this_hosts_again() {
+    for hold in [Hold::ReassignedAway, Hold::AwaitingTakeover] {
+        for write in WRITES {
+            let (github, mut world, _state, draft) = evidence_hosts::filed();
+            write.stage(&mut world, &draft);
+            let before = github.ledger().item(ISSUE).clone();
+            hold.apply(&github);
+
+            let from = github.ledger().writes.len();
+            let printed = published(&github, &mut world, write.batch());
+            assert_eq!(
+                outcome_of(&printed, write.op()).as_deref(),
+                Some(hold.kind()),
+                "{hold:?} {write:?}: {printed}"
+            );
+            assert_eq!(
+                outcome_of(&printed, "assign"),
+                None,
+                "{hold:?} {write:?}: {printed}"
+            );
+            let withheld = evidence_hosts::withheld(&world, write.batch());
+            assert!(
+                withheld.len() == 1 && withheld[0].1.starts_with(&format!("{}: ", hold.kind())),
+                "{hold:?} {write:?}: {withheld:?}"
+            );
+            // Only the evidence comment, where the batch stages one, reaches the ticket.
+            let wanted: &[&str] = if write == Write::ReEstimateAndAssignee {
+                &["comment"]
+            } else {
+                &[]
+            };
+            assert_eq!(
+                evidence_hosts::written_since(&github.ledger(), from),
+                wanted,
+                "{hold:?} {write:?}"
+            );
+
+            // A person gives the ticket back: the next publish sends what was withheld.
+            github.edit_ledger(|ledger| {
+                let item = ledger.item_mut(ISSUE);
+                item.host.clone_from(&before.host);
+                item.body.clone_from(&before.body);
+            });
+            let printed = published(&github, &mut world, write.batch());
+            assert!(
+                outcome_of(&printed, write.op())
+                    .is_some_and(|outcome| ["updated", "written"].contains(&outcome.as_str())),
+                "{hold:?} {write:?}: {printed}"
+            );
+            assert_eq!(
+                evidence_hosts::withheld(&world, write.batch()),
+                Vec::<(String, String)>::new(),
+                "{hold:?} {write:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_ticket_gone_from_the_board_after_prepare_read_it_is_written_by_no_path() {
+    for write in WRITES {
+        let (github, mut world, _state, draft) = evidence_hosts::filed();
+        write.stage(&mut world, &draft);
+        github.edit_ledger(|ledger| ledger.items.retain(|item| item.id != ISSUE));
+        let from = github.ledger().writes.len();
+        let printed = published(&github, &mut world, write.batch());
+        assert_eq!(
+            outcome_of(&printed, write.op()).as_deref(),
+            Some("reassigned-away"),
+            "{write:?}: {printed}"
+        );
+        let withheld = evidence_hosts::withheld(&world, write.batch());
+        assert!(
+            withheld
+                .iter()
+                .any(|(_, error)| error.contains(&format!("{ITEM} is reassigned away: it is gone"))),
+            "{write:?}: {withheld:?}"
+        );
+        assert_eq!(
+            evidence_hosts::written_since(&github.ledger(), from),
+            Vec::<String>::new(),
+            "{write:?}"
+        );
+    }
 }

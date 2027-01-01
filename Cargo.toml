@@ -15,15 +15,15 @@ authors = ["Nick DeRobertis"]
 # Every store access: the engine and, through its features, every destination plugin
 # (local-md built in, GitHub Projects and Linear switched on). onetaskgraph's pre-1.0
 # crates release in lock step and are not compatible across patches, so the pin is exact.
-# 0.22.0 reads and writes version 4 of the review records the plan store keeps on an item, which
-# binds a review to the images it covers, and still reads versions 1 to 3; under a release that
-# does not know a record's version, the review is void on every copy made of its item.
-onetaskgraph-core = { version = "=0.22.0", features = ["github-projects", "linear"] }
+# 0.23.0 reads an issue of GitHub Projects, or of Linear with `plans: issue`, as a document
+# exactly when its metadata holds `onetaskgraph.title_template`, whatever its title says; an
+# earlier release reads a document titled `SPIKE: ` on a shared board as a task.
+onetaskgraph-core = { version = "=0.23.0", features = ["github-projects", "linear"] }
 # The contract crate, for the status vocabulary a status role maps to.
-onetaskgraph-plugin-api = "=0.22.0"
+onetaskgraph-plugin-api = "=0.23.0"
 # The e2e loopback GitHub names the documents it answers by the GitHub Projects plugin's own
 # constants: the release onetaskgraph-core's `github-projects` feature already resolves.
-onetaskgraph-github-projects = "=0.22.0"
+onetaskgraph-github-projects = "=0.23.0"
 # The labels each verb's GitHub requests are recorded under: the onevcs-usage release
 # onetaskgraph-core records through, so both read one label context.
 onevcs-usage = "=0.1.1"

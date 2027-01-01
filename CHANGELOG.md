@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/nickderobertis/onefollowup/compare/v0.32.0...v0.33.0) - 2027-01-01
+
+### Performance
+
+- *(verify)* [**breaking**] search the boards side by side, and check only the tickets a publish writes ([#206](https://github.com/nickderobertis/onefollowup/pull/206))
+
 ## [0.32.0](https://github.com/nickderobertis/onefollowup/compare/v0.31.0...v0.32.0) - 2027-01-01
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/nickderobertis/onefollowup/compare/v0.33.0...v0.33.1) - 2027-01-02
+
+### Fixed
+
+- *(verify)* read drafts recorded since a continuing pass's inputs were saved ([#210](https://github.com/nickderobertis/onefollowup/pull/210))
+
 ## [0.33.0](https://github.com/nickderobertis/onefollowup/compare/v0.32.0...v0.33.0) - 2027-01-01
 
 ### Performance

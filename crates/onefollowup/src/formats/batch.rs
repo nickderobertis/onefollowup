@@ -24,7 +24,8 @@ pub struct BatchState {
     pub aliases: Vec<String>,
     /// The drafts source's project the batch's drafts and tickets are filed under.
     pub project: String,
-    /// The input set, in the order it was snapshotted: the drafts, then the hook's inputs.
+    /// The input set, in the order it was snapshotted: the drafts, then the hook's inputs, then
+    /// what each later snapshot added.
     pub inputs: Vec<Input>,
     /// What `prepare` read of the destination, and what `ticket search` added.
     pub reads: Vec<Read>,

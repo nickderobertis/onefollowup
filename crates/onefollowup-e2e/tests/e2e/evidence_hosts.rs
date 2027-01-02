@@ -91,25 +91,25 @@ impl Hold {
     }
 }
 
-/// `P`'s project issue on the board, its origin field naming the drafts project: a copy files
-/// `P`'s ticket under it, as onetaskgraph's `CopyScope::Tasks` does.
-fn project() -> Item {
-    let mut project = ticket(1, "unused", THIS_HOST, &[P], ago(900));
-    project.title = P.to_owned();
+/// `batch`'s project issue on the board, its origin field naming the drafts project: a copy files
+/// `batch`'s tickets under it, as onetaskgraph's `CopyScope::Tasks` does.
+pub fn project(number: u64, batch: &str) -> Item {
+    let mut project = ticket(number, "unused", THIS_HOST, &[batch], ago(900));
+    project.title = batch.to_owned();
     project.body = format!(
         "\n\n<!-- onetaskgraph.metadata\n{}\n-->",
         json!({"onetaskgraph.item_kind": "project"})
     );
     project.host = None;
     project.runs = None;
-    project.origin = Some(format!("drafts:{P}"));
+    project.origin = Some(format!("drafts:{batch}"));
     project
 }
 
 /// A world whose batch `P` filed its ticket on the loopback board as
 /// `I_2`, published and settled. Answers the board, the world, its state home, and `P`'s draft.
 pub fn filed() -> (LoopbackGitHub, World, tempfile::TempDir, String) {
-    let github = LoopbackGitHub::commenting(board(vec![project()]));
+    let github = LoopbackGitHub::commenting(board(vec![project(1, P)]));
     let (mut world, state) = world(&github, CONFIG);
     mark(&world, ago(120));
     let draft = world.draft(P, TITLE, &["src/layout.rs"], "Lost.\n");

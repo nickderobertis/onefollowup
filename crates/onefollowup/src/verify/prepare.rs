@@ -1,11 +1,12 @@
 //! `prepare`: snapshot the batch's input set — its drafts and the `batch_preparing` hook's
-//! inputs — read the destination once for the whole batch (one search per source searched,
-//! each input's duplicate queries going only to the source a ticket about it would land in by
-//! the store's routes, one comments read per source found on, sources on different allowances
-//! side by side in both, and under a configuration with relations one
-//! `task relations` read of the tickets found), and write the verifying agent's task, with
-//! each input's duplicate candidates, and answers skeleton. Each phase prints its progress on
-//! standard error, for people (`Store::phase`).
+//! inputs, or for a continuing pass its saved set and the drafts recorded since — read the
+//! destination once for the whole batch (one search per source searched, each input's
+//! duplicate queries going only to the source a ticket about it would land in by the store's
+//! routes, one comments read per source found on, sources on different allowances side by side
+//! in both, and under a configuration with relations one `task relations` read of the tickets
+//! found), and write the verifying agent's task, with each input's duplicate candidates, and
+//! answers skeleton. Each phase prints its progress on standard error, for people
+//! (`Store::phase`).
 
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -23,10 +24,12 @@ use crate::formats::dispositions::{
 };
 use crate::formats::draft::DraftRecord;
 use crate::formats::existing_tickets::ExistingTickets;
+use crate::formats::outbox::StagedWrite;
 use crate::store::{BoardFind, Search, SearchIn, Store};
 use crate::verify::candidates;
 use crate::verify::context::Batch;
 use crate::verify::hook;
+use crate::verify::landing::{self, Standing};
 use crate::verify::relations::{self, Graph, Scope};
 use crate::verify::screen;
 use crate::verify::template;
@@ -198,9 +201,10 @@ pub enum Pass {
 }
 
 /// The batch's input set: the step `prepare` and `snapshot` share, so the two cannot
-/// disagree about what a batch holds. A continuing pass keeps its input set and runs no
-/// hook; any other runs the `batch_preparing` hook and one drafts search for the batch and
-/// its aliases, adding what is new by id. It writes nothing.
+/// disagree about what a batch holds. Every pass runs one drafts search for the batch and its
+/// aliases, adding what is new by id after the inputs already saved; any but a continuing one
+/// runs the `batch_preparing` hook too. A continuing pass keeps everything else its state holds,
+/// its unresolved publishes among them. It writes nothing.
 ///
 /// # Errors
 ///
@@ -216,13 +220,7 @@ pub fn input_set(
     let existing = batch.read_state()?;
     let pass = match &existing {
         None => Pass::First,
-        Some(state)
-            if crate::verify::landing::pass_open(
-                batch,
-                state,
-                &crate::verify::landing::pending(batch)?,
-            ) =>
-        {
+        Some(state) if landing::pass_open(batch, state, &landing::pending(batch)?) => {
             Pass::Continuing
         }
         Some(_) => Pass::AfterSettled,
@@ -232,54 +230,41 @@ pub fn input_set(
     } else {
         hook_inputs(batch, store)?
     };
-    let state = match existing {
-        Some(state) if pass == Pass::Continuing => state,
-        earlier => {
-            // Each alias once, and never the batch itself: the drafts search asks one
-            // question per id, which the store refuses to see twice.
-            let mut aliases = earlier
-                .as_ref()
-                .map(|state| state.aliases.clone())
-                .unwrap_or_default();
-            for alias in with_aliases {
-                if !aliases.contains(alias) && *alias != batch.batch {
-                    aliases.push(alias.clone());
-                }
-            }
-            let (drafted, project) = drafts(batch, store, &aliases)?;
-            let mut inputs: Vec<Input> = earlier
-                .as_ref()
-                .map(|state| state.inputs.clone())
-                .unwrap_or_default();
-            for input in drafted.into_iter().chain(hooked) {
-                if !inputs.iter().any(|one| one.id == input.id) {
-                    inputs.push(input);
-                }
-            }
-            match earlier {
-                Some(mut state) => {
-                    state.aliases = aliases;
-                    state.inputs = inputs;
-                    state.merged = Vec::new();
-                    state
-                }
-                None => BatchState {
-                    batch: batch.batch.clone(),
-                    aliases,
-                    project: project.unwrap_or_else(|| batch.batch.clone()),
-                    inputs,
-                    reads: Vec::new(),
-                    read_at_receipt: 0,
-                    searched_values: Vec::new(),
-                    tickets: IndexMap::new(),
-                    merged: Vec::new(),
-                    checked: None,
-                    publishes: Vec::new(),
-                    relations: Vec::new(),
-                },
-            }
+    // Each alias once, and never the batch itself: the drafts search asks one question per id,
+    // which the store refuses to see twice.
+    let mut aliases = existing
+        .as_ref()
+        .map(|state| state.aliases.clone())
+        .unwrap_or_default();
+    for alias in with_aliases {
+        if !aliases.contains(alias) && *alias != batch.batch {
+            aliases.push(alias.clone());
         }
-    };
+    }
+    let (drafted, project) = drafts(batch, store, &aliases)?;
+    let mut state = existing.unwrap_or_else(|| BatchState {
+        batch: batch.batch.clone(),
+        aliases: Vec::new(),
+        project: project.unwrap_or_else(|| batch.batch.clone()),
+        inputs: Vec::new(),
+        reads: Vec::new(),
+        read_at_receipt: 0,
+        searched_values: Vec::new(),
+        tickets: IndexMap::new(),
+        merged: Vec::new(),
+        checked: None,
+        publishes: Vec::new(),
+        relations: Vec::new(),
+    });
+    state.aliases = aliases;
+    for input in drafted.into_iter().chain(hooked) {
+        if !state.inputs.iter().any(|one| one.id == input.id) {
+            state.inputs.push(input);
+        }
+    }
+    if pass == Pass::AfterSettled {
+        state.merged = Vec::new();
+    }
     Ok((state, pass))
 }
 
@@ -511,13 +496,14 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         .writes
         .iter()
         .flat_map(|write| match write {
-            crate::formats::outbox::StagedWrite::Relate { from, to, .. } => {
+            StagedWrite::Relate { from, to, .. } => {
                 vec![from.clone(), to.clone()]
             }
             _ => Vec::new(),
         })
         .filter(|end| batch.is_destination_item(end))
         .collect();
+    let resent = resent_estimates(&batch, &state)?;
     // Read with their comments — which a re-estimate counts occurrences from — every read an
     // answer can relate: each input's rendered candidates and whatever a search other than a
     // duplicate query found. The find already answered every hit whole, and candidates are a
@@ -549,9 +535,9 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
                 .is_none_or(|commented| commented.contains(id))
         })
         .collect();
-    for end in named {
-        if !ids.contains(&end) {
-            ids.push(end);
+    for item in named.into_iter().chain(resent.iter().cloned()) {
+        if !ids.contains(&item) {
+            ids.push(item);
         }
     }
     if !ids.is_empty() {
@@ -574,7 +560,14 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
                 None => reads.push(Read {
                     item,
                     comments: detail.comments,
-                    found_by: vec!["edge".to_owned()],
+                    found_by: vec![
+                        if resent.contains(id) {
+                            "resent"
+                        } else {
+                            "edge"
+                        }
+                        .to_owned(),
+                    ],
                 }),
             }
         }
@@ -734,6 +727,32 @@ pub fn run(settings: &Settings, args: PrepareArgs) -> Result<Prepared, Error> {
         store_operations: store.operations(),
         governed: crate::api::Governed::of(&store),
     })
+}
+
+/// The item of each recorded re-estimate the next `publish` may send again: it estimates from
+/// these reads, which a scope or a search that no longer reaches the item would leave it out of.
+///
+/// # Errors
+///
+/// A journal or `pending.json` that does not read.
+fn resent_estimates(batch: &Batch<'_>, state: &BatchState) -> Result<Vec<String>, Error> {
+    let journal = crate::verify::journal::read(batch)?;
+    let pending = landing::pending(batch)?;
+    Ok(landing::recorded(batch, state, &journal, &pending)
+        .into_iter()
+        .filter(|one| {
+            matches!(
+                landing::standing(one),
+                Standing::HeldToBoard { .. }
+                    | Standing::StoreRefused { .. }
+                    | Standing::Unconfirmed
+            )
+        })
+        .filter_map(|one| match one.write {
+            StagedWrite::ReEstimate { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Each unresolved recorded write of the open pass the public boundary refuses where it lands,

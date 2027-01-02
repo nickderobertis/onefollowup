@@ -1,6 +1,7 @@
 //! `snapshot`: prepare's input-set step alone, telling its caller whether the batch holds
 //! anything to verify. It reads no destination and renders no task. A non-empty first pass
-//! is saved as the batch's state, which a later `prepare` continues; an empty batch leaves no
+//! is saved as the batch's state, which a later `prepare` continues, and so is a continuing
+//! pass's input set, grown by the drafts recorded since it was saved; an empty batch leaves no
 //! working file, so nothing it did is seen later.
 
 use crate::api::{SCHEMA_VERSION, SnapshotArgs, Snapshotted};
@@ -24,9 +25,8 @@ pub fn run(settings: &Settings, args: SnapshotArgs) -> Result<Snapshotted, Error
         .filter(|input| input.source == "draft")
         .count();
     let empty = state.inputs.is_empty();
-    // Only a first pass is saved: a continuing one — no publish yet, or one with a write
-    // still open — is already the state, and one after a settled pass is opened by `prepare`.
-    if !empty && pass == Pass::First {
+    // A pass after a settled one is not saved: `prepare` opens it, running the hook itself.
+    if !empty && pass != Pass::AfterSettled {
         batch.save_state(&state)?;
     }
     Ok(Snapshotted {

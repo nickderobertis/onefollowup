@@ -68,11 +68,11 @@ fn snapshot(world: &mut World, args: &[&str]) -> Value {
     world.ok("snapshot", &all, "")
 }
 
-/// The store operations `snapshot` printed, as `(op, source, destination, items)`.
+/// The store operations a verb printed, as `(op, source, destination, items)`.
 fn operations(printed: &Value) -> Vec<(String, String, bool, u64)> {
     printed["store_operations"]
         .as_array()
-        .expect("snapshot prints its store operations")
+        .expect("the verb prints its store operations")
         .iter()
         .map(|operation| {
             (
@@ -193,10 +193,46 @@ fn a_batch_with_drafts_is_reported_with_them_counted_and_its_pass_opened() {
             .exists()
     );
 
-    // A second snapshot within the pass reports the same set and runs no hook.
-    let again = snapshot(&mut world, &[]);
-    assert_eq!(again["drafts"], 2, "{again}");
+    // A second snapshot within the pass adds the drafts recorded since — the batch's, a recorded
+    // alias's and a newly named alias's — after the saved ones, and runs no hook.
+    let late: Vec<String> = [BATCH, "nightly-2026-11-20-retry", "nightly-2026-11-20-late"]
+        .iter()
+        .map(|batch| {
+            world.draft(
+                batch,
+                &format!("widgets: a late draft of {batch}"),
+                &["src/d.rs"],
+                "Seen.\n",
+            )
+        })
+        .collect();
+    let again = snapshot(&mut world, &["--alias", "nightly-2026-11-20-late"]);
+    assert_eq!(again["drafts"], 5, "{again}");
     assert_eq!(hook_runs(&world), 1, "an open pass runs no hook");
+    let grown: Value = serde_json::from_str(
+        &std::fs::read_to_string(world.work().join(format!("state/{BATCH}.json")))
+            .expect("the open pass's state"),
+    )
+    .expect("JSON");
+    let inputs = grown["inputs"].as_array().expect("inputs");
+    assert_eq!(
+        inputs[..2],
+        state["inputs"].as_array().expect("inputs")[..],
+        "the saved inputs keep their order and content: {grown}"
+    );
+    let mut added: Vec<&str> = inputs[2..]
+        .iter()
+        .filter_map(|input| input["id"].as_str())
+        .collect();
+    added.sort_unstable();
+    let mut late: Vec<&str> = late.iter().map(String::as_str).collect();
+    late.sort_unstable();
+    assert_eq!(added, late, "{grown}");
+    assert_eq!(
+        grown["aliases"],
+        json!(["nightly-2026-11-20-retry", "nightly-2026-11-20-late"]),
+        "{grown}"
+    );
 }
 
 #[test]
@@ -267,13 +303,14 @@ fn a_prepare_after_a_snapshot_continues_its_pass_and_matches_a_plain_prepare() {
         1,
         "the hook ran once across both verbs"
     );
-    assert!(
-        continued["store_operations"]
-            .as_array()
-            .expect("operations")
+    assert_eq!(
+        operations(&continued)
             .iter()
-            .all(|operation| operation["destination"] == true),
-        "the continuing prepare searched no drafts again: {continued}"
+            .filter(|(_, _, destination, _)| !destination)
+            .map(|(op, source, _, _)| (op.as_str(), source.as_str()))
+            .collect::<Vec<_>>(),
+        [("find", "drafts")],
+        "the continuing prepare searched the drafts once: {continued}"
     );
     let alone = plain.ok("prepare", &["prepare", "--batch", BATCH], "");
     assert_eq!(hook_runs(&plain), 1);
@@ -300,6 +337,35 @@ fn a_prepare_after_a_snapshot_continues_its_pass_and_matches_a_plain_prepare() {
             "{file}"
         );
     }
+}
+
+#[test]
+fn a_draft_recorded_between_a_snapshot_and_its_prepare_is_in_the_input_set() {
+    let mut world = World::new(&["followups"], HOOKED);
+    hook(
+        &world,
+        &json!([{"id": "budget-overrun-1", "source": "budget-overrun",
+                 "summary": "the e2e budget overran", "detail": "Measured 74."}]),
+    );
+    world.draft(
+        BATCH,
+        "widgets: a resize loses the layout",
+        &["src/a.rs"],
+        "Seen.\n",
+    );
+    let first = snapshot(&mut world, &[]);
+    assert_eq!(first["drafts"], 1, "{first}");
+    let late = world.draft(
+        BATCH,
+        "widgets: a save drops unicode",
+        &["src/b.rs"],
+        "Seen.\n",
+    );
+    let prepared = world.ok("prepare", &["prepare", "--batch", BATCH], "");
+    assert_eq!(prepared["drafts"], 2, "{prepared}");
+    assert_eq!(prepared["inputs"], 1, "{prepared}");
+    assert_eq!(hook_runs(&world), 1, "the continued pass runs no hook");
+    assert!(read_relative(&world, &format!("tasks/{BATCH}/task.md")).contains(&late));
 }
 
 #[test]
